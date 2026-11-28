@@ -100,11 +100,10 @@ class CentralFreeList {
         size_class_(0),
         object_size_(0),
         objects_per_span_(0),
-        pages_per_span_(0),
-        nonempty_(),
         use_all_buckets_for_few_object_spans_(false),
-        cfl_subbucket_prioritization_(CflSubbucketPrioritization::kDisabled) {
-  }
+        cfl_subbucket_prioritization_(CflSubbucketPrioritization::kDisabled),
+        pages_per_span_(0),
+        nonempty_() {}
 
   CentralFreeList(const CentralFreeList&) = delete;
   CentralFreeList& operator=(const CentralFreeList&) = delete;
@@ -214,7 +213,8 @@ class CentralFreeList {
     objects_to_spans_[bitwidth - 1].LossyAdd(increase ? 1 : -1);
   }
 
-  // This lock protects all the mutable data members.
+  // This lock protects all the mutable data members. Immutable configuration
+  // fields are collocated with lock_ on the first cacheline.
   absl::base_internal::SpinLock lock_;
 
   size_t size_class_;  // My size class (immutable after Init())
@@ -224,6 +224,8 @@ class CentralFreeList {
   // computing object indices in the Span bitmap.
   uint32_t size_reciprocal_ = 0;
   Span::BitmapMode bitmap_mode_ = Span::BitmapMode::kDisabled;
+  bool use_all_buckets_for_few_object_spans_;
+  CflSubbucketPrioritization cfl_subbucket_prioritization_;
   Length pages_per_span_;
 
   [[nodiscard]] size_t num_spans() const {
@@ -248,23 +250,21 @@ class CentralFreeList {
     counter_.LossyAdd(num);
   }
 
-  // Tracks the number of spans used to fill a batch in RemoveRange
-  StatsCounters<kSpansUsedStatBuckets> span_allocations_tracker_;
+  // Non-empty lists that distinguish spans based on the number of objects
+  // allocated from them. As we prioritize spans, spans may be added to any of
+  // the kNumLists nonempty_ lists based on their allocated objects.
+  // If span prioritization is disabled, we add spans to the
+  // nonempty_[kNumLists-1] list, leaving other lists unused.
+  //
+  // Start lock-guarded mutable fields on a fresh cacheline apart from lock_
+  // and immutable metadata.
+  alignas(ABSL_CACHELINE_SIZE) HintedTrackerLists<Span, kNumLists> nonempty_
+      ABSL_GUARDED_BY(lock_);
 
   // The followings are kept as a StatsCounter so that they can read without
   // acquiring a lock. Updates to these variables are guarded by lock_
   // so writes are performed using LossyAdd for speed, the lock still
   // guarantees accuracy.
-
-  // Records histogram of how many consecutive objects fell on the same span for
-  // batches.
-  //
-  // Index in this array corresponds to absl::bit_width(same_span), yielding
-  // 8 buckets total because same_span has range [0, 127] (assuming
-  // kMaxObjectsToMove is 128).
-  //
-  // TODO(b/527641380): Delete this after wrapping up optimizations.
-  StatsCounter num_same_spans_[kSameSpanBucketCapacity];
 
   // Num free objects in cache entry
   StatsCounter counter_;
@@ -297,16 +297,23 @@ class CentralFreeList {
   static constexpr size_t kSpanUtilBucketCapacity = 16;
   StatsCounter objects_to_spans_[kSpanUtilBucketCapacity];
 
-  // Non-empty lists that distinguish spans based on the number of objects
-  // allocated from them. As we prioritize spans, spans may be added to any of
-  // the kNumLists nonempty_ lists based on their allocated objects.
-  // If span prioritization is disabled, we add spans to the
-  // nonempty_[kNumLists-1] list, leaving other lists unused.
-  HintedTrackerLists<Span, kNumLists> nonempty_ ABSL_GUARDED_BY(lock_);
+  // Post-unlock LossyAdd counters are isolated onto their own cacheline so
+  // concurrent updates after releasing lock_ do not false-share with lock_,
+  // nonempty_, counter_, or objects_to_spans_.
+  //
+  // Tracks the number of spans used to fill a batch in RemoveRange
+  alignas(ABSL_CACHELINE_SIZE)
+      StatsCounters<kSpansUsedStatBuckets> span_allocations_tracker_;
 
-  bool use_all_buckets_for_few_object_spans_;
-
-  CflSubbucketPrioritization cfl_subbucket_prioritization_;
+  // Records histogram of how many consecutive objects fell on the same span for
+  // batches.
+  //
+  // Index in this array corresponds to absl::bit_width(same_span), yielding
+  // 8 buckets total because same_span has range [0, 127] (assuming
+  // kMaxObjectsToMove is 128).
+  //
+  // TODO(b/527641380): Delete this after wrapping up optimizations.
+  StatsCounter num_same_spans_[kSameSpanBucketCapacity];
 
   ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS Forwarder forwarder_;
 };
@@ -771,8 +778,6 @@ inline void CentralFreeList<Forwarder>::PrintSpanUtilStats(Printer& out) {
   out.printf("\n");
 }
 
-
-
 template <class Forwarder>
 inline void CentralFreeList<Forwarder>::PrintNumSpansUsed(Printer& out) {
   out.printf("class %3d [ %8zu bytes ] : ", size_class_, object_size_);
@@ -827,7 +832,6 @@ inline void CentralFreeList<Forwarder>::PrintNumSpansUsedInPbtxt(
     lower_bound = upper_bound;
   }
 }
-
 
 }  // namespace central_freelist_internal
 
