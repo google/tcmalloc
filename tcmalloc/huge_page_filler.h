@@ -603,7 +603,7 @@ class HugePageFiller {
     return (type == AccessDensityPrediction::kSparse
                 ? regular_alloc_partial_released_.sparse.size()
                 : regular_alloc_partial_released_.dense.size()) +
-           n_in_flight_release_[type];
+           NHugePages(n_in_flight_release_[type]);
   }
   [[nodiscard]] Length used_pages_in_partial_released() const {
     TC_ASSERT_LE(n_used_partial_released_[AccessDensityPrediction::kSparse],
@@ -620,8 +620,8 @@ class HugePageFiller {
   }
 
   [[nodiscard]] HugeLength previously_released_huge_pages() const {
-    return n_was_released_[AccessDensityPrediction::kDense] +
-           n_was_released_[AccessDensityPrediction::kSparse];
+    return NHugePages(n_was_released_[AccessDensityPrediction::kDense]) +
+           NHugePages(n_was_released_[AccessDensityPrediction::kSparse]);
   }
 
   [[nodiscard]] Length FreePagesInPartialAllocs() const;
@@ -756,10 +756,12 @@ class HugePageFiller {
   // then into kChunks chunks inside there by desirability of
   // allocation.
   static constexpr size_t kChunks = 8;
-  // Which chunk should this hugepage be in?
-  // This returns the largest possible value kChunks - 1 iff
-  // pt has a single allocation.
+  // Which sub-bucket should this hugepage be in?
+  // Computes a logarithmic allocation-count base chunk refined by shattered
+  // multi-hole gap and prior-release state, clamped to [0, kChunks - 1].
   [[nodiscard]] size_t IndexFor(const TrackerType& pt) const;
+  [[nodiscard]] size_t SparseIndexFor(const TrackerType& pt,
+                                      Length longest) const;
   // Returns index in the tracker list for a given page tracker.
   [[nodiscard]] size_t ListFor(const TrackerType& pt) const;
   // Returns index for sparse alloclists.
@@ -800,13 +802,144 @@ class HugePageFiller {
     template <typename Functor>
     void Iter(const Functor& func, size_t sparse_start = 0,
               size_t dense_start = 0) const {
-      sparse.Iter(func, sparse_start);
-      dense.Iter(func, dense_start);
+      if (sparse.size() > NHugePages(0)) {
+        sparse.Iter(func, sparse_start);
+      }
+      if (dense.size() > NHugePages(0)) {
+        dense.Iter(func, dense_start);
+      }
     }
   };
 
+  struct RegularDensityTrackerLists {
+    enum class WaypointState : uint8_t {
+      kEmpty = 0,
+      kSingleBucket = 1,
+      kInvalid = 2,
+    };
+
+    PageTrackerLists<kNumLists> sparse;
+    PageTrackerLists<kPagesPerHugePage.raw_num()> dense;
+    TrackerType* mid_[7] = {nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr};
+    double wp_min_sampled_time_ = 0.0;
+    uint32_t wp_max_nobj_ = 0;
+    uint16_t wp_idx_ = 0;
+    WaypointState wp_state_ = WaypointState::kInvalid;
+    uint8_t wp_sampled_mode_ = 0;
+
+    void InvalidateSparseWaypoints() {
+      if (ABSL_PREDICT_FALSE(wp_state_ != WaypointState::kInvalid)) {
+        wp_state_ = WaypointState::kInvalid;
+        wp_sampled_mode_ = 0;
+      }
+    }
+
+    [[nodiscard]] bool HasValidWaypoints() const {
+      return wp_state_ == WaypointState::kSingleBucket;
+    }
+
+    void RecordSparseAllocNObjects(size_t n) {
+      if (ABSL_PREDICT_FALSE(n > wp_max_nobj_)) {
+        if (ABSL_PREDICT_TRUE(n <= std::numeric_limits<uint32_t>::max())) {
+          wp_max_nobj_ = static_cast<uint32_t>(n);
+        } else {
+          wp_state_ = WaypointState::kInvalid;
+          wp_sampled_mode_ = 0;
+        }
+      }
+    }
+
+    [[nodiscard]] size_t wp_max_nobj() const { return wp_max_nobj_; }
+
+    [[nodiscard]] TrackerType* GetLeast(AccessDensityPrediction type,
+                                        size_t listindex) {
+      if (type == AccessDensityPrediction::kSparse) {
+        InvalidateSparseWaypoints();
+        return sparse.GetLeast(listindex);
+      }
+      return dense.GetLeast(listindex);
+    }
+
+    void Add(TrackerType* pt, size_t listindex, AccessDensityPrediction type,
+             FillerAppendOnFree append) {
+      const bool prepend = append == FillerAppendOnFree::kDisabled;
+      if (type == AccessDensityPrediction::kSparse) {
+        InvalidateSparseWaypoints();
+        sparse.Add(pt, listindex, prepend);
+      } else {
+        dense.Add(pt, listindex, prepend);
+      }
+    }
+
+    void Remove(TrackerType* pt, size_t listindex,
+                AccessDensityPrediction type) {
+      if (type == AccessDensityPrediction::kSparse) {
+        InvalidateSparseWaypoints();
+        sparse.Remove(pt, listindex);
+      } else {
+        dense.Remove(pt, listindex);
+      }
+    }
+
+    template <typename Functor>
+    void Iter(const Functor& func, size_t sparse_start = 0,
+              size_t dense_start = 0) const {
+      if (sparse.size() > NHugePages(0)) {
+        sparse.Iter(func, sparse_start);
+      }
+      if (dense.size() > NHugePages(0)) {
+        dense.Iter(func, dense_start);
+      }
+    }
+
+    [[nodiscard]] bool HasWaypointsFor(size_t idx, size_t total) const {
+      return wp_state_ == WaypointState::kSingleBucket && wp_idx_ == idx &&
+             total >= 32;
+    }
+
+    [[nodiscard]] bool SampledGuaranteedFresh(double clock_now,
+                                              double interval_cycles) const {
+      if (wp_state_ != WaypointState::kSingleBucket) return false;
+      if (wp_sampled_mode_ == 1) return true;
+      if (wp_sampled_mode_ == 2) {
+        return std::max<double>(clock_now - wp_min_sampled_time_, 0.0) <=
+               interval_cycles;
+      }
+      return false;
+    }
+
+    void SetWaypoints(size_t idx, TrackerType* const (&m)[7], size_t max_nobj) {
+      if (ABSL_PREDICT_FALSE(max_nobj > std::numeric_limits<uint32_t>::max())) {
+        wp_state_ = WaypointState::kInvalid;
+        wp_sampled_mode_ = 0;
+        return;
+      }
+      for (size_t k = 0; k < 7; ++k) {
+        mid_[k] = m[k];
+      }
+      wp_idx_ = static_cast<uint16_t>(idx);
+      wp_max_nobj_ = static_cast<uint32_t>(max_nobj);
+      wp_state_ = WaypointState::kSingleBucket;
+      wp_sampled_mode_ = 0;
+    }
+
+    void RecordSampledScanComplete(bool has_any_sampled,
+                                   double min_sampled_rt) {
+      if (wp_state_ != WaypointState::kSingleBucket) return;
+      if (!has_any_sampled) {
+        wp_sampled_mode_ = 1;
+      } else {
+        wp_min_sampled_time_ = min_sampled_rt;
+        wp_sampled_mode_ = 2;
+      }
+    }
+
+    [[nodiscard]] TrackerType* mid(size_t k) const { return mid_[k]; }
+  };
+
   // List of hugepages from which no pages have been released to the OS.
-  DensityTrackerLists regular_alloc_;
+  RegularDensityTrackerLists regular_alloc_;
   PageTrackerLists<kPagesPerHugePage.raw_num()> donated_alloc_;
   // Partially released ones that we are trying to release.
   //
@@ -833,17 +966,7 @@ class HugePageFiller {
   // considered.
   Length n_used_released_[AccessDensityPrediction::kPredictionCounts];
 
-  HugeLength n_was_released_[AccessDensityPrediction::kPredictionCounts];
-  // Hugepages whose free pages ReleaseFreeFromTracker is unbacking with
-  // pageheap_lock dropped.  They are off every list above, so nothing else can
-  // allocate from, collapse, or move them, and are accounted as partially
-  // released hugepages (n_partial_released and n_used_partial_released_) until
-  // the release completes.
-  HugeLength n_in_flight_release_[AccessDensityPrediction::kPredictionCounts];
-  // n_used_partial_released_ is the number of pages which have been allocated
-  // from the hugepages in the set regular_alloc_partial_released and from the
-  // hugepages whose release is in flight.
-  Length n_used_partial_released_[AccessDensityPrediction::kPredictionCounts];
+  uint32_t n_was_released_[AccessDensityPrediction::kPredictionCounts] = {0, 0};
 
   // RemoveFromFillerList pt from the appropriate PageTrackerList.
   void RemoveFromFillerList(TrackerType* absl_nonnull pt);
@@ -852,12 +975,51 @@ class HugePageFiller {
   // the last allocation target among hugepages in that list; otherwise it is
   // placed at the front.
   void AddToFillerList(TrackerType* absl_nonnull pt, FillerAppendOnFree append);
+  template <typename IterT>
+  ABSL_ATTRIBUTE_NOINLINE bool ScanSparseBucketWithSampled(
+      IterT& f, IterT& b, SampledTrackerTreatment& sampled,
+      HugePageUnbackedTrackerTreatment<TrackerType>& unbacked,
+      bool& sampled_not_full) ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
+  template <typename IterT>
+  ABSL_ATTRIBUTE_NOINLINE void ScanSparseBucketUnbackedOnly(
+      IterT f, IterT b, HugePageUnbackedTrackerTreatment<TrackerType>& unbacked)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
+  [[nodiscard]] static ABSL_ATTRIBUTE_ALWAYS_INLINE bool HasBackedFreeRange(
+      const TrackerType* absl_nonnull pt, Length n)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
+    if (!pt->released() || (pt->free_pages() - pt->released_pages()) < n) {
+      return false;
+    }
+    if (n == Length(1)) return true;
+    const PageBitmap occupied =
+        pt->allocated_pages_bitmap() | pt->released_by_page();
+    size_t idx = 0;
+    size_t pos = 0;
+    size_t len = 0;
+    while (occupied.NextFreeRange(idx, &pos, &len)) {
+      if (len >= n.raw_num()) return true;
+      idx = pos + len;
+    }
+    return false;
+  }
+  [[nodiscard]] ABSL_ATTRIBUTE_NOINLINE TryGetResult TryGetSlow(
+      Length n, SpanAllocInfo span_alloc_info, PreferBackedPages prefer_backed,
+      PreferReleasedOverDonated prefer_released_over_donated,
+      TrackerType* absl_nullable reg_tracker = nullptr, size_t reg_index = 0)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
+  [[nodiscard]] ABSL_ATTRIBUTE_NOINLINE TrackerType* absl_nullable
+  TryPickBackedPartialSparse(Length n, size_t listindex, Length reg_longest)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
+  [[nodiscard]] ABSL_ATTRIBUTE_NOINLINE TrackerType* absl_nullable PutSlow(
+      TrackerType* absl_nonnull pt, Range r, SpanAllocInfo span_alloc_info,
+      FillerAppendOnFree append_on_free)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
   // Retires a tracker that has become empty.  Returns pt if the caller now owns
   // it; returns nullptr if pt was parked on fully_freed_trackers_ because a
   // concurrent operation still holds a pointer to it.  May drop and reacquire
   // pageheap_lock.
-  [[nodiscard]] TrackerType* absl_nullable HandleFullyFreedTracker(
-      TrackerType* absl_nonnull pt, int64_t now)
+  [[nodiscard]] ABSL_ATTRIBUTE_NOINLINE TrackerType* absl_nullable
+  HandleFullyFreedTracker(TrackerType* absl_nonnull pt, int64_t now)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
   void UnbackFullyFreedTracker(TrackerType* absl_nonnull pt)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
@@ -901,14 +1063,26 @@ class HugePageFiller {
         return a->LastAllocationTime() < b->LastAllocationTime();
       }
 
-      if (a->used_pages() < b->used_pages()) return true;
-      if (a->used_pages() > b->used_pages()) return false;
+      if (a->used_pages() != b->used_pages()) {
+        return a->used_pages() < b->used_pages();
+      }
       // If 'a' has dense spans, then we do not prefer to release from 'a'
       // compared to 'b'.
-      if (a->HasDenseSpans()) return false;
-      // We know 'a' does not have dense spans.  If 'b' has dense spans, then we
-      // prefer to release from 'a'.  Otherwise, we do not prefer either.
-      return b->HasDenseSpans();
+      if (a->HasDenseSpans() != b->HasDenseSpans()) {
+        return !a->HasDenseSpans();
+      }
+      if (a->donated() != b->donated()) {
+        return !a->donated();
+      }
+      // Protect 1..2-span nearly-drained trackers so they empty whole;
+      // otherwise break more shattered (smaller longest_free_range) trackers
+      // first.
+      const size_t hp_pages = kPagesPerHugePage.raw_num();
+      const size_t a_key = a->longest_free_range().raw_num() +
+                           (a->nallocs() <= 2 ? hp_pages : 0);
+      const size_t b_key = b->longest_free_range().raw_num() +
+                           (b->nallocs() <= 2 ? hp_pages : 0);
+      return a_key < b_key;
     }
   };
 
@@ -945,14 +1119,12 @@ class HugePageFiller {
   HugeLength size_;
 
   Length pages_allocated_[AccessDensityPrediction::kPredictionCounts];
+  Length n_used_partial_released_[AccessDensityPrediction::kPredictionCounts];
   Length unmapped_;
-
-  // How much have we eagerly unmapped (in already released hugepages), but
-  // not reported to ReleasePages calls?
-  Length unmapping_unaccounted_;
+  Clock clock_;
 
   // Functionality related to time series tracking.
-  void UpdateFillerStatsTracker(int64_t now);
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void UpdateFillerStatsTracker(int64_t now);
   using StatsTrackerType = SubreleaseStatsTracker<600>;
   StatsTrackerType fillerstats_tracker_;
 
@@ -961,16 +1133,18 @@ class HugePageFiller {
   PageHistogram<uint64_t, /*kOffset=*/1> broken_hugepage_freed_pages_histo_
       ABSL_GUARDED_BY(pageheap_lock);
 
-  Clock clock_;
-  const double ms_per_cycle_;
+  Length unmapping_unaccounted_;
+  uint32_t n_in_flight_release_[AccessDensityPrediction::kPredictionCounts] = {
+      0, 0};
+  const float ms_per_cycle_;
   const MemoryTag tag_;
+  SubreleaseUnbackedMode subrelease_unbacked_mode_;
+  uint8_t max_backoff_delay_ ABSL_GUARDED_BY(pageheap_lock) = 1;
+  uint8_t current_backoff_delay_ ABSL_GUARDED_BY(pageheap_lock) = 0;
   MemoryModifyFunction& unback_without_lock_;
   MemoryModifyFunction& collapse_;
   MemoryTagFunction& set_anon_vma_name_;
-  int max_backoff_delay_ ABSL_GUARDED_BY(pageheap_lock) = 1;
-  int current_backoff_delay_ ABSL_GUARDED_BY(pageheap_lock) = 0;
   ExponentialBiased::State rng_{42};
-  SubreleaseUnbackedMode subrelease_unbacked_mode_;
 };
 
 template <class TrackerType>
@@ -990,20 +1164,22 @@ inline HugePageFiller<TrackerType>::HugePageFiller(
     MemoryModifyFunction& collapse, MemoryTagFunction& set_anon_vma_name,
     SubreleaseUnbackedMode subrelease_unbacked_mode)
     : size_(NHugePages(0)),
-      fillerstats_tracker_(clock, absl::Minutes(10), absl::Minutes(5)),
       clock_(clock),
-      ms_per_cycle_(1000.0 / clock.freq()),
+      fillerstats_tracker_(clock, absl::Minutes(10), absl::Minutes(5)),
+      ms_per_cycle_(static_cast<float>(1000.0 / clock.freq())),
       tag_(tag),
+      subrelease_unbacked_mode_(subrelease_unbacked_mode),
       unback_without_lock_(unback_without_lock),
       collapse_(collapse),
-      set_anon_vma_name_(set_anon_vma_name),
-      subrelease_unbacked_mode_(subrelease_unbacked_mode) {}
+      set_anon_vma_name_(set_anon_vma_name) {}
 
 template <class TrackerType>
-inline typename HugePageFiller<TrackerType>::TryGetResult
-HugePageFiller<TrackerType>::TryGet(
-    Length n, SpanAllocInfo span_alloc_info, PreferBackedPages prefer_backed,
-    PreferReleasedOverDonated prefer_released_over_donated) {
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline
+    typename HugePageFiller<TrackerType>::TryGetResult
+    HugePageFiller<TrackerType>::TryGet(
+        Length n, SpanAllocInfo span_alloc_info,
+        PreferBackedPages prefer_backed,
+        PreferReleasedOverDonated prefer_released_over_donated) {
   TC_ASSERT_GT(n, Length(0));
   TC_ASSERT(span_alloc_info.density == AccessDensityPrediction::kSparse ||
             n == Length(1));
@@ -1075,84 +1251,269 @@ HugePageFiller<TrackerType>::TryGet(
   // PageTrackerList that *could* support our allocation, and it will be our
   // best choice. If there is none we repeat with the donated PageTrackerList.
   ASSUME(n < kPagesPerHugePage);
-  TrackerType* pt;
-
-  bool was_released = false;
   const AccessDensityPrediction type = span_alloc_info.density;
-  auto try_donated = [&]() GOOGLE_MALLOC_SECTION -> TrackerType* {
-    if (ABSL_PREDICT_TRUE(type == AccessDensityPrediction::kSparse)) {
-      return donated_alloc_.GetLeast(n.raw_num());
+  if (ABSL_PREDICT_TRUE(type == AccessDensityPrediction::kSparse)) {
+    const size_t listindex = SparseListFor(n, /*chunk=*/0);
+    const auto reg_peek = regular_alloc_.sparse.PeekLeast(listindex);
+    if (ABSL_PREDICT_FALSE(
+            reg_peek.tracker == nullptr ||
+            (n_used_partial_released_[AccessDensityPrediction::kSparse] >
+                 Length(0) &&
+             (reg_peek.index / kChunks) >=
+                 n.raw_num() + std::max<size_t>(1, n.raw_num() >> 3)))) {
+      return TryGetSlow(n, span_alloc_info, prefer_backed,
+                        prefer_released_over_donated, reg_peek.tracker,
+                        reg_peek.index);
     }
-    return nullptr;
-  };
-  do {
-    const size_t listindex =
-        type == AccessDensityPrediction::kSparse
-            ? SparseListFor(n, /*chunk=*/0)
-            : DenseListFor(/*nallocs=*/kPagesPerHugePage.raw_num() - 1);
-    pt = regular_alloc_.GetLeast(type, listindex);
-    if (pt) {
-      TC_ASSERT(!pt->donated());
-      break;
-    }
-    if (prefer_released_over_donated == PreferReleasedOverDonated::kDisabled) {
-      pt = try_donated();
-      if (pt) {
-        break;
-      }
-    }
-    pt = regular_alloc_partial_released_.GetLeast(type, listindex);
-    if (pt) {
-      TC_ASSERT(!pt->donated());
-      was_released = pt->released();
-      TC_ASSERT_GE(n_used_partial_released_[type], pt->used_pages());
-      n_used_partial_released_[type] -= pt->used_pages();
-      break;
-    }
-    pt = regular_alloc_released_.GetLeast(type, listindex);
-    if (pt) {
-      TC_ASSERT(!pt->donated());
-      was_released = pt->released();
-      TC_ASSERT_GE(n_used_released_[type], pt->used_pages());
-      n_used_released_[type] -= pt->used_pages();
-      break;
-    }
-    if (prefer_released_over_donated == PreferReleasedOverDonated::kEnabled) {
-      pt = try_donated();
-      if (pt) {
-        break;
-      }
-    }
+    TrackerType* pt = reg_peek.tracker;
+    TC_ASSERT(!pt->donated());
+    TC_ASSERT_GE(pt->longest_free_range(), n);
+    TC_ASSERT(!pt->BeingReleased());
+    TC_ASSERT(!pt->released());
+    TC_ASSERT(pt->unbroken() ||
+              subrelease_unbacked_mode_ == SubreleaseUnbackedMode::kDisabled);
 
-    return {nullptr, PageId{0}, false};
-  } while (false);
-  ASSUME(pt != nullptr);
+    const int64_t now = clock_.now();
+    if (ABSL_PREDICT_FALSE(pt->GetTagState().sampled_for_tagging)) {
+      pt->RecordFeatures();
+    }
+    pt->SetLastAllocationTime(now);
+    const auto page_allocation = pt->Get(n, span_alloc_info, prefer_backed);
+    pages_allocated_[AccessDensityPrediction::kSparse] += n;
+    const Length longest = pt->longest_free_range();
+    const size_t new_index =
+        SparseListFor(longest, SparseIndexFor(*pt, longest));
+    if (new_index != reg_peek.index) {
+      regular_alloc_.InvalidateSparseWaypoints();
+      regular_alloc_.sparse.Move(pt, reg_peek.index, new_index,
+                                 /*prepend=*/true);
+    } else if (ABSL_PREDICT_FALSE(regular_alloc_.HasValidWaypoints())) {
+      regular_alloc_.RecordSparseAllocNObjects(pt->nobjects());
+    }
+    TC_ASSERT(!pt->donated());
+    UpdateFillerStatsTracker(now);
+    TC_ASSERT_EQ(page_allocation.previously_unbacked, Length(0));
+    return {pt, page_allocation.page, /*from_released=*/false};
+  }
+
+  if (ABSL_PREDICT_FALSE(
+          n_used_partial_released_[AccessDensityPrediction::kDense] >
+          Length(0))) {
+    return TryGetSlow(n, span_alloc_info, prefer_backed,
+                      prefer_released_over_donated);
+  }
+  const size_t listindex =
+      DenseListFor(/*nallocs=*/kPagesPerHugePage.raw_num() - 1);
+  const auto dense_peek = regular_alloc_.dense.PeekLeast(listindex);
+  TrackerType* pt = dense_peek.tracker;
+  if (ABSL_PREDICT_FALSE(pt == nullptr)) {
+    return TryGetSlow(n, span_alloc_info, prefer_backed,
+                      prefer_released_over_donated);
+  }
+  TC_ASSERT(!pt->donated());
   TC_ASSERT_GE(pt->longest_free_range(), n);
-  // type == AccessDensityPrediction::kDense => pt->HasDenseSpans(). This
-  // also verifies we do not end up with a donated pt on the kDense path.
-  TC_ASSERT(type == AccessDensityPrediction::kSparse || pt->HasDenseSpans());
+  TC_ASSERT(pt->HasDenseSpans());
+  TC_ASSERT(!pt->BeingReleased());
+  TC_ASSERT(!pt->released());
+  TC_ASSERT(pt->unbroken() ||
+            subrelease_unbacked_mode_ == SubreleaseUnbackedMode::kDisabled);
 
-  // Log previous features before modifying the page tracker.
   const int64_t now = clock_.now();
   if (ABSL_PREDICT_FALSE(pt->GetTagState().sampled_for_tagging)) {
     pt->RecordFeatures();
   }
   pt->SetLastAllocationTime(now);
   const auto page_allocation = pt->Get(n, span_alloc_info, prefer_backed);
-  AddToFillerList(pt, FillerAppendOnFree::kDisabled);
+  pages_allocated_[AccessDensityPrediction::kDense] += n;
+  const size_t new_index = DenseListFor(pt->nallocs());
+  if (new_index != dense_peek.index) {
+    regular_alloc_.dense.Move(pt, dense_peek.index, new_index,
+                              /*prepend=*/true);
+  }
+  TC_ASSERT(!pt->donated());
+  UpdateFillerStatsTracker(now);
+  TC_ASSERT_EQ(page_allocation.previously_unbacked, Length(0));
+  return {pt, page_allocation.page, /*from_released=*/false};
+}
+
+template <class TrackerType>
+ABSL_ATTRIBUTE_NOINLINE typename HugePageFiller<TrackerType>::TryGetResult
+HugePageFiller<TrackerType>::TryGetSlow(
+    Length n, SpanAllocInfo span_alloc_info, PreferBackedPages prefer_backed,
+    PreferReleasedOverDonated prefer_released_over_donated,
+    TrackerType* absl_nullable reg_tracker, size_t reg_index) {
+  ASSUME(n < kPagesPerHugePage);
+  TrackerType* pt;
+  bool was_released = false;
+  bool from_regular_peek = false;
+  size_t regular_peek_index = 0;
+  PreferBackedPages effective_prefer_backed = prefer_backed;
+  const AccessDensityPrediction type = span_alloc_info.density;
+  do {
+    if (type == AccessDensityPrediction::kSparse) {
+      const size_t listindex = SparseListFor(n, /*chunk=*/0);
+      if (reg_tracker != nullptr) {
+        if (regular_alloc_partial_released_.sparse.size() > NHugePages(0)) {
+          if (TrackerType* pt_part = TryPickBackedPartialSparse(
+                  n, listindex, Length(reg_index / kChunks));
+              pt_part != nullptr) {
+            pt = pt_part;
+            was_released = pt->released();
+            effective_prefer_backed = PreferBackedPages::kEnabled;
+            break;
+          }
+        }
+        pt = reg_tracker;
+        regular_peek_index = reg_index;
+        from_regular_peek = true;
+        TC_ASSERT(!pt->donated());
+        break;
+      }
+      if (prefer_released_over_donated ==
+              PreferReleasedOverDonated::kDisabled &&
+          donated_alloc_.size() > NHugePages(0)) {
+        pt = donated_alloc_.GetLeast(n.raw_num());
+        if (pt) {
+          break;
+        }
+      }
+      if (regular_alloc_partial_released_.sparse.size() > NHugePages(0)) {
+        if (regular_alloc_partial_released_.sparse.size() > NHugePages(1)) {
+          if (TrackerType* pt_part =
+                  TryPickBackedPartialSparse(n, listindex, kPagesPerHugePage);
+              pt_part != nullptr) {
+            pt = pt_part;
+            was_released = pt->released();
+            effective_prefer_backed = PreferBackedPages::kEnabled;
+            break;
+          }
+        }
+        pt = regular_alloc_partial_released_.sparse.GetLeast(listindex);
+        if (pt) {
+          TC_ASSERT(!pt->donated());
+          was_released = pt->released();
+          TC_ASSERT_GE(n_used_partial_released_[type], pt->used_pages());
+          n_used_partial_released_[type] -= pt->used_pages();
+          break;
+        }
+      }
+      if (regular_alloc_released_.sparse.size() > NHugePages(0)) {
+        pt = regular_alloc_released_.sparse.GetLeast(listindex);
+        if (pt) {
+          TC_ASSERT(!pt->donated());
+          was_released = pt->released();
+          TC_ASSERT_GE(n_used_released_[type], pt->used_pages());
+          n_used_released_[type] -= pt->used_pages();
+          break;
+        }
+      }
+      if (prefer_released_over_donated == PreferReleasedOverDonated::kEnabled &&
+          donated_alloc_.size() > NHugePages(0)) {
+        pt = donated_alloc_.GetLeast(n.raw_num());
+        if (pt) {
+          break;
+        }
+      }
+    } else {
+      const size_t listindex =
+          DenseListFor(/*nallocs=*/kPagesPerHugePage.raw_num() - 1);
+      if (regular_alloc_partial_released_.dense.size() > NHugePages(0)) {
+        const auto dp =
+            regular_alloc_partial_released_.dense.PeekLeast(listindex);
+        if (dp.tracker != nullptr) {
+          TrackerType* cand = nullptr;
+          if (dp.tracker->free_pages() > dp.tracker->released_pages()) {
+            cand = dp.tracker;
+          } else {
+            const auto& bkt = regular_alloc_partial_released_.dense[dp.index];
+            auto it = bkt.begin();
+            ++it;
+            if (it != bkt.end() &&
+                (*it)->free_pages() > (*it)->released_pages()) {
+              cand = *it;
+            }
+          }
+          if (cand != nullptr) {
+            pt = cand;
+            regular_alloc_partial_released_.dense.Remove(pt, dp.index);
+            TC_ASSERT(!pt->donated());
+            was_released = true;
+            if (regular_alloc_.dense.size() > NHugePages(0) ||
+                regular_alloc_partial_released_.dense.size() > NHugePages(0)) {
+              effective_prefer_backed = PreferBackedPages::kEnabled;
+            }
+            TC_ASSERT_GE(n_used_partial_released_[type], pt->used_pages());
+            n_used_partial_released_[type] -= pt->used_pages();
+            break;
+          }
+        }
+      }
+      if (regular_alloc_.dense.size() > NHugePages(0)) {
+        pt = regular_alloc_.dense.GetLeast(listindex);
+        if (pt) {
+          TC_ASSERT(!pt->donated());
+          break;
+        }
+      }
+      if (regular_alloc_partial_released_.dense.size() > NHugePages(0)) {
+        pt = regular_alloc_partial_released_.dense.GetLeast(listindex);
+        if (pt) {
+          TC_ASSERT(!pt->donated());
+          was_released = true;
+          TC_ASSERT_GE(n_used_partial_released_[type], pt->used_pages());
+          n_used_partial_released_[type] -= pt->used_pages();
+          break;
+        }
+      }
+      if (regular_alloc_released_.dense.size() > NHugePages(0)) {
+        pt = regular_alloc_released_.dense.GetLeast(listindex);
+        if (pt) {
+          TC_ASSERT(!pt->donated());
+          was_released = true;
+          TC_ASSERT_GE(n_used_released_[type], pt->used_pages());
+          n_used_released_[type] -= pt->used_pages();
+          break;
+        }
+      }
+    }
+    return {nullptr, PageId{0}, false};
+  } while (false);
+
+  ASSUME(pt != nullptr);
+  TC_ASSERT_GE(pt->longest_free_range(), n);
+  TC_ASSERT(type == AccessDensityPrediction::kSparse || pt->HasDenseSpans());
+
+  const int64_t now = clock_.now();
+  if (ABSL_PREDICT_FALSE(pt->GetTagState().sampled_for_tagging)) {
+    pt->RecordFeatures();
+    pt->SetLastAllocationTime(now);
+  }
+  const auto page_allocation =
+      pt->Get(n, span_alloc_info, effective_prefer_backed);
   pages_allocated_[type] += n;
 
-  // If it was in a released state earlier, and is about to be full again,
-  // record that the state has been toggled back and update the stat counter.
-  if (ABSL_PREDICT_FALSE(was_released && !pt->released() &&
-                         !pt->was_released())) {
-    pt->set_was_released(/*status=*/true);
-    ++n_was_released_[type];
+  if (from_regular_peek) {
+    TC_ASSERT(!was_released);
+    const Length longest = pt->longest_free_range();
+    const size_t new_index =
+        SparseListFor(longest, SparseIndexFor(*pt, longest));
+    if (new_index != regular_peek_index) {
+      regular_alloc_.InvalidateSparseWaypoints();
+      regular_alloc_.sparse.Move(pt, regular_peek_index, new_index,
+                                 /*prepend=*/true);
+    } else if (ABSL_PREDICT_FALSE(regular_alloc_.HasValidWaypoints())) {
+      regular_alloc_.RecordSparseAllocNObjects(pt->nobjects());
+    }
+  } else {
+    if (ABSL_PREDICT_FALSE(was_released && !pt->released() &&
+                           !pt->was_released())) {
+      pt->set_was_released(/*status=*/true);
+      ++n_was_released_[type];
+    }
+    AddToFillerList(pt, FillerAppendOnFree::kDisabled);
+    TC_ASSERT_GE(unmapped_, page_allocation.previously_unbacked);
+    unmapped_ -= page_allocation.previously_unbacked;
   }
-  TC_ASSERT_GE(unmapped_, page_allocation.previously_unbacked);
-  unmapped_ -= page_allocation.previously_unbacked;
-  // We're being used for an allocation, so we are no longer considered
-  // donated by this point.
   TC_ASSERT(!pt->donated());
   UpdateFillerStatsTracker(now);
   TC_ASSERT(was_released || page_allocation.previously_unbacked == Length(0));
@@ -1185,43 +1546,137 @@ inline void HugePageFiller<TrackerType>::ClearWasReleased(TrackerType* pt) {
   }
 }
 
+template <class TrackerType>
+ABSL_ATTRIBUTE_NOINLINE TrackerType* absl_nullable
+HugePageFiller<TrackerType>::TryPickBackedPartialSparse(Length n,
+                                                        size_t listindex,
+                                                        Length reg_longest) {
+  const Length min_slack(std::max<size_t>(1, n.raw_num() >> 3));
+  const bool reg_miss = (reg_longest >= kPagesPerHugePage);
+  if (!reg_miss && reg_longest < n + min_slack) {
+    return nullptr;
+  }
+  const Length max_longest =
+      reg_miss ? kPagesPerHugePage : (reg_longest - min_slack);
+  const size_t limit = max_longest < kPagesPerHugePage
+                           ? SparseListFor(max_longest, kChunks - 1)
+                           : (kNumLists - 1);
+  size_t cursor = listindex;
+  for (int probes = 0; probes < 6 && cursor <= limit; ++probes) {
+    const auto peek = regular_alloc_partial_released_.sparse.PeekLeast(cursor);
+    TrackerType* pt = peek.tracker;
+    if (pt == nullptr || peek.index > limit) break;
+    TrackerType* chosen = nullptr;
+    if (HasBackedFreeRange(pt, n)) {
+      chosen = pt;
+    } else {
+      const auto& bkt = regular_alloc_partial_released_.sparse[peek.index];
+      auto it = bkt.begin();
+      ++it;
+      if (it != bkt.end() && HasBackedFreeRange(*it, n)) {
+        chosen = *it;
+      }
+    }
+    if (chosen != nullptr) {
+      regular_alloc_partial_released_.sparse.Remove(chosen, peek.index);
+      TC_ASSERT(!chosen->donated());
+      TC_ASSERT_GE(n_used_partial_released_[AccessDensityPrediction::kSparse],
+                   chosen->used_pages());
+      n_used_partial_released_[AccessDensityPrediction::kSparse] -=
+          chosen->used_pages();
+      return chosen;
+    }
+    cursor = peek.index + 1;
+  }
+  return nullptr;
+}
+
 // Marks r as usable by new allocations into *pt; returns pt if that hugepage is
 // now empty (nullptr otherwise.)
 //
 // REQUIRES: pt is owned by this object (has been Contribute()), and {pt,
 // Range(p, n)} was the result of a previous TryGet.
 template <class TrackerType>
-inline TrackerType* HugePageFiller<TrackerType>::Put(
-    TrackerType* pt, Range r, SpanAllocInfo span_alloc_info,
-    FillerAppendOnFree append_on_free) {
-  const int64_t now = clock_.now();
-  RemoveFromFillerList(pt);
-  pt->Put(r, span_alloc_info);
-  if (pt->HasDenseSpans()) {
-    TC_ASSERT_GE(pages_allocated_[AccessDensityPrediction::kDense], r.n);
-    pages_allocated_[AccessDensityPrediction::kDense] -= r.n;
-  } else {
-    TC_ASSERT_GE(pages_allocated_[AccessDensityPrediction::kSparse], r.n);
-    pages_allocated_[AccessDensityPrediction::kSparse] -= r.n;
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline TrackerType*
+HugePageFiller<TrackerType>::Put(TrackerType* pt, Range r,
+                                 SpanAllocInfo span_alloc_info,
+                                 FillerAppendOnFree append_on_free) {
+  if (ABSL_PREDICT_FALSE(
+          pt->BeingReleased() || pt->donated() || pt->released() ||
+          (!pt->unbroken() &&
+           subrelease_unbacked_mode_ != SubreleaseUnbackedMode::kDisabled))) {
+    return PutSlow(pt, r, span_alloc_info, append_on_free);
   }
 
-  // If ReleaseFreeFromTracker is unbacking pt's free pages with pageheap_lock
-  // dropped, pt stays in flight even though it is now empty; the releasing
-  // thread retires it once the unback completes.
+  const bool is_dense = pt->HasDenseSpans();
+  size_t old_index;
+  if (ABSL_PREDICT_TRUE(!is_dense)) {
+    const Length longest = pt->longest_free_range();
+    old_index = SparseListFor(longest, SparseIndexFor(*pt, longest));
+  } else {
+    old_index = DenseListFor(pt->nallocs());
+  }
+  pt->Put(r, span_alloc_info);
+  const AccessDensityPrediction type = is_dense
+                                           ? AccessDensityPrediction::kDense
+                                           : AccessDensityPrediction::kSparse;
+  TC_ASSERT_GE(pages_allocated_[type], r.n);
+  pages_allocated_[type] -= r.n;
+
+  const int64_t now = clock_.now();
+  if (ABSL_PREDICT_FALSE(pt->fully_freed())) {
+    regular_alloc_.Remove(pt, old_index, type);
+    return HandleFullyFreedTracker(pt, now);
+  }
+
+  const bool prepend = (append_on_free == FillerAppendOnFree::kDisabled);
+  if (ABSL_PREDICT_TRUE(!is_dense)) {
+    const Length new_longest = pt->longest_free_range();
+    const size_t new_index =
+        SparseListFor(new_longest, SparseIndexFor(*pt, new_longest));
+    if (old_index != new_index) {
+      regular_alloc_.InvalidateSparseWaypoints();
+      regular_alloc_.sparse.Move(pt, old_index, new_index, prepend);
+    } else if ((prepend ? regular_alloc_.sparse[old_index].first()
+                        : regular_alloc_.sparse[old_index].last()) != pt) {
+      regular_alloc_.InvalidateSparseWaypoints();
+      regular_alloc_.sparse.Remove(pt, old_index);
+      regular_alloc_.sparse.Add(pt, new_index, prepend);
+    }
+  } else {
+    TC_ASSERT_EQ(DenseListFor(pt->nallocs()), old_index + 1);
+    regular_alloc_.dense.Move(pt, old_index, old_index + 1, prepend);
+  }
+  UpdateFillerStatsTracker(now);
+  return nullptr;
+}
+
+template <class TrackerType>
+ABSL_ATTRIBUTE_NOINLINE TrackerType* absl_nullable
+HugePageFiller<TrackerType>::PutSlow(TrackerType* absl_nonnull pt, Range r,
+                                     SpanAllocInfo span_alloc_info,
+                                     FillerAppendOnFree append_on_free) {
+  const int64_t now = clock_.now();
+  const AccessDensityPrediction type = pt->HasDenseSpans()
+                                           ? AccessDensityPrediction::kDense
+                                           : AccessDensityPrediction::kSparse;
+  RemoveFromFillerList(pt);
+  pt->Put(r, span_alloc_info);
+  TC_ASSERT_GE(pages_allocated_[type], r.n);
+  pages_allocated_[type] -= r.n;
+
   if (ABSL_PREDICT_FALSE(pt->fully_freed() && !pt->BeingReleased())) {
     return HandleFullyFreedTracker(pt, now);
   }
-  // When append_on_free is enabled, place pt at the back of its list so
-  // draining hugepages are allocated from last.
   AddToFillerList(pt, append_on_free);
   UpdateFillerStatsTracker(now);
   return nullptr;
 }
 
 template <class TrackerType>
-inline TrackerType* absl_nullable
-HugePageFiller<TrackerType>::HandleFullyFreedTracker(TrackerType* pt,
-                                                     int64_t now) {
+ABSL_ATTRIBUTE_NOINLINE TrackerType* absl_nullable
+HugePageFiller<TrackerType>::HandleFullyFreedTracker(
+    TrackerType* absl_nonnull pt, int64_t now) {
   TC_ASSERT_EQ(pt->nallocs(), 0);
   TC_ASSERT(!pt->BeingReleased());
   --size_;
@@ -1322,6 +1777,9 @@ inline int HugePageFiller<TrackerType>::SelectCandidates(
     const PageTrackerLists<N>& tracker_list, size_t tracker_start,
     Length min_free_pages,
     SubreleaseOrderByAllocationTime order_by_allocation_time) {
+  if (tracker_list.size() == NHugePages(0)) {
+    return current_candidates;
+  }
   auto PushCandidate = [&](TrackerType& pt) GOOGLE_MALLOC_SECTION {
     TC_ASSERT_GT(pt.free_pages(), Length(0));
     TC_ASSERT_GT(pt.free_pages(), pt.released_pages());
@@ -1424,13 +1882,13 @@ inline Length HugePageFiller<TrackerType>::ReleaseFreeFromTracker(
     return ret;
   }
 
-  AddToFillerList(pt, FillerAppendOnFree::kDisabled);
   // If the candidate we just released from previously had was_released set,
-  // clear it. was_released is tracked only for pages that aren't in
-  // released state.
+  // clear it before computing ListFor(*pt) in AddToFillerList. was_released is
+  // tracked only for pages that aren't in released state.
   if (pt->released()) {
     ClearWasReleased(pt);
   }
+  AddToFillerList(pt, FillerAppendOnFree::kDisabled);
   return ret;
 }
 
@@ -1683,9 +2141,12 @@ inline Length HugePageFiller<TrackerType>::ReleasePages(
                                     order_by_allocation_time);
     // TODO(b/138864853): Perhaps remove donated_alloc_ from here, it's not a
     // great candidate for partial release.
-    n_candidates = SelectCandidates(absl::MakeSpan(candidates), n_candidates,
-                                    donated_alloc_, 0, break_floor.sparse,
-                                    order_by_allocation_time);
+    if (break_floor.sparse < kPagesPerHugePage) {
+      n_candidates =
+          SelectCandidates(absl::MakeSpan(candidates), n_candidates,
+                           donated_alloc_, break_floor.sparse.raw_num(),
+                           break_floor.sparse, order_by_allocation_time);
+    }
 
     Length released =
         ReleaseCandidates(absl::MakeSpan(candidates.data(), n_candidates),
@@ -1706,7 +2167,9 @@ inline void HugePageFiller<TrackerType>::AddSpanStats(
   auto loop = [&](const TrackerType& pt) { pt.AddSpanStats(small, large); };
   // We can skip the first kChunks lists as they are known to be
   // 100% full.
-  donated_alloc_.Iter(loop, 0);
+  if (donated_alloc_.size() > NHugePages(0)) {
+    donated_alloc_.Iter(loop, 0);
+  }
 
   regular_alloc_.Iter(loop, /*sparse_start=*/kChunks, /*dense_start=*/1);
   regular_alloc_partial_released_.Iter(loop);
@@ -1814,9 +2277,125 @@ void HugePageFiller<TrackerType>::UpdateMaxBackoffDelay(
   const bool increase = latency > kMaxCollapseLatencyThreshold;
   const bool decrease = latency < kMinCollapseLatencyThreshold;
   if (increase) {
-    max_backoff_delay_ = std::min(max_backoff_delay_ << 1, kMaxBackoffDelay);
+    max_backoff_delay_ = static_cast<uint8_t>(
+        std::min<int>(max_backoff_delay_ << 1, kMaxBackoffDelay));
   } else if (decrease) {
-    max_backoff_delay_ = std::max(max_backoff_delay_ >> 1, 1);
+    max_backoff_delay_ =
+        static_cast<uint8_t>(std::max<int>(max_backoff_delay_ >> 1, 1));
+  }
+}
+
+template <class TrackerType>
+template <typename IterT>
+ABSL_ATTRIBUTE_NOINLINE bool
+HugePageFiller<TrackerType>::ScanSparseBucketWithSampled(
+    IterT& f, IterT& b, SampledTrackerTreatment& sampled,
+    HugePageUnbackedTrackerTreatment<TrackerType>& unbacked,
+    bool& sampled_not_full) {
+  constexpr int kMaxSampledToScan = 64;
+  bool not_full = sampled_not_full;
+  while (true) {
+    TrackerType* pf = *f;
+    TrackerType* pb = *b;
+    if (ABSL_PREDICT_FALSE(pf == pb)) {
+      if (ABSL_PREDICT_FALSE(pf->GetTagState().sampled_for_tagging)) {
+        sampled.SelectEligibleTrackers(*pf);
+        not_full = sampled.num_valid_trackers() < kMaxSampledToScan;
+      }
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+      if (!pf->GetHugePageResidencyState().maybe_hugepage_backed)
+#endif
+      {
+        unbacked.SelectEligibleTrackers(*pf);
+      }
+      sampled_not_full = not_full;
+      return true;
+    }
+    ++f;
+    const bool even_end = (f == b);
+    if (ABSL_PREDICT_TRUE(!even_end)) {
+      --b;
+    }
+    if (ABSL_PREDICT_FALSE(pf->GetTagState().sampled_for_tagging)) {
+      sampled.SelectEligibleTrackers(*pf);
+      not_full = sampled.num_valid_trackers() < kMaxSampledToScan;
+    }
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+    if (!pf->GetHugePageResidencyState().maybe_hugepage_backed)
+#endif
+    {
+#if ABSL_HAVE_CPP_ATTRIBUTE(clang::always_inline)
+      [[clang::always_inline]]
+#endif
+      unbacked.SelectEligibleTrackers(*pf);
+    }
+    if (not_full && ABSL_PREDICT_FALSE(pb->GetTagState().sampled_for_tagging)) {
+      sampled.SelectEligibleTrackers(*pb);
+      not_full = sampled.num_valid_trackers() < kMaxSampledToScan;
+    }
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+    if (!pb->GetHugePageResidencyState().maybe_hugepage_backed)
+#endif
+    {
+#if ABSL_HAVE_CPP_ATTRIBUTE(clang::always_inline)
+      [[clang::always_inline]]
+#endif
+      unbacked.SelectEligibleTrackers(*pb);
+    }
+    if (ABSL_PREDICT_FALSE(even_end)) {
+      sampled_not_full = not_full;
+      return true;
+    }
+    if (ABSL_PREDICT_FALSE(!not_full)) {
+      sampled_not_full = false;
+      return false;
+    }
+  }
+}
+
+template <class TrackerType>
+template <typename IterT>
+ABSL_ATTRIBUTE_NOINLINE void
+HugePageFiller<TrackerType>::ScanSparseBucketUnbackedOnly(
+    IterT f, IterT b, HugePageUnbackedTrackerTreatment<TrackerType>& unbacked) {
+  while (true) {
+    TrackerType* pf = *f;
+    TrackerType* pb = *b;
+    if (ABSL_PREDICT_FALSE(pf == pb)) {
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+      if (!pf->GetHugePageResidencyState().maybe_hugepage_backed)
+#endif
+      {
+        unbacked.SelectEligibleTrackers(*pf);
+      }
+      return;
+    }
+    ++f;
+    const bool even_end = (f == b);
+    if (ABSL_PREDICT_TRUE(!even_end)) {
+      --b;
+    }
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+    if (!pf->GetHugePageResidencyState().maybe_hugepage_backed)
+#endif
+    {
+#if ABSL_HAVE_CPP_ATTRIBUTE(clang::always_inline)
+      [[clang::always_inline]]
+#endif
+      unbacked.SelectEligibleTrackers(*pf);
+    }
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+    if (!pb->GetHugePageResidencyState().maybe_hugepage_backed)
+#endif
+    {
+#if ABSL_HAVE_CPP_ATTRIBUTE(clang::always_inline)
+      [[clang::always_inline]]
+#endif
+      unbacked.SelectEligibleTrackers(*pb);
+    }
+    if (ABSL_PREDICT_FALSE(even_end)) {
+      return;
+    }
   }
 }
 
@@ -1844,76 +2423,683 @@ inline void HugePageFiller<TrackerType>::TreatHugepageTrackers(
       reobserve_hugepage_backed);
 
   // Collect up to kTotalTrackersToScan trackers from our lists.
-  regular_alloc_partial_released_.sparse.Iter(
-      [&](TrackerType& pt)
-          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
-            sampled_tracker_treatment.SelectEligibleTrackers(pt);
-            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-          },
-      /*start=*/0);
+  if (ABSL_PREDICT_FALSE(reobserve_hugepage_backed ==
+                         ReobserveHugepageBacked::kEnabled)) {
+    auto select_both =
+        [&](TrackerType& pt)
+            GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
+              sampled_tracker_treatment.SelectEligibleTrackers(pt);
+              unbacked_tracker_treatment.SelectEligibleTrackers(pt);
+            };
+    regular_alloc_partial_released_.sparse.Iter(select_both, /*start=*/0);
+    regular_alloc_partial_released_.dense.Iter(select_both, /*start=*/0);
+    donated_alloc_.Iter(select_both, /*start=*/0);
+    regular_alloc_.dense.Iter(select_both, /*start=*/0);
+    regular_alloc_.sparse.Iter(select_both, /*start=*/0);
+    regular_alloc_released_.sparse.Iter(select_both, /*start=*/0);
+    regular_alloc_released_.dense.Iter(select_both, /*start=*/0);
+  } else if (size_ > NHugePages(0)) {
+    constexpr int kMaxSampledToScan = 64;
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+    constexpr size_t kCutoffK = 64;
+    struct UnbackedCutoffFilter {
+      uint64_t keys[kCutoffK];
+      size_t n = 0;
+      size_t min_idx = 0;
+      uint64_t floor_key = 0;
+      bool active = false;
 
-  regular_alloc_partial_released_.dense.Iter(
-      [&](TrackerType& pt)
-          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
-            sampled_tracker_treatment.SelectEligibleTrackers(pt);
-            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-          },
-      /*start=*/0);
+      static ABSL_ATTRIBUTE_ALWAYS_INLINE uint64_t
+      KeyOf(const TrackerType& pt) {
+        return (static_cast<uint64_t>(pt.nobjects()) << 1) |
+               static_cast<uint64_t>(pt.HasDenseSpans());
+      }
 
-  donated_alloc_.Iter(
-      [&](TrackerType& pt)
-          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
-            sampled_tracker_treatment.SelectEligibleTrackers(pt);
-            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-          },
-      /*start=*/0);
+      ABSL_ATTRIBUTE_NOINLINE void RecomputeMin() {
+        size_t mi = 0;
+        uint64_t mv = keys[0];
+        for (size_t i = 1; i < kCutoffK; ++i) {
+          if (keys[i] < mv) {
+            mv = keys[i];
+            mi = i;
+          }
+        }
+        min_idx = mi;
+        floor_key = mv;
+        active = true;
+      }
 
-  regular_alloc_.dense.Iter(
-      [&](TrackerType& pt)
-          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
-            sampled_tracker_treatment.SelectEligibleTrackers(pt);
-            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-          },
-      /*start=*/0);
+      ABSL_ATTRIBUTE_ALWAYS_INLINE void RecordInitialAccepted(uint64_t key) {
+        keys[n++] = key;
+        if (ABSL_PREDICT_FALSE(n == kCutoffK)) {
+          RecomputeMin();
+        }
+      }
 
-  regular_alloc_.sparse.Iter(
-      [&](TrackerType& pt)
-          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
-            sampled_tracker_treatment.SelectEligibleTrackers(pt);
-            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-          },
-      /*start=*/0);
+      ABSL_ATTRIBUTE_ALWAYS_INLINE void RecordGuaranteedReplacement(
+          uint64_t key) {
+        keys[min_idx] = key;
+        RecomputeMin();
+      }
+    } filter;
+#endif
 
-  regular_alloc_released_.sparse.Iter(
-      [&](TrackerType& pt)
-          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
-            sampled_tracker_treatment.SelectEligibleTrackers(pt);
-            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-          },
-      /*start=*/0);
+    using IterT = decltype(regular_alloc_.sparse[0].begin());
+    struct TreatScanCtx {
+      IterT c[8];
+      decltype(&sampled_tracker_treatment) sampled_treat;
+      decltype(&unbacked_tracker_treatment) unbacked_treat;
+      double clock_now;
+      double record_interval_cycles;
+      double min_sampled_rt;
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+      UnbackedCutoffFilter* filter;
+      size_t fk_nobj;
+#endif
+      bool sampled_not_full;
+      bool has_any_sampled;
 
-  regular_alloc_released_.dense.Iter(
-      [&](TrackerType& pt)
-          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
-            sampled_tracker_treatment.SelectEligibleTrackers(pt);
-            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-          },
-      /*start=*/0);
+      static
+#ifdef __clang__
+          __attribute__((preserve_most))
+#endif
+          ABSL_ATTRIBUTE_NOINLINE GOOGLE_MALLOC_SECTION void HandleSampled(
+              TreatScanCtx* st, TrackerType* p) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        st->has_any_sampled = true;
+        const double rt_before = p->GetTagState().record_time;
+        if (std::max<double>(st->clock_now - rt_before, 0.0) >
+            st->record_interval_cycles) {
+          st->sampled_treat->SelectEligibleTrackers(*p);
+          st->sampled_not_full =
+              st->sampled_treat->num_valid_trackers() < kMaxSampledToScan;
+          const double rt_after = p->GetTagState().record_time;
+          if (rt_after < st->min_sampled_rt) st->min_sampled_rt = rt_after;
+        } else {
+          if (rt_before < st->min_sampled_rt) st->min_sampled_rt = rt_before;
+        }
+      }
+
+      static
+#ifdef __clang__
+          __attribute__((preserve_most))
+#endif
+          ABSL_ATTRIBUTE_NOINLINE GOOGLE_MALLOC_SECTION void SlowUnbackedPre(
+              TreatScanCtx* st, TrackerType* p) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+        const uint64_t key = UnbackedCutoffFilter::KeyOf(*p);
+        if (st->filter->active &&
+            ABSL_PREDICT_TRUE(key <= st->filter->floor_key)) {
+          return;
+        }
+        const auto& res = p->GetHugePageResidencyState();
+        if (!res.maybe_hugepage_backed) {
+          if (!st->filter->active) {
+            const int prev_n = st->unbacked_treat->num_valid_trackers();
+            st->unbacked_treat->SelectEligibleTrackers(*p);
+            if (st->unbacked_treat->num_valid_trackers() != prev_n) {
+              st->filter->RecordInitialAccepted(key);
+            }
+          } else {
+            const int prev_n = st->unbacked_treat->num_valid_trackers();
+            st->unbacked_treat->SelectEligibleTrackers(*p);
+            if (st->unbacked_treat->num_valid_trackers() != prev_n) {
+              st->filter->RecordGuaranteedReplacement(key);
+            }
+          }
+        }
+#else
+        st->unbacked_treat->SelectEligibleTrackers(*p);
+#endif
+      }
 
 #ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
-  if (sampled_tracker_treatment.num_valid_trackers() == 0 &&
-      unbacked_tracker_treatment.num_valid_trackers() == 0) {
-    unbacked_tracker_treatment.UpdateHugePageTreatmentStats(treatment_stats_);
+      static
+#ifdef __clang__
+          __attribute__((preserve_most))
+#endif
+          ABSL_ATTRIBUTE_NOINLINE GOOGLE_MALLOC_SECTION size_t SlowUnbackedPost(
+              TreatScanCtx* st, TrackerType* p) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        const auto& res = p->GetHugePageResidencyState();
+        if (!res.maybe_hugepage_backed) {
+          const uint64_t key = static_cast<uint64_t>(p->nobjects()) << 1;
+          const int prev_n = st->unbacked_treat->num_valid_trackers();
+          st->unbacked_treat->SelectEligibleTrackers(*p);
+          if (st->unbacked_treat->num_valid_trackers() != prev_n) {
+            st->filter->RecordGuaranteedReplacement(key);
+            st->fk_nobj = static_cast<size_t>(st->filter->floor_key >> 1);
+          }
+        }
+        return st->fk_nobj;
+      }
+
+      static ABSL_ATTRIBUTE_ALWAYS_INLINE void PrefillOne(
+          TreatScanCtx* st, TrackerType* p) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        if (st->sampled_not_full &&
+            ABSL_PREDICT_FALSE(p->GetTagState().sampled_for_tagging)) {
+          HandleSampled(st, p);
+        }
+        if (ABSL_PREDICT_TRUE(!st->filter->active)) {
+          if (!p->GetHugePageResidencyState().maybe_hugepage_backed) {
+            const int prev_n = st->unbacked_treat->num_valid_trackers();
+            st->unbacked_treat->SelectEligibleTrackers(*p);
+            if (st->unbacked_treat->num_valid_trackers() != prev_n) {
+              st->filter->RecordInitialAccepted(
+                  static_cast<uint64_t>(p->nobjects()) << 1);
+            }
+          }
+        } else if (ABSL_PREDICT_FALSE((p->nobjects() << 1) >
+                                      st->filter->floor_key)) {
+          SlowUnbackedPost(st, p);
+        }
+      }
+#endif
+
+      static ABSL_ATTRIBUTE_ALWAYS_INLINE void StepPreSampledB(
+          TreatScanCtx* st, IterT& it,
+          bool& stop) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        TC_ASSERT(!(*it)->HasDenseSpans());
+        if (ABSL_PREDICT_FALSE((*it)->GetTagState().sampled_for_tagging)) {
+          HandleSampled(st, *it);
+          if (ABSL_PREDICT_FALSE(!st->sampled_not_full)) stop = true;
+        }
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+        if (ABSL_PREDICT_FALSE(
+                !(*it)->GetHugePageResidencyState().maybe_hugepage_backed)) {
+          SlowUnbackedPre(st, *it);
+          if (st->filter->active) stop = true;
+        }
+#else
+        SlowUnbackedPre(st, *it);
+#endif
+        --it;
+      }
+
+      static ABSL_ATTRIBUTE_ALWAYS_INLINE void StepPreNoSampledB(
+          TreatScanCtx* st, IterT& it,
+          bool& stop) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        TC_ASSERT(!(*it)->HasDenseSpans());
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+        if (ABSL_PREDICT_FALSE(
+                !(*it)->GetHugePageResidencyState().maybe_hugepage_backed)) {
+          SlowUnbackedPre(st, *it);
+          if (st->filter->active) stop = true;
+        }
+#else
+        (void)stop;
+        SlowUnbackedPre(st, *it);
+#endif
+        --it;
+      }
+
+      static ABSL_ATTRIBUTE_NOINLINE GOOGLE_MALLOC_SECTION size_t
+      ScanPreSampled8(TreatScanCtx* st,
+                      size_t steps) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        IterT q0 = st->c[0], q1 = st->c[1], q2 = st->c[2], q3 = st->c[3],
+              q4 = st->c[4], q5 = st->c[5], q6 = st->c[6], q7 = st->c[7];
+        size_t rem = steps;
+        while (rem > 0) {
+          --rem;
+          bool stop = false;
+          StepPreSampledB(st, q0, stop);
+          StepPreSampledB(st, q1, stop);
+          StepPreSampledB(st, q2, stop);
+          StepPreSampledB(st, q3, stop);
+          StepPreSampledB(st, q4, stop);
+          StepPreSampledB(st, q5, stop);
+          StepPreSampledB(st, q6, stop);
+          StepPreSampledB(st, q7, stop);
+          if (ABSL_PREDICT_FALSE(stop)) break;
+        }
+        st->c[0] = q0;
+        st->c[1] = q1;
+        st->c[2] = q2;
+        st->c[3] = q3;
+        st->c[4] = q4;
+        st->c[5] = q5;
+        st->c[6] = q6;
+        st->c[7] = q7;
+        return steps - rem;
+      }
+
+      static ABSL_ATTRIBUTE_NOINLINE GOOGLE_MALLOC_SECTION size_t
+      ScanPreNoSampled8(TreatScanCtx* st,
+                        size_t steps) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        IterT q0 = st->c[0], q1 = st->c[1], q2 = st->c[2], q3 = st->c[3],
+              q4 = st->c[4], q5 = st->c[5], q6 = st->c[6], q7 = st->c[7];
+        size_t rem = steps;
+        while (rem > 0) {
+          --rem;
+          bool stop = false;
+          StepPreNoSampledB(st, q0, stop);
+          StepPreNoSampledB(st, q1, stop);
+          StepPreNoSampledB(st, q2, stop);
+          StepPreNoSampledB(st, q3, stop);
+          StepPreNoSampledB(st, q4, stop);
+          StepPreNoSampledB(st, q5, stop);
+          StepPreNoSampledB(st, q6, stop);
+          StepPreNoSampledB(st, q7, stop);
+          if (ABSL_PREDICT_FALSE(stop)) break;
+        }
+        st->c[0] = q0;
+        st->c[1] = q1;
+        st->c[2] = q2;
+        st->c[3] = q3;
+        st->c[4] = q4;
+        st->c[5] = q5;
+        st->c[6] = q6;
+        st->c[7] = q7;
+        return steps - rem;
+      }
+
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+      static ABSL_ATTRIBUTE_NOINLINE GOOGLE_MALLOC_SECTION size_t
+      ScanPostSampled8(TreatScanCtx* st,
+                       size_t steps) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        IterT q0 = st->c[0], q1 = st->c[1], q2 = st->c[2], q3 = st->c[3],
+              q4 = st->c[4], q5 = st->c[5], q6 = st->c[6], q7 = st->c[7];
+        size_t fk = st->fk_nobj;
+        size_t rem = steps;
+        auto sb = [&](IterT& it) ABSL_ATTRIBUTE_ALWAYS_INLINE {
+          TC_ASSERT(!(*it)->HasDenseSpans());
+          if (ABSL_PREDICT_FALSE((*it)->nobjects() > fk)) {
+            fk = SlowUnbackedPost(st, *it);
+          }
+          if (ABSL_PREDICT_FALSE((*it)->GetTagState().sampled_for_tagging)) {
+            HandleSampled(st, *it);
+          }
+          --it;
+        };
+        while (rem > 0) {
+          --rem;
+          sb(q0);
+          sb(q1);
+          sb(q2);
+          sb(q3);
+          sb(q4);
+          sb(q5);
+          sb(q6);
+          sb(q7);
+          if (ABSL_PREDICT_FALSE(!st->sampled_not_full)) break;
+        }
+        st->c[0] = q0;
+        st->c[1] = q1;
+        st->c[2] = q2;
+        st->c[3] = q3;
+        st->c[4] = q4;
+        st->c[5] = q5;
+        st->c[6] = q6;
+        st->c[7] = q7;
+        st->fk_nobj = fk;
+        return steps - rem;
+      }
+
+      static ABSL_ATTRIBUTE_NOINLINE GOOGLE_MALLOC_SECTION size_t
+      ScanPostSampledBounded8(TreatScanCtx* st,
+                              size_t steps) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        IterT q0 = st->c[0], q1 = st->c[1], q2 = st->c[2], q3 = st->c[3],
+              q4 = st->c[4], q5 = st->c[5], q6 = st->c[6], q7 = st->c[7];
+        size_t rem = steps;
+        while (rem > 0) {
+          --rem;
+          bool stop = false;
+          auto sbb = [&](IterT& it) ABSL_ATTRIBUTE_ALWAYS_INLINE {
+            TC_ASSERT(!(*it)->HasDenseSpans());
+            TC_ASSERT((*it)->nobjects() <= st->fk_nobj);
+            if (ABSL_PREDICT_FALSE((*it)->GetTagState().sampled_for_tagging)) {
+              HandleSampled(st, *it);
+              if (ABSL_PREDICT_FALSE(!st->sampled_not_full)) stop = true;
+            }
+            --it;
+          };
+          sbb(q0);
+          sbb(q1);
+          sbb(q2);
+          sbb(q3);
+          sbb(q4);
+          sbb(q5);
+          sbb(q6);
+          sbb(q7);
+          if (ABSL_PREDICT_FALSE(stop)) break;
+        }
+        st->c[0] = q0;
+        st->c[1] = q1;
+        st->c[2] = q2;
+        st->c[3] = q3;
+        st->c[4] = q4;
+        st->c[5] = q5;
+        st->c[6] = q6;
+        st->c[7] = q7;
+        return steps - rem;
+      }
+
+      static ABSL_ATTRIBUTE_NOINLINE GOOGLE_MALLOC_SECTION void
+      ScanPostNoSampled8(TreatScanCtx* st,
+                         size_t steps) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        IterT q0 = st->c[0], q1 = st->c[1], q2 = st->c[2], q3 = st->c[3],
+              q4 = st->c[4], q5 = st->c[5], q6 = st->c[6], q7 = st->c[7];
+        size_t fk = st->fk_nobj;
+        auto nb = [&](IterT& it) ABSL_ATTRIBUTE_ALWAYS_INLINE {
+          TC_ASSERT(!(*it)->HasDenseSpans());
+          if (ABSL_PREDICT_FALSE((*it)->nobjects() > fk)) {
+            fk = SlowUnbackedPost(st, *it);
+          }
+          --it;
+        };
+        while (steps > 0) {
+          --steps;
+          nb(q0);
+          nb(q1);
+          nb(q2);
+          nb(q3);
+          nb(q4);
+          nb(q5);
+          nb(q6);
+          nb(q7);
+        }
+        st->c[0] = q0;
+        st->c[1] = q1;
+        st->c[2] = q2;
+        st->c[3] = q3;
+        st->c[4] = q4;
+        st->c[5] = q5;
+        st->c[6] = q6;
+        st->c[7] = q7;
+        st->fk_nobj = fk;
+      }
+#endif
+    };
+
+    const auto end_sentinel = regular_alloc_.sparse[0].end();
+    const double treat_clock_now = static_cast<double>(clock_.now());
+    const double treat_interval_cycles =
+        absl::ToDoubleSeconds(kRecordInterval) * clock_.freq();
+    TreatScanCtx ctx{
+        .c = {end_sentinel, end_sentinel, end_sentinel, end_sentinel,
+              end_sentinel, end_sentinel, end_sentinel, end_sentinel},
+        .sampled_treat = &sampled_tracker_treatment,
+        .unbacked_treat = &unbacked_tracker_treatment,
+        .clock_now = treat_clock_now,
+        .record_interval_cycles = treat_interval_cycles,
+        .min_sampled_rt = std::numeric_limits<double>::max(),
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+        .filter = &filter,
+        .fk_nobj = 0,
+#endif
+        .sampled_not_full = true,
+        .has_any_sampled = false,
+    };
+
+    auto treat_unbacked =
+        [&](TrackerType& pt) ABSL_ATTRIBUTE_ALWAYS_INLINE GOOGLE_MALLOC_SECTION
+            ABSL_NO_THREAD_SAFETY_ANALYSIS {
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+              if (filter.active &&
+                  ABSL_PREDICT_TRUE(UnbackedCutoffFilter::KeyOf(pt) <=
+                                    filter.floor_key)) {
+                return;
+              }
+              if (ABSL_PREDICT_FALSE(
+                      !pt.GetHugePageResidencyState().maybe_hugepage_backed)) {
+                TreatScanCtx::SlowUnbackedPre(&ctx, &pt);
+              }
+#else
+              TreatScanCtx::SlowUnbackedPre(&ctx, &pt);
+#endif
+            };
+
+    auto treat_one =
+        [&](TrackerType& pt) ABSL_ATTRIBUTE_ALWAYS_INLINE GOOGLE_MALLOC_SECTION
+            ABSL_NO_THREAD_SAFETY_ANALYSIS {
+              if (ctx.sampled_not_full &&
+                  ABSL_PREDICT_FALSE(pt.GetTagState().sampled_for_tagging)) {
+                TreatScanCtx::HandleSampled(&ctx, &pt);
+              }
+              treat_unbacked(pt);
+            };
+
+    if (regular_alloc_partial_released_.sparse.size() > NHugePages(0)) {
+      regular_alloc_partial_released_.sparse.Iter(treat_one, /*start=*/0);
+    }
+    if (regular_alloc_partial_released_.dense.size() > NHugePages(0)) {
+      regular_alloc_partial_released_.dense.Iter(treat_one, /*start=*/0);
+    }
+    if (donated_alloc_.size() > NHugePages(0)) {
+      donated_alloc_.Iter(treat_one, /*start=*/0);
+    }
+    if (regular_alloc_.dense.size() > NHugePages(0)) {
+      regular_alloc_.dense.Iter(treat_one, /*start=*/0);
+    }
+    const size_t sparse_total =
+        regular_alloc_.sparse
+            .HintedTrackerLists<TrackerType, kNumLists>::size();
+    if (sparse_total > 0) {
+      ctx.has_any_sampled = false;
+      ctx.min_sampled_rt = std::numeric_limits<double>::max();
+      auto first_peek = regular_alloc_.sparse.PeekLeast(0);
+      if (first_peek.tracker != nullptr &&
+          (first_peek.index + 1 >= kNumLists ||
+           regular_alloc_.sparse.PeekLeast(first_peek.index + 1).tracker ==
+               nullptr)) {
+        const TList<TrackerType>& list =
+            regular_alloc_.sparse[first_peek.index];
+        const bool outer_sampled_not_full = ctx.sampled_not_full;
+        if (sparse_total >= 32 &&
+            regular_alloc_.HasWaypointsFor(first_peek.index, sparse_total)) {
+          const bool skip_sparse_sampled =
+              outer_sampled_not_full &&
+              regular_alloc_.SampledGuaranteedFresh(ctx.clock_now,
+                                                    ctx.record_interval_cycles);
+          if (skip_sparse_sampled) {
+            ctx.sampled_not_full = false;
+          }
+          for (size_t k = 0; k < 7; ++k) {
+            ctx.c[k] = list.at(regular_alloc_.mid(k));
+            --ctx.c[k];
+          }
+          ctx.c[7] = list.end();
+          --ctx.c[7];
+          size_t rem[8] = {
+              sparse_total >> 3,       (sparse_total + 1) >> 3,
+              (sparse_total + 2) >> 3, (sparse_total + 3) >> 3,
+              (sparse_total + 4) >> 3, (sparse_total + 5) >> 3,
+              (sparse_total + 6) >> 3, (sparse_total + 7) >> 3,
+          };
+
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+          if (!filter.active && rem[0] > 0 &&
+              ABSL_PREDICT_FALSE(!(*ctx.c[7])
+                                      ->GetHugePageResidencyState()
+                                      .maybe_hugepage_backed)) {
+            while (!filter.active && rem[0] > 0) {
+              for (size_t k = 0; k < 8; ++k) {
+                TrackerType* p = *ctx.c[k];
+                --ctx.c[k];
+                --rem[k];
+                TreatScanCtx::PrefillOne(&ctx, p);
+              }
+            }
+          }
+          if (!filter.active)
+#endif
+          {
+            if (ctx.sampled_not_full && rem[0] > 0) {
+              const size_t done = TreatScanCtx::ScanPreSampled8(&ctx, rem[0]);
+              for (size_t k = 0; k < 8; ++k) rem[k] -= done;
+            }
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+            if (!filter.active)
+#endif
+            {
+              if (rem[0] > 0) {
+                const size_t done =
+                    TreatScanCtx::ScanPreNoSampled8(&ctx, rem[0]);
+                for (size_t k = 0; k < 8; ++k) rem[k] -= done;
+              }
+            }
+          }
+
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+          if (filter.active) {
+            ctx.fk_nobj = static_cast<size_t>(filter.floor_key >> 1);
+            if (ctx.fk_nobj >= regular_alloc_.wp_max_nobj()) {
+              if (ctx.sampled_not_full && rem[0] > 0) {
+                const size_t done =
+                    TreatScanCtx::ScanPostSampledBounded8(&ctx, rem[0]);
+                for (size_t k = 0; k < 8; ++k) rem[k] -= done;
+              }
+              if (!ctx.sampled_not_full) {
+                for (size_t k = 0; k < 8; ++k) rem[k] = 0;
+              }
+            } else {
+              if (ctx.sampled_not_full && rem[0] > 0) {
+                const size_t done =
+                    TreatScanCtx::ScanPostSampled8(&ctx, rem[0]);
+                for (size_t k = 0; k < 8; ++k) rem[k] -= done;
+              }
+              if (rem[0] > 0) {
+                const size_t done = rem[0];
+                TreatScanCtx::ScanPostNoSampled8(&ctx, done);
+                for (size_t k = 0; k < 8; ++k) rem[k] -= done;
+              }
+            }
+          }
+#endif
+          for (size_t k = 0; k < 8; ++k) {
+            IterT& it = ctx.c[k];
+            size_t rk = rem[k];
+            while (rk > 0) {
+              TrackerType* p = *it;
+              --it;
+              --rk;
+              treat_one(*p);
+            }
+          }
+          if (skip_sparse_sampled) {
+            ctx.sampled_not_full = outer_sampled_not_full;
+          } else if (outer_sampled_not_full && ctx.sampled_not_full) {
+            regular_alloc_.RecordSampledScanComplete(ctx.has_any_sampled,
+                                                     ctx.min_sampled_rt);
+          }
+        } else {
+          auto f = list.begin();
+          auto b = list.end();
+          --b;
+          size_t rem = sparse_total;
+          const size_t o1 = sparse_total >> 3;
+          const size_t o2 = o1 + ((sparse_total + 1) >> 3);
+          const size_t o3 = o2 + ((sparse_total + 2) >> 3);
+          const size_t o4 = o3 + ((sparse_total + 3) >> 3);
+          const size_t o5 = o4 + ((sparse_total + 4) >> 3);
+          const size_t o6 = o5 + ((sparse_total + 5) >> 3);
+          const size_t o7 = o6 + ((sparse_total + 6) >> 3);
+          const size_t bs4 = sparse_total >= 32 ? (sparse_total - 1 - o5) : 0;
+          const size_t bs5 = sparse_total >= 32 ? (sparse_total - 1 - o6) : 0;
+          const size_t bs6 = sparse_total >= 32 ? (sparse_total - 1 - o7) : 0;
+          TrackerType* new_m[7] = {nullptr, nullptr, nullptr, nullptr,
+                                   nullptr, nullptr, nullptr};
+          size_t max_nobj = 0;
+          size_t steps = 0;
+          while (rem >= 2) {
+            if (sparse_total >= 32) {
+              if (ABSL_PREDICT_FALSE(steps == o1)) new_m[0] = *f;
+              if (ABSL_PREDICT_FALSE(steps == o2)) new_m[1] = *f;
+              if (ABSL_PREDICT_FALSE(steps == o3)) new_m[2] = *f;
+              if (ABSL_PREDICT_FALSE(steps == o4)) new_m[3] = *f;
+              if (ABSL_PREDICT_FALSE(steps == bs4)) new_m[4] = *b;
+              if (ABSL_PREDICT_FALSE(steps == bs5)) new_m[5] = *b;
+              if (ABSL_PREDICT_FALSE(steps == bs6)) new_m[6] = *b;
+            }
+            TrackerType* pf = *f;
+            ++f;
+            TrackerType* pb = *b;
+            --b;
+            rem -= 2;
+            ++steps;
+            max_nobj = std::max(max_nobj, pf->nobjects());
+            max_nobj = std::max(max_nobj, pb->nobjects());
+            treat_one(*pf);
+            treat_one(*pb);
+          }
+          if (sparse_total >= 32 && steps == o4) {
+            new_m[3] = *f;
+          }
+          if (rem == 1) {
+            TrackerType* pf = *f;
+            max_nobj = std::max(max_nobj, pf->nobjects());
+            treat_one(*pf);
+          }
+          if (sparse_total >= 32) {
+            regular_alloc_.SetWaypoints(first_peek.index, new_m, max_nobj);
+            if (outer_sampled_not_full && ctx.sampled_not_full) {
+              regular_alloc_.RecordSampledScanComplete(ctx.has_any_sampled,
+                                                       ctx.min_sampled_rt);
+            }
+          }
+        }
+      } else {
+        size_t pos = 0;
+        while (pos < kNumLists) {
+          auto peek = regular_alloc_.sparse.PeekLeast(pos);
+          if (peek.tracker == nullptr) break;
+          const TList<TrackerType>& list = regular_alloc_.sparse[peek.index];
+          auto f = list.begin();
+          auto b = list.end();
+          --b;
+          while (true) {
+            TrackerType* pf = *f;
+            TrackerType* pb = *b;
+            if (ABSL_PREDICT_FALSE(pf == pb)) {
+              treat_one(*pf);
+              break;
+            }
+            ++f;
+            const bool even_end = (f == b);
+            if (ABSL_PREDICT_TRUE(!even_end)) {
+              --b;
+            }
+            treat_one(*pf);
+            treat_one(*pb);
+            if (ABSL_PREDICT_FALSE(even_end)) {
+              break;
+            }
+          }
+          pos = peek.index + 1;
+        }
+      }
+    }
+    if (regular_alloc_released_.sparse.size() > NHugePages(0)) {
+      regular_alloc_released_.sparse.Iter(treat_one, /*start=*/0);
+    }
+    if (regular_alloc_released_.dense.size() > NHugePages(0)) {
+      regular_alloc_released_.dense.Iter(treat_one, /*start=*/0);
+    }
+  }
+
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  if (ABSL_PREDICT_TRUE(sampled_tracker_treatment.num_valid_trackers() == 0 &&
+                        unbacked_tracker_treatment.num_valid_trackers() == 0)) {
+    if (ABSL_PREDICT_FALSE(
+            (treatment_stats_.treated_pages_subreleased.raw_num() |
+             treatment_stats_.treated_pages_unbacked_subreleased.raw_num() |
+             treatment_stats_.treated_pages_stale_subreleased.raw_num()) !=
+            0)) {
+      treatment_stats_.treated_pages_subreleased = Length(0);
+      treatment_stats_.treated_pages_unbacked_subreleased = Length(0);
+      treatment_stats_.treated_pages_stale_subreleased = Length(0);
+    }
     return;
   }
 #endif
 
-  sampled_tracker_treatment.FinishSelection();
-  unbacked_tracker_treatment.FinishSelection();
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  const bool has_sampled = sampled_tracker_treatment.num_valid_trackers() > 0;
+  const bool has_unbacked = unbacked_tracker_treatment.num_valid_trackers() > 0;
+  if (has_sampled) sampled_tracker_treatment.FinishSelection();
+  if (has_unbacked) unbacked_tracker_treatment.FinishSelection();
 
   pageheap_lock.unlock();
-  sampled_tracker_treatment.Treat();
-  unbacked_tracker_treatment.Treat();
+  if (has_sampled) sampled_tracker_treatment.Treat();
+  if (has_unbacked) unbacked_tracker_treatment.Treat();
 
   HugePageTreatmentStats stats = unbacked_tracker_treatment.GetStats();
 
@@ -1924,8 +3110,27 @@ inline void HugePageFiller<TrackerType>::TreatHugepageTrackers(
         stats.collapse_time_max_cycles * 1000 / clock_.freq());
     UpdateMaxBackoffDelay(max_collapse_latency);
   }
+  if (has_sampled) sampled_tracker_treatment.Restore();
+  if (has_unbacked) unbacked_tracker_treatment.Restore();
+#else
+  sampled_tracker_treatment.FinishSelection();
+  unbacked_tracker_treatment.FinishSelection();
+
+  pageheap_lock.unlock();
+  sampled_tracker_treatment.Treat();
+  unbacked_tracker_treatment.Treat();
+
+  HugePageTreatmentStats stats = unbacked_tracker_treatment.GetStats();
+
+  pageheap_lock.lock();
+  if (stats.collapse_attempted > NHugePages(0)) {
+    absl::Duration max_collapse_latency = absl::Milliseconds(
+        stats.collapse_time_max_cycles * 1000 / clock_.freq());
+    UpdateMaxBackoffDelay(max_collapse_latency);
+  }
   sampled_tracker_treatment.Restore();
   unbacked_tracker_treatment.Restore();
+#endif
 
   unbacked_tracker_treatment.UpdateHugePageTreatmentStats(treatment_stats_);
 }
@@ -2054,10 +3259,10 @@ inline Length HugePageFiller<TrackerType>::HandleUnbackedHugePage(
   subrelease_stats_.total_pages_subreleased += unmapped_length;
   unmapped_ += unmapped_length;
   unmapping_unaccounted_ += unmapped_length;
-  AddToFillerList(tracker, FillerAppendOnFree::kDisabled);
   if (tracker->released()) {
     ClearWasReleased(tracker);
   }
+  AddToFillerList(tracker, FillerAppendOnFree::kDisabled);
   return unmapped_length;
 }
 
@@ -2493,14 +3698,40 @@ inline void HugePageFiller<TrackerType>::PrintInPbtxt(
 }
 
 template <class TrackerType>
-inline void HugePageFiller<TrackerType>::UpdateFillerStatsTracker(int64_t now) {
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void
+HugePageFiller<TrackerType>::UpdateFillerStatsTracker(int64_t now) {
   StatsTrackerType::SubreleaseStats stats;
   stats.num_pages = pages_allocated();
   stats.free_pages = free_pages();
   stats.unmapped_pages = unmapped_pages();
   stats.num_pages_subreleased = subrelease_stats_.num_pages_subreleased;
   fillerstats_tracker_.Report(stats, now);
-  subrelease_stats_.reset();
+  if (ABSL_PREDICT_FALSE((stats.num_pages_subreleased.raw_num() |
+                          subrelease_stats_.num_hugepages_broken.raw_num()) !=
+                         0)) {
+    subrelease_stats_.reset();
+  }
+}
+
+template <class TrackerType>
+inline size_t HugePageFiller<TrackerType>::SparseIndexFor(
+    const TrackerType& pt, Length longest) const {
+  TC_ASSERT(!pt.empty());
+  TC_ASSERT(!pt.HasDenseSpans());
+  const size_t na = pt.nallocs();
+  TC_ASSERT_GE(na, 1);
+  const size_t neg_ceil_log = __builtin_clzl(2 * na - 1);
+  constexpr size_t kOffset = __builtin_clzl(1) - (kChunks - 1);
+  const size_t base_u = std::max(neg_ceil_log, kOffset) - kOffset;
+  if (ABSL_PREDICT_TRUE(na < 6)) {
+    TC_ASSERT_LT(base_u, kChunks);
+    return base_u;
+  }
+  const size_t sub =
+      static_cast<size_t>(base_u > 0 && pt.free_pages() > longest);
+  const size_t i = base_u - sub;
+  TC_ASSERT_LT(i, kChunks);
+  return i;
 }
 
 template <class TrackerType>
@@ -2512,22 +3743,7 @@ inline size_t HugePageFiller<TrackerType>::IndexFor(
   // dimension is the longest-free-range and the second one uses nallocs. So,
   // for dense spans, there is no need to distribute them using nallocs again.
   if (pt.HasDenseSpans()) return 0;
-
-  // Prefer to allocate from hugepages with many allocations already present;
-  // spaced logarithmically.
-  const size_t na = pt.nallocs();
-  // This equals 63 - ceil(log2(na))
-  // (or 31 if size_t is 4 bytes, etc.)
-  const size_t neg_ceil_log = __builtin_clzl(2 * na - 1);
-
-  // We want the same spread as neg_ceil_log, but spread over [0,
-  // kChunks) (clamped at the left edge) instead of [0, 64). So
-  // subtract off the difference (computed by forcing na=1 to
-  // kChunks - 1.)
-  const size_t kOffset = __builtin_clzl(1) - (kChunks - 1);
-  const size_t i = std::max(neg_ceil_log, kOffset) - kOffset;
-  TC_ASSERT_LT(i, kChunks);
-  return i;
+  return SparseIndexFor(pt, pt.longest_free_range());
 }
 
 template <class TrackerType>
@@ -2558,14 +3774,14 @@ inline void HugePageFiller<TrackerType>::RemoveFromFillerList(TrackerType* pt) {
     const AccessDensityPrediction type = pt->HasDenseSpans()
                                              ? AccessDensityPrediction::kDense
                                              : AccessDensityPrediction::kSparse;
-    TC_ASSERT_GT(n_in_flight_release_[type], NHugePages(0));
+    TC_ASSERT_GT(n_in_flight_release_[type], 0);
     --n_in_flight_release_[type];
     TC_ASSERT_GE(n_used_partial_released_[type], pt->used_pages());
     n_used_partial_released_[type] -= pt->used_pages();
     return;
   }
 
-  if (pt->donated()) {
+  if (ABSL_PREDICT_FALSE(pt->donated())) {
     Length longest = pt->longest_free_range();
     TC_ASSERT_LT(longest, kPagesPerHugePage);
     donated_alloc_.Remove(pt, longest.raw_num());
@@ -2575,11 +3791,14 @@ inline void HugePageFiller<TrackerType>::RemoveFromFillerList(TrackerType* pt) {
   const AccessDensityPrediction type = pt->HasDenseSpans()
                                            ? AccessDensityPrediction::kDense
                                            : AccessDensityPrediction::kSparse;
-  size_t i = ListFor(*pt);
+  const size_t i = type == AccessDensityPrediction::kDense
+                       ? DenseListFor(pt->nallocs())
+                       : SparseListFor(pt->longest_free_range(), IndexFor(*pt));
 
-  if (!pt->released() &&
-      (pt->unbroken() ||
-       subrelease_unbacked_mode_ == SubreleaseUnbackedMode::kDisabled)) {
+  if (ABSL_PREDICT_TRUE(
+          !pt->released() &&
+          (pt->unbroken() ||
+           subrelease_unbacked_mode_ == SubreleaseUnbackedMode::kDisabled))) {
     regular_alloc_.Remove(pt, i, type);
   } else if (pt->free_pages() <= pt->released_pages()) {
     regular_alloc_released_.Remove(pt, i, type);
@@ -2631,7 +3850,7 @@ inline void HugePageFiller<TrackerType>::AddToFillerList(
     return;
   }
 
-  if (longest == kPagesPerHugePage) {
+  if (ABSL_PREDICT_FALSE(longest == kPagesPerHugePage)) {
     TC_ASSERT(pt->empty());
     TC_ASSERT(pt->DontFreeTracker());
     fully_freed_trackers_.prepend(pt);
@@ -2642,16 +3861,21 @@ inline void HugePageFiller<TrackerType>::AddToFillerList(
   // regular alloc. This allows the algorithm to keep using it (we had to be
   // desperate to use it in the first place), and thus preserves the other
   // donated allocs.
-  pt->set_donated(false);
+  if (ABSL_PREDICT_FALSE(pt->donated())) {
+    pt->set_donated(false);
+  }
 
   const AccessDensityPrediction type = pt->HasDenseSpans()
                                            ? AccessDensityPrediction::kDense
                                            : AccessDensityPrediction::kSparse;
-  size_t i = ListFor(*pt);
+  const size_t i = type == AccessDensityPrediction::kDense
+                       ? DenseListFor(pt->nallocs())
+                       : SparseListFor(longest, IndexFor(*pt));
 
-  if (!pt->released() &&
-      (pt->unbroken() ||
-       subrelease_unbacked_mode_ == SubreleaseUnbackedMode::kDisabled)) {
+  if (ABSL_PREDICT_TRUE(
+          !pt->released() &&
+          (pt->unbroken() ||
+           subrelease_unbacked_mode_ == SubreleaseUnbackedMode::kDisabled))) {
     regular_alloc_.Add(pt, i, type, append);
   } else if (pt->free_pages() <= pt->released_pages()) {
     regular_alloc_released_.Add(pt, i, type, append);
@@ -2697,13 +3921,12 @@ inline double HugePageFiller<TrackerType>::hugepage_frac() const {
 template <class TrackerType>
 template <typename F>
 void HugePageFiller<TrackerType>::ForEachHugePage(const F& func) {
-  donated_alloc_.Iter(func, 0);
-  regular_alloc_.sparse.Iter(func, 0);
-  regular_alloc_.dense.Iter(func, 0);
-  regular_alloc_partial_released_.sparse.Iter(func, 0);
-  regular_alloc_partial_released_.dense.Iter(func, 0);
-  regular_alloc_released_.sparse.Iter(func, 0);
-  regular_alloc_released_.dense.Iter(func, 0);
+  if (donated_alloc_.size() > NHugePages(0)) {
+    donated_alloc_.Iter(func, 0);
+  }
+  regular_alloc_.Iter(func);
+  regular_alloc_partial_released_.Iter(func);
+  regular_alloc_released_.Iter(func);
 }
 
 // Helper for stat functions.

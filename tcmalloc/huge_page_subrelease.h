@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <limits>
 
 #include "absl/base/optimization.h"
 #include "absl/strings/string_view.h"
@@ -66,10 +67,10 @@ class SkippedSubreleaseCorrectnessTracker {
 
   explicit constexpr SkippedSubreleaseCorrectnessTracker(
       Clock clock, absl::Duration w, absl::Duration correctness_interval)
-      : epoch_length_(w / kSlots),
-        correctness_interval_(correctness_interval),
+      : correctness_window_ns_(
+            absl::ToInt64Nanoseconds(correctness_interval + w / kSlots)),
         last_confirmed_peak_(0),
-        tracker_(clock, epoch_length_) {}
+        tracker_(clock, w / kSlots) {}
 
   // Not copyable or movable
   SkippedSubreleaseCorrectnessTracker(
@@ -128,7 +129,7 @@ class SkippedSubreleaseCorrectnessTracker {
           largest_peak_already_confirmed =
               std::max(largest_peak_already_confirmed, e.max_confirmed_peak);
         },
-        correctness_interval_ + epoch_length_);
+        absl::Nanoseconds(correctness_window_ns_));
 
     last_confirmed_peak_ = std::max(last_confirmed_peak_, current_peak);
   }
@@ -179,14 +180,7 @@ class SkippedSubreleaseCorrectnessTracker {
     }
   };
 
-  const absl::Duration epoch_length_;
-
-  // How long from the time of the decision (i.e., skipped pages) do we have
-  // before the decision will be determined incorrect? The purpose is the
-  // skipped pages would only create realized fragmentation if actual peaks in
-  // this interval are smaller than the predicted demand peak (i.e., we reserved
-  // too many free pages).
-  const absl::Duration correctness_interval_;
+  const int64_t correctness_window_ns_;
 
   // The largest peak we processed this epoch. This is required to avoid us
   // double-counting correctly predicted decisions.
@@ -242,6 +236,12 @@ struct SubreleaseStats {
 
   void reset() {
     TC_ASSERT_GE(num_pages_subreleased, num_already_counted_pages_subreleased);
+    if (ABSL_PREDICT_TRUE((num_pages_subreleased.raw_num() |
+                           num_already_counted_pages_subreleased.raw_num() |
+                           num_partial_alloc_pages_subreleased.raw_num() |
+                           num_hugepages_broken.raw_num()) == 0)) {
+      return;
+    }
     total_pages_subreleased +=
         num_pages_subreleased - num_already_counted_pages_subreleased;
     total_partial_alloc_pages_subreleased +=
@@ -272,12 +272,12 @@ class SubreleaseStatsTracker {
 
   explicit constexpr SubreleaseStatsTracker(Clock clock, absl::Duration w,
                                             absl::Duration summary_interval)
-      : window_(w),
-        epoch_length_(window_ / kSlots),
-        summary_interval_(summary_interval),
-        summary_epochs_(summary_interval_ / epoch_length_),
-        tracker_(clock, epoch_length_),
-        skipped_subrelease_correctness_(clock, w, summary_interval_) {
+      : window_ns_(absl::ToInt64Nanoseconds(w)),
+        epoch_ticks_(static_cast<uint64_t>(absl::ToDoubleSeconds(w / kSlots) *
+                                           clock.freq())),
+        summary_interval_ns_(absl::ToInt64Nanoseconds(summary_interval)),
+        tracker_(clock, w / kSlots),
+        skipped_subrelease_correctness_(clock, w, summary_interval) {
     // The summary_interval is used in two trackers: SubreleaseStatsTracker for
     // evaluating realized fragmentation, and
     // SkippedSubreleaseCorrectnessTracker for evaluating the correctness of
@@ -290,20 +290,72 @@ class SubreleaseStatsTracker {
   SubreleaseStatsTracker(const SubreleaseStatsTracker&) = delete;
   SubreleaseStatsTracker& operator=(const SubreleaseStatsTracker&) = delete;
 
-  void Report(const SubreleaseStats& stats, int64_t now) {
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void Report(const SubreleaseStats& stats,
+                                           int64_t now) {
+    const Length total_free = stats.free_pages + stats.unmapped_pages;
+    if (ABSL_PREDICT_TRUE(now >= fast_epoch_lo_ && now < fast_epoch_hi_ &&
+                          stats.num_pages_subreleased == Length(0) &&
+                          stats.num_pages.raw_num() >= fast_min_demand_ &&
+                          stats.num_pages.raw_num() <= fast_max_demand_ &&
+                          total_free.raw_num() >= fast_min_free_ &&
+                          stats.free_pages.raw_num() >=
+                              fast_min_free_backed_)) {
+      return;
+    }
+    ReportSlow(stats, now);
+  }
+
+  ABSL_ATTRIBUTE_NOINLINE void ReportSlow(const SubreleaseStats& stats,
+                                          int64_t now) {
+    const bool was_in_fast_epoch =
+        (now >= fast_epoch_lo_ && now < fast_epoch_hi_);
     if (ABSL_PREDICT_FALSE(tracker_.Report(stats, now))) {
       if (ABSL_PREDICT_FALSE(pending_skipped().count > 0)) {
         Length peak = stats.num_pages;
-        // Consider the peak in the most recent record that reported within the
-        // summary interval to confirm the correctness of any recent subrelease
-        // decisions.
         auto most_recent_record = tracker_.GetMostRecentRecord();
-        if (most_recent_record.epoch_taken <= summary_epochs_) {
+        const size_t summary_epochs =
+            static_cast<size_t>(summary_interval_dur() / epoch_length());
+        if (most_recent_record.epoch_taken <= summary_epochs) {
           peak = std::max(peak, most_recent_record.data.max_demand_pages);
         }
         skipped_subrelease_correctness_.ReportUpdatedPeak(peak, now);
       }
     }
+    const Length total_free = stats.free_pages + stats.unmapped_pages;
+    constexpr size_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+    if (ABSL_PREDICT_FALSE(epoch_ticks_ == 0 || now < 0 ||
+                           stats.num_pages.raw_num() > kMaxU32 ||
+                           total_free.raw_num() > kMaxU32)) {
+      fast_epoch_lo_ = 1;
+      fast_epoch_hi_ = 0;
+      return;
+    }
+    if (was_in_fast_epoch) {
+      const uint32_t demand = static_cast<uint32_t>(stats.num_pages.raw_num());
+      const uint32_t free_all = static_cast<uint32_t>(total_free.raw_num());
+      const uint32_t free_b = static_cast<uint32_t>(stats.free_pages.raw_num());
+      fast_min_demand_ = std::min(fast_min_demand_, demand);
+      fast_max_demand_ = std::max(fast_max_demand_, demand);
+      fast_min_free_ = std::min(fast_min_free_, free_all);
+      fast_min_free_backed_ = std::min(fast_min_free_backed_, free_b);
+      return;
+    }
+    const uint64_t ep = static_cast<uint64_t>(now) / epoch_ticks_;
+    const uint64_t max_ep =
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) /
+        epoch_ticks_;
+    if (ABSL_PREDICT_FALSE(ep >= max_ep)) {
+      fast_epoch_lo_ = 1;
+      fast_epoch_hi_ = 0;
+      return;
+    }
+    fast_epoch_lo_ = static_cast<int64_t>(ep * epoch_ticks_);
+    fast_epoch_hi_ = static_cast<int64_t>((ep + 1) * epoch_ticks_);
+    const uint32_t demand = static_cast<uint32_t>(stats.num_pages.raw_num());
+    fast_min_demand_ = demand;
+    fast_max_demand_ = demand;
+    fast_min_free_ = static_cast<uint32_t>(total_free.raw_num());
+    fast_min_free_backed_ = static_cast<uint32_t>(stats.free_pages.raw_num());
   }
 
   void Print(Printer& out, absl::string_view field) const;
@@ -318,11 +370,11 @@ class SubreleaseStatsTracker {
   // realized fragemenation interval, we report that we made the correct
   // decision.
   [[nodiscard]] Length GetRecentPeak(absl::Duration peak_interval) {
-    last_skip_subrelease_intervals_.peak_interval =
-        std::max(std::min(peak_interval, window_), absl::ZeroDuration());
-    // Being precise about the interval length as the tracker can hold records
-    // outside the window_ .
-    return CalculateDemandPeak(last_skip_subrelease_intervals_.peak_interval);
+    const absl::Duration clamped_peak =
+        std::max(std::min(peak_interval, window_dur()), absl::ZeroDuration());
+    last_skip_peak_ms_ =
+        static_cast<uint32_t>(absl::ToInt64Milliseconds(clamped_peak));
+    return CalculateDemandPeak(clamped_peak);
   }
 
   // Calculates demand requirements for the skip subrelease: we do not
@@ -335,7 +387,7 @@ class SubreleaseStatsTracker {
   // spikes. The demand is capped to the peak observed in the history window.
   [[nodiscard]] Length GetRecentDemand(absl::Duration short_interval,
                                        absl::Duration long_interval) {
-    return GetRecentDemand(short_interval, long_interval, window_);
+    return GetRecentDemand(short_interval, long_interval, window_dur());
   }
 
   // Calculates demand requirements for the skip subrelease: we do not
@@ -362,6 +414,8 @@ class SubreleaseStatsTracker {
     if (pages == Length(0)) {
       return;
     }
+    fast_epoch_lo_ = 1;
+    fast_epoch_hi_ = 0;
     skipped_subrelease_correctness_.ReportSkippedSubreleasePages(pages,
                                                                  peak_pages);
   }
@@ -420,7 +474,7 @@ class SubreleaseStatsTracker {
                 std::min(min_free_backed, e.min_free_backed_pages);
           }
         },
-        summary_interval_);
+        summary_interval_dur());
     min_free_backed =
         (min_free_backed == Length::max()) ? Length(0) : min_free_backed;
     return min_free_backed;
@@ -443,24 +497,41 @@ class SubreleaseStatsTracker {
       return SubreleaseStatsEntry();
     }
 
-    void Report(const SubreleaseStats& e) {
-      if (empty()) {
+    ABSL_ATTRIBUTE_ALWAYS_INLINE void Report(const SubreleaseStats& e) {
+      if (ABSL_PREDICT_FALSE(empty())) {
         min_demand_pages = e.num_pages;
         max_demand_pages = e.num_pages;
         max_demand_free_pages = e.free_pages;
         max_demand_unmapped_pages = e.unmapped_pages;
-      } else {
-        min_demand_pages = std::min(min_demand_pages, e.num_pages);
-        if (e.num_pages > max_demand_pages) {
-          max_demand_pages = e.num_pages;
-          max_demand_free_pages = e.free_pages;
-          max_demand_unmapped_pages = e.unmapped_pages;
-        }
+        min_free_pages = e.free_pages + e.unmapped_pages;
+        min_free_backed_pages = e.free_pages;
+        num_pages_subreleased = e.num_pages_subreleased;
+        return;
       }
 
-      min_free_pages =
-          std::min(min_free_pages, e.free_pages + e.unmapped_pages);
-      min_free_backed_pages = std::min(min_free_backed_pages, e.free_pages);
+      const Length total_free = e.free_pages + e.unmapped_pages;
+      if (ABSL_PREDICT_TRUE(e.num_pages >= min_demand_pages &&
+                            e.num_pages <= max_demand_pages &&
+                            total_free >= min_free_pages &&
+                            e.free_pages >= min_free_backed_pages &&
+                            e.num_pages_subreleased == Length(0))) {
+        return;
+      }
+
+      if (e.num_pages < min_demand_pages) {
+        min_demand_pages = e.num_pages;
+      } else if (e.num_pages > max_demand_pages) {
+        max_demand_pages = e.num_pages;
+        max_demand_free_pages = e.free_pages;
+        max_demand_unmapped_pages = e.unmapped_pages;
+      }
+
+      if (total_free < min_free_pages) {
+        min_free_pages = total_free;
+      }
+      if (e.free_pages < min_free_backed_pages) {
+        min_free_backed_pages = e.free_pages;
+      }
 
       // Subrelease stats
       num_pages_subreleased += e.num_pages_subreleased;
@@ -473,7 +544,7 @@ class SubreleaseStatsTracker {
   // <peak_interval>.
   [[nodiscard]] Length CalculateDemandPeak(absl::Duration peak_interval) {
     peak_interval =
-        std::max(std::min(peak_interval, window_), absl::ZeroDuration());
+        std::max(std::min(peak_interval, window_dur()), absl::ZeroDuration());
     Length max_demand_pages;
     tracker_.IterBackwards(
         [&](size_t offset, size_t epoch_delta, const SubreleaseStatsEntry& e) {
@@ -497,10 +568,14 @@ class SubreleaseStatsTracker {
         long_interval > absl::ZeroDuration()) {
       short_interval = std::min(short_interval, long_interval);
     }
-    last_skip_subrelease_intervals_.short_interval =
-        std::max(std::min(short_interval, window_), absl::ZeroDuration());
-    last_skip_subrelease_intervals_.long_interval =
-        std::max(std::min(long_interval, window_), absl::ZeroDuration());
+    const absl::Duration clamped_short =
+        std::max(std::min(short_interval, window_dur()), absl::ZeroDuration());
+    const absl::Duration clamped_long =
+        std::max(std::min(long_interval, window_dur()), absl::ZeroDuration());
+    last_skip_short_ms_ =
+        static_cast<uint32_t>(absl::ToInt64Milliseconds(clamped_short));
+    last_skip_long_ms_ =
+        static_cast<uint32_t>(absl::ToInt64Milliseconds(clamped_long));
     Length short_term_fluctuation_pages, long_term_trend_pages;
     tracker_.IterBackwards(
         [&](size_t offset, size_t epoch_delta, const SubreleaseStatsEntry& e) {
@@ -514,7 +589,7 @@ class SubreleaseStatsTracker {
             }
           }
         },
-        last_skip_subrelease_intervals_.short_interval);
+        clamped_short);
     tracker_.IterBackwards(
         [&](size_t offset, size_t epoch_delta, const SubreleaseStatsEntry& e) {
           if (!e.empty()) {
@@ -525,25 +600,39 @@ class SubreleaseStatsTracker {
             }
           }
         },
-        last_skip_subrelease_intervals_.long_interval);
+        clamped_long);
     return short_term_fluctuation_pages + long_term_trend_pages;
   }
 
-  const absl::Duration window_;
-  const absl::Duration epoch_length_;
+  [[nodiscard]] constexpr absl::Duration window_dur() const {
+    return absl::Nanoseconds(window_ns_);
+  }
+  [[nodiscard]] constexpr absl::Duration summary_interval_dur() const {
+    return absl::Nanoseconds(summary_interval_ns_);
+  }
+  [[nodiscard]] constexpr absl::Duration epoch_length() const {
+    return window_dur() / kSlots;
+  }
+
+  const int64_t window_ns_;
+  const uint64_t epoch_ticks_;
+  int64_t fast_epoch_lo_{1};
+  int64_t fast_epoch_hi_{0};
+  uint32_t fast_min_demand_{0};
+  uint32_t fast_max_demand_{0};
+  uint32_t fast_min_free_{0};
+  uint32_t fast_min_free_backed_{0};
   // The tracker reports pages that have been free for at least this interval,
   // as well as peaks within this interval. The interval is also used for
   // deciding correctness of skipped subreleases by associating past skipping
   // decisions to peaks within this interval.
-  const absl::Duration summary_interval_;
-  const int64_t summary_epochs_;
+  const int64_t summary_interval_ns_;
+  uint32_t last_skip_peak_ms_{0};
+  uint32_t last_skip_short_ms_{0};
+  uint32_t last_skip_long_ms_{0};
 
   TimeSeriesTracker<SubreleaseStatsEntry, SubreleaseStats, kSlots> tracker_;
   SkippedSubreleaseCorrectnessTracker<kSlots> skipped_subrelease_correctness_;
-
-  // Records most recent intervals for skipping subreleases, for reporting and
-  // debugging only.
-  SkipSubreleaseIntervals last_skip_subrelease_intervals_;
 };
 
 // Evaluates a/b, avoiding division by zero.
@@ -554,9 +643,9 @@ class SubreleaseStatsTracker {
 template <size_t kSlots>
 void SubreleaseStatsTracker<kSlots>::Print(Printer& out,
                                            absl::string_view field) const {
-  NumberOfFreePages free_pages = min_free_pages(summary_interval_);
+  NumberOfFreePages free_pages = min_free_pages(summary_interval_dur());
   out.printf("%s: time series over %d min interval\n\n", field,
-             absl::ToInt64Minutes(summary_interval_));
+             absl::ToInt64Minutes(summary_interval_dur()));
 
   // Realized fragmentation is equivalent to backed minimum free pages over a
   // 5-min interval. It is printed for convenience but not included in pbtxt.
@@ -576,7 +665,7 @@ void SubreleaseStatsTracker<kSlots>::Print(Printer& out,
           }
         }
       },
-      summary_interval_);
+      summary_interval_dur());
 
   out.printf("%s: at peak demand: %v pages (and %v free, %v unmapped)\n", field,
              at_peak_demand.max_demand_pages,
@@ -588,9 +677,9 @@ void SubreleaseStatsTracker<kSlots>::Print(Printer& out,
       " pages) were skipped due to either recent (%ds) peaks, or the sum of"
       " short-term (%ds) fluctuations and long-term (%ds) trends.\n",
       field, total_skipped().count, total_skipped().pages,
-      absl::ToInt64Seconds(last_skip_subrelease_intervals_.peak_interval),
-      absl::ToInt64Seconds(last_skip_subrelease_intervals_.short_interval),
-      absl::ToInt64Seconds(last_skip_subrelease_intervals_.long_interval));
+      absl::ToInt64Seconds(absl::Milliseconds(last_skip_peak_ms_)),
+      absl::ToInt64Seconds(absl::Milliseconds(last_skip_short_ms_)),
+      absl::ToInt64Seconds(absl::Milliseconds(last_skip_long_ms_)));
 
   Length skipped_pages = total_skipped().pages - pending_skipped().pages;
   double correctly_skipped_pages_percentage =
@@ -606,7 +695,7 @@ void SubreleaseStatsTracker<kSlots>::Print(Printer& out,
       "fragmentation.\n",
       field, correctly_skipped_count_percentage, pending_skipped().count,
       correctly_skipped_pages_percentage, pending_skipped().pages,
-      absl::ToInt64Seconds(summary_interval_));
+      absl::ToInt64Seconds(summary_interval_dur()));
 
   // Print subrelease stats
   Length total_subreleased;
@@ -616,9 +705,9 @@ void SubreleaseStatsTracker<kSlots>::Print(Printer& out,
           total_subreleased += e.num_pages_subreleased;
         }
       },
-      window_);
+      window_dur());
   out.printf("%s: Subrelease stats last %d min: total %v pages subreleased.\n",
-             field, static_cast<int64_t>(absl::ToInt64Minutes(window_)),
+             field, static_cast<int64_t>(absl::ToInt64Minutes(window_dur())),
              total_subreleased);
 }
 
@@ -628,13 +717,9 @@ void SubreleaseStatsTracker<kSlots>::PrintSubreleaseStatsInPbtxt(
   PbtxtRegion region = hpaa.CreateSubRegion(field);
   region.PrintI64(
       "skipped_subrelease_interval_ms",
-      absl::ToInt64Milliseconds(last_skip_subrelease_intervals_.peak_interval));
-  region.PrintI64("skipped_subrelease_short_interval_ms",
-                  absl::ToInt64Milliseconds(
-                      last_skip_subrelease_intervals_.short_interval));
-  region.PrintI64(
-      "skipped_subrelease_long_interval_ms",
-      absl::ToInt64Milliseconds(last_skip_subrelease_intervals_.long_interval));
+      absl::ToInt64Milliseconds(absl::Milliseconds(last_skip_peak_ms_)));
+  region.PrintI64("skipped_subrelease_short_interval_ms", last_skip_short_ms_);
+  region.PrintI64("skipped_subrelease_long_interval_ms", last_skip_long_ms_);
   region.PrintI64("skipped_subrelease_pages", total_skipped().pages.raw_num());
   region.PrintI64("correctly_skipped_subrelease_pages",
                   correctly_skipped().pages.raw_num());
@@ -645,19 +730,19 @@ void SubreleaseStatsTracker<kSlots>::PrintSubreleaseStatsInPbtxt(
                   correctly_skipped().count);
   region.PrintI64("pending_skipped_subrelease_count", pending_skipped().count);
   region.PrintI64("next_peak_interval_ms",
-                  absl::ToInt64Milliseconds(summary_interval_));
+                  absl::ToInt64Milliseconds(summary_interval_dur()));
 }
 
 template <size_t kSlots>
 void SubreleaseStatsTracker<kSlots>::PrintTimeseriesStatsInPbtxt(
     PbtxtRegion& hpaa, absl::string_view field) const {
   PbtxtRegion region = hpaa.CreateSubRegion(field);
-  region.PrintI64("window_ms", absl::ToInt64Milliseconds(epoch_length_));
+  region.PrintI64("window_ms", absl::ToInt64Milliseconds(epoch_length()));
   region.PrintI64("epochs", kSlots);
 
-  NumberOfFreePages free_pages = min_free_pages(summary_interval_);
+  NumberOfFreePages free_pages = min_free_pages(summary_interval_dur());
   region.PrintI64("min_free_pages_interval_ms",
-                  absl::ToInt64Milliseconds(summary_interval_));
+                  absl::ToInt64Milliseconds(summary_interval_dur()));
   region.PrintI64("min_free_pages", free_pages.free.raw_num());
   region.PrintI64("min_free_backed_pages", free_pages.free_backed.raw_num());
 
@@ -666,7 +751,7 @@ void SubreleaseStatsTracker<kSlots>::PrintTimeseriesStatsInPbtxt(
       [&](size_t offset, size_t epoch_delta,
           const SubreleaseStatsEntry& e) GOOGLE_MALLOC_SECTION {
         accumulated_delta_ms +=
-            absl::ToInt64Milliseconds(epoch_delta * epoch_length_);
+            absl::ToInt64Milliseconds(epoch_delta * epoch_length());
         auto subregion = region.CreateSubRegion("measurements");
         subregion.PrintI64("epoch", offset);
         subregion.PrintI64("time_offset_ms", accumulated_delta_ms);
