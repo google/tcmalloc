@@ -92,7 +92,7 @@ enum class TokenId : uint8_t {
 };
 
 constexpr hot_cold_t kDefaultMinHotAccessHint =
-    static_cast<tcmalloc::hot_cold_t>(1);
+    static_cast<tcmalloc::hot_cold_t>(2);
 
 }  // namespace tcmalloc
 
