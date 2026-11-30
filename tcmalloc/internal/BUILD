@@ -1197,6 +1197,7 @@ cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@do_not_use_for_gloop_visibility_only//gloop/util/gtl:c_memset",
     ],
 )
 
@@ -1286,8 +1287,10 @@ cc_test(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
         "@com_googlesource_code_re2//:re2",
+        "@do_not_use_for_gloop_visibility_only//gloop/util/gtl:c_memset",
     ],
 )
 
@@ -1618,6 +1621,8 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@do_not_use_for_gloop_visibility_only//gloop/util/gtl:c_memmove",
     ],
 )
 
