@@ -20,6 +20,7 @@
 
 #include "absl/base/internal/cycleclock.h"
 #include "absl/base/optimization.h"
+#include "tcmalloc/internal/pause.h"
 
 // TODO(b/29448043): Remove this latency injection functionality.
 
@@ -36,11 +37,7 @@ class ScopedDelay {
     }
     int64_t start = absl::base_internal::CycleClock::Now();
     while (absl::base_internal::CycleClock::Now() - start < cycles) {
-#if defined(__x86_64__)
-      __asm__ __volatile__("pause\n");
-#elif defined(__aarch64__)
-      __asm__ __volatile__("yield\n");
-#endif
+      PauseCPU();
     }
 #endif
   }

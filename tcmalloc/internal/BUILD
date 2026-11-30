@@ -1052,6 +1052,7 @@ cc_library(
         ":logging",
         ":mincore",
         ":optimization",
+        ":pause",
         ":percpu",
         ":prefetch",
         ":sysinfo",
@@ -1800,9 +1801,17 @@ cc_library(
     copts = TCMALLOC_DEFAULT_COPTS,
     visibility = ["//tcmalloc:__subpackages__"],
     deps = [
+        ":pause",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
     ],
+)
+
+cc_library(
+    name = "pause",
+    hdrs = ["pause.h"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    visibility = ["//tcmalloc:__subpackages__"],
 )
 
 cc_test(

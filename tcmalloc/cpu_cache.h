@@ -110,9 +110,7 @@ constexpr inline uint8_t kMaxBasePerCpuShift = 18;
 constexpr inline uint8_t kNumPossiblePerCpuShifts =
     kMaxBasePerCpuShift - kInitialBasePerCpuShift + 1;
 
-constexpr inline uint8_t kResizeSlabCopies = 2;
-constexpr inline uint8_t kTotalPossibleSlabs =
-    kNumPossiblePerCpuShifts * kResizeSlabCopies;
+constexpr inline uint8_t kTotalPossibleSlabs = kNumPossiblePerCpuShifts;
 
 // Translates from a shift value to the offset of that shift in arrays of
 // possible shift values.
@@ -1054,22 +1052,24 @@ class CpuCache {
 
   // <shift_offset> is the offset of the shift in slabs_by_shift_. Note that we
   // can't calculate this from `shift` directly due to numa shift.
-  // Returns the allocated slabs and the number of reused bytes.
-  [[nodiscard]] std::pair<void*, size_t> AllocOrReuseSlabs(
+  [[nodiscard]] void* AllocSlabs(
       absl::FunctionRef<void*(size_t, std::align_val_t)> alloc,
-      subtle::percpu::Shift shift, int num_cpus, uint8_t shift_offset,
-      uint8_t resize_offset);
+      subtle::percpu::Shift shift, int num_cpus);
 
   // madvise-away slab memory, pointed to by <slab_addr> of size <slab_size>.
   void MadviseAwaySlabs(void* slab_addr, size_t slab_size,
                         bool skip_nohugepage);
 
-  // Replaces the active slabs: `prepare_slabs` allocates or reuses the new
-  // slabs (returning them and the number of reused bytes, as
-  // AllocOrReuseSlabs does), `resize` swaps them in while every
-  // resize_[cpu].lock is held, and the old slabs are then madvised away.
-  void ReplaceSlabs(absl::FunctionRef<std::pair<void*, size_t>()> prepare_slabs,
+  // Replaces the active slabs: `alloc_slabs` allocates the new slabs,
+  // `resize` swaps them in while every resize_[cpu].lock is held,
+  // and the old slabs are then madvised away.
+  void ReplaceSlabs(absl::FunctionRef<void*()> alloc_slabs,
                     absl::FunctionRef<ResizeSlabsInfo(void* new_slabs)> resize);
+
+  // Changes max capacities without allocating a new slab or stopping the CPUs
+  // entirely. See TcmallocSlab::ResizeMaxCapacitiesInPlace().
+  void ResizeMaxCapacitiesInPlace(
+      const std::array<std::atomic<uint16_t>, kNumClasses>& new_max_capacity);
 
   void SetSlabAnonVmaName(void* ptr, size_t size, bool is_drained);
 
@@ -1079,6 +1079,9 @@ class CpuCache {
 
   // Tracking data for each CPU's cache resizing efforts.
   ResizeInfo* resize_ = nullptr;
+
+  // Statistics for in-place max capacity resizes.
+  Freelist::InPlaceResizeStatistics in_place_resize_stats_{};
 
   // Tracks initial and maximum slab shift bounds.
   SlabShiftBounds shift_bounds_{};
@@ -1094,12 +1097,6 @@ class CpuCache {
   // which we resized size classes. We use this to resize size classes for CPUs
   // in a round-robin fashion.
   std::atomic<int> last_cpu_size_class_resize_ = 0;
-
-  // Records the slab copy currently in use. We maintain kResizeSlabCopies
-  // sets of kNumPossiblePerCpuShifts slabs. While resizing maximum size class
-  // capacity, we choose a new slab from one of the copies. resize_slab_offset_
-  // is an index into the copy currently in use.
-  std::atomic<int> resize_slab_offset_ = 0;
 
   // Held for every write to ResizeInfo::capacity and for publishing or
   // retiring resize_, so that max_per_cpu_cache_size_ and the per-CPU
@@ -1286,6 +1283,9 @@ inline size_t CpuCache<Forwarder>::MaxCapacity(size_t size_class,
   int64_t pointers_left_in_slab =
       Freelist::GetBytesAvailable(subtle::percpu::ToShiftType(shift)) /
       sizeof(void*);
+
+  // Take into account the locked slots.
+  pointers_left_in_slab -= 2;
 
   // Subtract space used for the small classes, although we need to check them
   // one by one in case they are inactive (e.g. because they are bypassed).
@@ -1488,11 +1488,8 @@ inline void CpuCache<Forwarder>::Activate() {
     return forwarder_.AllocCpuCache(size, alignment);
   };
 
-  void* slabs = AllocOrReuseSlabs(
-                    Alloc, subtle::percpu::ToShiftType(per_cpu_shift), num_cpus,
-                    ShiftOffset(per_cpu_shift, shift_bounds_.initial_shift),
-                    /*resize_offset=*/0)
-                    .first;
+  void* slabs =
+      AllocSlabs(Alloc, subtle::percpu::ToShiftType(per_cpu_shift), num_cpus);
   freelist_.Init(Alloc, slabs, GetMaxCapacityFunctor(),
                  subtle::percpu::ToShiftType(per_cpu_shift));
 }
@@ -1568,6 +1565,17 @@ void* CpuCache<Forwarder>::AllocateSlowNoHooks(size_t size_class, size_t size) {
     }
     if (void* ret = AllocateFast(size_class, size);
         ABSL_PREDICT_FALSE(ret != nullptr)) {
+      return ret;
+    }
+  }
+  if (ABSL_PREDICT_FALSE(freelist_.TemporarilyStoppedSizeClass(cpu) ==
+                         size_class)) {
+    // The size class is temporarily stopped due to in-place resizing,
+    // but this is likely to last very short, so just spin a bit and hope
+    // it becomes available again soon.
+    freelist_.SpinUntilSizeClassRestartedOrTimeout(cpu, size_class);
+    if (void* ret = AllocateFast(size_class, size);
+        ABSL_PREDICT_TRUE(ret != nullptr)) {
       return ret;
     }
   }
@@ -1957,9 +1965,16 @@ CpuCache<Forwarder>::Grow(int cpu, size_t size_class, size_t desired_increase) {
   TC_ASSERT_GT(actual_increase, 0);
   TC_ASSERT_LE(actual_increase, desired_increase);
   // Remember, Grow may not give us all we ask for.
-  size_t increase = freelist_.Grow(cpu, size_class, actual_increase, [&]() {
-    return GetMaxCapacity(size_class);
-  });
+  size_t increase;
+  if (resize_[cpu].lock.try_lock()) {
+    AllocationGuard enforce_no_alloc;
+    increase = freelist_.Grow(cpu, size_class, actual_increase,
+                              [&]() { return GetMaxCapacity(size_class); });
+    resize_[cpu].lock.unlock();
+  } else {
+    // We're conflicting with a resize, so skip out early.
+    increase = 0;
+  }
   if (size_t unused = acquired_bytes - increase * size) {
     // return whatever we didn't use to the slack.
     resize_[cpu].available.fetch_add(unused, std::memory_order_relaxed);
@@ -2180,6 +2195,9 @@ CpuCache<Forwarder>::GetUpdatedMaxCapacitiesPI(
   unsigned pointers_left_in_slab = (Freelist::GetBytesAvailable(shift) -
                                     Freelist::GetTotalClassHeaderSize()) /
                                    sizeof(void*);
+  // Make room for the locked resize slots.
+  pointers_left_in_slab -= 2;
+
   if (!IsActive(kNumClasses - 1)) {
     // Mirrors MaxCapacity().
     --pointers_left_in_slab;
@@ -2355,9 +2373,7 @@ void CpuCache<Forwarder>::MadviseAwaySlabs(void* slab_addr, size_t slab_size,
 template <class Forwarder>
 void CpuCache<Forwarder>::ResizeSizeClassMaxCapacitiesClassic()
     ABSL_NO_THREAD_SAFETY_ANALYSIS {
-  const int num_cpus = NumCPUs();
-
-  std::atomic<uint16_t> new_max_capacity[kNumClasses];
+  std::array<std::atomic<uint16_t>, kNumClasses> new_max_capacity;
   for (size_t i = 0; i < kNumClasses; ++i) {
     new_max_capacity[i].store(max_capacity_[i].load(std::memory_order_relaxed),
                               std::memory_order_relaxed);
@@ -2371,57 +2387,7 @@ void CpuCache<Forwarder>::ResizeSizeClassMaxCapacitiesClassic()
   // Nothing to update.
   if (to_update == 0) return;
 
-  uint8_t per_cpu_shift = freelist_.GetShift();
-  const auto shift = subtle::percpu::ToShiftType(per_cpu_shift);
-  const int64_t new_slabs_size =
-      subtle::percpu::GetSlabsAllocSize(shift, num_cpus);
-  // Account for impending allocation/reusing of new slab so that we can avoid
-  // going over memory limit.
-  forwarder_.ArenaUpdateAllocatedAndNonresident(new_slabs_size, 0);
-
-  // Prepares the new slabs.  The shift is unchanged, so advance
-  // resize_slab_offset_ to the other slab copy for this shift and
-  // allocate or reuse it.
-  auto prepare_slabs = [&] {
-    uint8_t new_resize_slab_offset =
-        resize_slab_offset_.load(std::memory_order_relaxed) + 1;
-    if (new_resize_slab_offset >= kResizeSlabCopies) {
-      new_resize_slab_offset = 0;
-    }
-    resize_slab_offset_.store(new_resize_slab_offset,
-                              std::memory_order_relaxed);
-    auto new_slabs = AllocOrReuseSlabs(
-        [&](size_t size, std::align_val_t align) {
-          return forwarder_.AllocReportedImpending(size, align);
-        },
-        shift, num_cpus,
-        ShiftOffset(per_cpu_shift, shift_bounds_.initial_shift),
-        new_resize_slab_offset);
-
-    return new_slabs;
-  };
-  // With every resize_[cpu].lock held: stops all CPUs, publishes the
-  // new capacities to max_capacity_, switches to the new slabs, then
-  // drains each populated CPU's old slab to the transfer caches and
-  // returns the old slabs for ReplaceSlabs to madvise away.
-  auto resize_slabs = [&](void* new_slabs) {
-    return freelist_.CreateNewSlabs(
-        shift, new_slabs, MaxCapacityFunctor{new_max_capacity},
-        [this, &new_max_capacity] {
-          for (size_t i = 0; i < kNumClasses; ++i) {
-            max_capacity_[i].store(
-                new_max_capacity[i].load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-          }
-        },
-        [this](int cpu) {
-          // Since this is called while holding all resize_ locks,
-          // HasPopulated should not change.
-          return HasPopulated(cpu);
-        },
-        DrainHandler<CpuCache>{*this, nullptr});
-  };
-  ReplaceSlabs(prepare_slabs, resize_slabs);
+  ResizeMaxCapacitiesInPlace(new_max_capacity);
 }
 
 template <class Forwarder>
@@ -2507,6 +2473,11 @@ void CpuCache<Forwarder>::ResizeSizeClassMaxCapacitiesPI(
         .fetch_add(1, std::memory_order_relaxed);
   }
 
+  if (per_cpu_shift == old_per_cpu_shift) {
+    ResizeMaxCapacitiesInPlace(new_max_capacity);
+    return;
+  }
+
   const auto shift = subtle::percpu::ToShiftType(per_cpu_shift);
   const int64_t new_slabs_size =
       subtle::percpu::GetSlabsAllocSize(shift, num_cpus);
@@ -2515,29 +2486,12 @@ void CpuCache<Forwarder>::ResizeSizeClassMaxCapacitiesPI(
   forwarder_.ArenaUpdateAllocatedAndNonresident(new_slabs_size, 0);
 
   // Prepares the new slabs.
-  auto prepare_slabs = [&] {
-    uint8_t new_resize_slab_offset =
-        resize_slab_offset_.load(std::memory_order_relaxed);
-    if (per_cpu_shift == old_per_cpu_shift) {
-      // The shift is unchanged, so advance resize_slab_offset_ to the other
-      // slab copy for this shift and allocate or reuse it.
-      ++new_resize_slab_offset;
-      if (new_resize_slab_offset >= kResizeSlabCopies) {
-        new_resize_slab_offset = 0;
-      }
-      resize_slab_offset_.store(new_resize_slab_offset,
-                                std::memory_order_relaxed);
-    } else {
-      // A different shift already selects a different slab within the copy
-      // currently in use, so resize_slab_offset_ stays as it is.
-    }
-    auto new_slabs = AllocOrReuseSlabs(
+  auto alloc_slabs = [&] {
+    auto new_slabs = AllocSlabs(
         [&](size_t size, std::align_val_t align) {
           return forwarder_.AllocReportedImpending(size, align);
         },
-        shift, num_cpus,
-        ShiftOffset(per_cpu_shift, shift_bounds_.initial_shift),
-        new_resize_slab_offset);
+        shift, num_cpus);
 
     return new_slabs;
   };
@@ -2562,27 +2516,26 @@ void CpuCache<Forwarder>::ResizeSizeClassMaxCapacitiesPI(
         DrainHandler<CpuCache>{*this, nullptr});
   };
 
-  ReplaceSlabs(prepare_slabs, resize_slabs);
+  ReplaceSlabs(alloc_slabs, resize_slabs);
 }
 
 template <class Forwarder>
 void CpuCache<Forwarder>::ReplaceSlabs(
-    absl::FunctionRef<std::pair<void*, size_t>()> prepare_slabs,
+    absl::FunctionRef<void*()> alloc_slabs,
     absl::FunctionRef<ResizeSlabsInfo(void* new_slabs)> resize)
     ABSL_NO_THREAD_SAFETY_ANALYSIS {
   const int num_cpus = NumCPUs();
   void* new_slabs;
-  int64_t reused_bytes;
   ResizeSlabsInfo info;
 #ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
-  std::tie(new_slabs, reused_bytes) = prepare_slabs();
+  new_slabs = alloc_slabs();
 #endif
   for (int cpu = 0; cpu < num_cpus; ++cpu) resize_[cpu].lock.lock();
   {
     // We can't allocate while holding the per-cpu spinlocks.
     AllocationGuard enforce_no_alloc;
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
-    std::tie(new_slabs, reused_bytes) = prepare_slabs();
+    new_slabs = alloc_slabs();
 #endif
     info = resize(new_slabs);
   }
@@ -2592,7 +2545,48 @@ void CpuCache<Forwarder>::ReplaceSlabs(
                    /*skip_nohugepage=*/false);
   const int64_t old_slabs_size = info.old_slabs_size;
   forwarder_.ArenaUpdateAllocatedAndNonresident(-old_slabs_size,
-                                                old_slabs_size - reused_bytes);
+                                                old_slabs_size);
+}
+
+template <class Forwarder>
+void CpuCache<Forwarder>::ResizeMaxCapacitiesInPlace(
+    const std::array<std::atomic<uint16_t>, kNumClasses>& new_max_capacity) {
+  const int num_cpus = NumCPUs();
+  Freelist::InPlaceResizeStatistics stats =
+      freelist_.ResizeMaxCapacitiesInPlace(
+          MaxCapacityFunctor{max_capacity_},
+          MaxCapacityFunctor{new_max_capacity.data()},
+          [this, num_cpus]() ABSL_NO_THREAD_SAFETY_ANALYSIS {
+            for (int cpu = 0; cpu < num_cpus; ++cpu) resize_[cpu].lock.lock();
+          },
+          [this, num_cpus]() ABSL_NO_THREAD_SAFETY_ANALYSIS {
+            for (int cpu = 0; cpu < num_cpus; ++cpu) resize_[cpu].lock.unlock();
+          },
+          [this](size_t size_class, size_t max_capacity) {
+            UpdateMaxCapacity(size_class, max_capacity);
+          },
+          [this](int cpu, size_t size_class, size_t elements) {
+            if (capacity_pi_ == CapacityControlMode::kClassic) {
+              size_t size = forwarder_.class_to_size(size_class);
+              resize_[cpu].available.fetch_add(size * elements,
+                                               std::memory_order_relaxed);
+            }
+          },
+          [this](int cpu) {
+            // Since this is called while holding all resize_ locks,
+            // HasPopulated should not change.
+            return HasPopulated(cpu);
+          },
+          [this](size_t size_class, void** batch, size_t count) {
+            const size_t batch_length =
+                forwarder_.num_objects_to_move(size_class);
+            for (size_t i = 0; i < count; i += batch_length) {
+              size_t n = std::min(batch_length, count - i);
+              ReleaseToBackingCache(size_class,
+                                    absl::Span<void*>(batch + i, n));
+            }
+          });
+  in_place_resize_stats_.Add(stats);
 }
 
 template <class Forwarder>
@@ -3236,6 +3230,16 @@ void CpuCache<Forwarder>::DeallocateSlowNoHooks(void* ptr, size_t size_class) {
       return;
     }
   }
+  if (ABSL_PREDICT_FALSE(freelist_.TemporarilyStoppedSizeClass(cpu) ==
+                         size_class)) {
+    // The size class is temporarily stopped due to in-place resizing,
+    // but this is likely to last very short, so just spin a bit and hope
+    // it becomes available again soon.
+    freelist_.SpinUntilSizeClassRestartedOrTimeout(cpu, size_class);
+    if (ABSL_PREDICT_TRUE(DeallocateFast(ptr, size_class))) {
+      return;
+    }
+  }
   RecordCacheMissStat(cpu, false);
   const size_t target = (capacity_pi_ == CapacityControlMode::kPI)
                             ? UpdateCapacityPI(cpu, size_class, true)
@@ -3614,30 +3618,15 @@ inline void CpuCache<Forwarder>::SetSlabAnonVmaName(void* ptr, size_t size,
 }
 
 template <class Forwarder>
-inline std::pair<void*, size_t> CpuCache<Forwarder>::AllocOrReuseSlabs(
+inline void* CpuCache<Forwarder>::AllocSlabs(
     absl::FunctionRef<void*(size_t, std::align_val_t)> alloc,
-    subtle::percpu::Shift shift, int num_cpus, uint8_t shift_offset,
-    uint8_t resize_offset) {
-  TC_ASSERT_LT(resize_offset, kResizeSlabCopies);
-  TC_ASSERT_LT(shift_offset, kNumPossiblePerCpuShifts);
-  int slab_offset = kNumPossiblePerCpuShifts * resize_offset + shift_offset;
-  TC_ASSERT_LT(slab_offset, kTotalPossibleSlabs);
-  void*& reused_slabs = slabs_by_shift_[slab_offset];
+    subtle::percpu::Shift shift, int num_cpus) {
   const size_t size = GetSlabsAllocSize(shift, num_cpus);
-  const bool can_reuse = reused_slabs != nullptr;
-  if (can_reuse) {
-    // Enable huge pages for reused slabs.
-    // TODO(b/214241843): we should be able to remove this once the kernel
-    // enables huge zero pages.
-    ErrnoRestorer errno_restorer;
-    madvise(reused_slabs, size, MADV_HUGEPAGE);
-  } else {
-    reused_slabs = alloc(size, subtle::percpu::SlabAlignment(shift));
-    // MSan does not see writes in assembly.
-    ANNOTATE_MEMORY_IS_INITIALIZED(reused_slabs, size);
-  }
-  SetSlabAnonVmaName(reused_slabs, size, /*is_drained=*/false);
-  return {reused_slabs, can_reuse ? size : 0};
+  void* slabs = alloc(size, subtle::percpu::SlabAlignment(shift));
+  // MSan does not see writes in assembly.
+  ANNOTATE_MEMORY_IS_INITIALIZED(slabs, size);
+  SetSlabAnonVmaName(slabs, size, /*is_drained=*/false);
+  return slabs;
 }
 
 template <class Forwarder>
@@ -3713,15 +3702,12 @@ void CpuCache<Forwarder>::ResizeSlabIfNeeded() ABSL_NO_THREAD_SAFETY_ANALYSIS {
   // Prepares the new slabs for new_shift.  A different shift already
   // selects a different slab within the copy currently in use, so
   // resize_slab_offset_ stays as it is.
-  auto prepare_slabs = [&] {
-    const uint8_t resize_offset =
-        resize_slab_offset_.load(std::memory_order_relaxed);
-    return AllocOrReuseSlabs(
+  auto alloc_slabs = [&] {
+    return AllocSlabs(
         [&](size_t size, std::align_val_t align) {
           return forwarder_.AllocReportedImpending(size, align);
         },
-        new_shift, num_cpus,
-        ShiftOffset(per_cpu_shift, shift_bounds_.initial_shift), resize_offset);
+        new_shift, num_cpus);
   };
   // With every resize_[cpu].lock held: stops all CPUs, switches to
   // new_shift and the new slabs, installs the capacities computed for
@@ -3741,7 +3727,7 @@ void CpuCache<Forwarder>::ResizeSlabIfNeeded() ABSL_NO_THREAD_SAFETY_ANALYSIS {
         [this](int cpu) { return HasPopulated(cpu); },
         DrainHandler<CpuCache>{*this, nullptr});
   };
-  ReplaceSlabs(prepare_slabs, resize_slabs);
+  ReplaceSlabs(alloc_slabs, resize_slabs);
 }
 
 template <class Forwarder>
@@ -4010,6 +3996,29 @@ inline void CpuCache<Forwarder>::Print(Printer& out) const {
         "Last per-CPU slab fill grade: %.3f\n",
         dynamic_slab_info_.last_fill_grade.load(std::memory_order_relaxed));
   }
+
+  out.printf("------------------------------------------------\n");
+  out.printf("Per-CPU cache max capacity in-place resizing info:\n");
+  out.printf("------------------------------------------------\n");
+
+  out.printf("%v in-place max capacity resizes.\n",
+             in_place_resize_stats_.num_in_place_resizes);
+  out.printf("%v total size class operations planned.\n",
+             in_place_resize_stats_.num_operations_planned);
+  out.printf("%v fenceless operations due to expands.\n",
+             in_place_resize_stats_.num_concurrent_operations_due_to_expand);
+  out.printf(
+      "%v fenceless operations due to zero old max capacity.\n",
+      in_place_resize_stats_.num_concurrent_operations_due_to_zero_old_max_cap);
+  out.printf("%v total fences.\n", in_place_resize_stats_.num_fences);
+  out.printf("%v re-fences due to rseq race.\n",
+             in_place_resize_stats_.num_fences_repeated_due_to_race);
+  out.printf("%v CPU stops due to rseq race.\n",
+             in_place_resize_stats_.num_cpu_stops_due_to_race);
+  out.printf("%v drains while stopped.\n",
+             in_place_resize_stats_.num_drains_while_stopped);
+  out.printf("%v drains while running.\n",
+             in_place_resize_stats_.num_drains_while_running);
 }
 
 template <class Forwarder>
@@ -4086,6 +4095,30 @@ inline void CpuCache<Forwarder>::PrintInPbtxt(PbtxtRegion& region) const {
   region.PrintI64(
       "dynamic_slab_madvise_failed_bytes",
       dynamic_slab_info_.madvise_failed_bytes.load(std::memory_order_relaxed));
+
+  // Record in-place max capacity resize statistics.
+  {
+    PbtxtRegion entry = region.CreateSubRegion("in_place_max_capacity_resize");
+    entry.PrintI64("num_in_place_resizes",
+                   in_place_resize_stats_.num_in_place_resizes);
+    entry.PrintI64("num_operations_planned",
+                   in_place_resize_stats_.num_operations_planned);
+    entry.PrintI64(
+        "num_concurrent_operations_due_to_expand",
+        in_place_resize_stats_.num_concurrent_operations_due_to_expand);
+    entry.PrintI64("num_concurrent_operations_due_to_zero_old_max_cap",
+                   in_place_resize_stats_
+                       .num_concurrent_operations_due_to_zero_old_max_cap);
+    entry.PrintI64("num_fences", in_place_resize_stats_.num_fences);
+    entry.PrintI64("num_fences_repeated_due_to_race",
+                   in_place_resize_stats_.num_fences_repeated_due_to_race);
+    entry.PrintI64("num_cpu_stops_due_to_race",
+                   in_place_resize_stats_.num_cpu_stops_due_to_race);
+    entry.PrintI64("num_drains_while_stopped",
+                   in_place_resize_stats_.num_drains_while_stopped);
+    entry.PrintI64("num_drains_while_running",
+                   in_place_resize_stats_.num_drains_while_running);
+  }
 
   region.PrintI64("cpu_caches_touched", CountTouchedCpus());
   region.PrintI64("max_cpu_cache_touched", MaxTouchedCpu());

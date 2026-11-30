@@ -578,10 +578,11 @@ TEST_F(TcmallocSlabTest, GrowDeclinesReservedIndex) {
   }
   constexpr size_t kSizeClass = 1;
   constexpr size_t kBigShift = 19;
-  // Headers (rounded up to a slot) and a begin marker precede the first size
-  // class; the next class's begin marker follows it (see InitSlabs()).
+  // Headers (rounded up to a slot), the reserved lock slots and a begin marker
+  // precede the first size class; the next class's begin marker follows it
+  // (see InitSlabs()).
   constexpr size_t kBegin =
-      (kStressSlabs * sizeof(int32_t) + sizeof(void*) - 1) / sizeof(void*) + 1;
+      (kStressSlabs * sizeof(int32_t) + sizeof(void*) - 1) / sizeof(void*) + 3;
   constexpr size_t kBigCapacity =
       (size_t{1} << kBigShift) / sizeof(void*) - kBegin - 1;
   static_assert(kBegin + kBigCapacity == 0xffff);
@@ -1701,6 +1702,106 @@ TEST(VirtualCpuTest, Synchronize) {
       EXPECT_EQ(VirtualCpu::get(), 1);
     }
   }
+}
+
+TEST(InPlaceMaxCapacityTest, MoveRight) {
+  std::array<TcmallocSlab::InPlaceMove, kStressSlabs> plan;
+  unsigned old_max_capacity[] = {0, 9, 9, 9, 9};
+  unsigned new_max_capacity[] = {0, 14, 4, 9, 9};
+  std::atomic<uint16_t> old_begins[] = {0, 100, 110, 120, 130};
+  std::array<uint16_t, kStressSlabs> new_begins = {0, 100, 115, 120, 130};
+  unsigned num_ops = TcmallocSlab::PlanInPlaceMaxCapacityResize(
+      [&](size_t size_class) { return old_max_capacity[size_class]; },
+      [&](size_t size_class) { return new_max_capacity[size_class]; },
+      old_begins, new_begins, plan);
+  ASSERT_EQ(2, num_ops);
+
+  // The first expand can be done even though it overlaps with the other class.
+  EXPECT_EQ(1, plan[0].size_class);
+  EXPECT_EQ(false, plan[0].write_begin_mark);
+
+  // We need to move #2 to the right, and then we're done.
+  EXPECT_EQ(2, plan[1].size_class);
+  EXPECT_EQ(true, plan[1].write_begin_mark);
+}
+
+TEST(InPlaceMaxCapacityTest, MoveLeft) {
+  std::array<TcmallocSlab::InPlaceMove, kStressSlabs> plan;
+  unsigned old_max_capacity[] = {0, 9, 9, 9, 9};
+  unsigned new_max_capacity[] = {0, 4, 14, 9, 9};
+  std::atomic<uint16_t> old_begins[] = {0, 100, 110, 120, 130};
+  std::array<uint16_t, kStressSlabs> new_begins = {0, 100, 105, 120, 130};
+  unsigned num_ops = TcmallocSlab::PlanInPlaceMaxCapacityResize(
+      [&](size_t size_class) { return old_max_capacity[size_class]; },
+      [&](size_t size_class) { return new_max_capacity[size_class]; },
+      old_begins, new_begins, plan);
+  ASSERT_EQ(2, num_ops);
+
+  // The first class needs to be shrunk first.
+  EXPECT_EQ(1, plan[0].size_class);
+  EXPECT_EQ(false, plan[0].write_begin_mark);
+
+  // Then we can move #2 to the left.
+  EXPECT_EQ(2, plan[1].size_class);
+  EXPECT_EQ(true, plan[1].write_begin_mark);
+}
+
+TEST(InPlaceMaxCapacityTest, MoveWithEmptyClasses) {
+  std::array<TcmallocSlab::InPlaceMove, kStressSlabs> plan;
+  unsigned old_max_capacity[] = {0, 9, 0, 0, 4};
+  unsigned new_max_capacity[] = {0, 4, 0, 0, 9};
+  std::atomic<uint16_t> old_begins[] = {0, 100, 110, 110, 110};
+  std::array<uint16_t, kStressSlabs> new_begins = {0, 100, 105, 105, 105};
+  unsigned num_ops = TcmallocSlab::PlanInPlaceMaxCapacityResize(
+      [&](size_t size_class) { return old_max_capacity[size_class]; },
+      [&](size_t size_class) { return new_max_capacity[size_class]; },
+      old_begins, new_begins, plan);
+  ASSERT_EQ(4, num_ops);
+
+  // First we need to shrink #1...
+  EXPECT_EQ(1, plan[0].size_class);
+  EXPECT_EQ(false, plan[0].write_begin_mark);
+
+  // ...then we can move #2 and #3, but only write the marker once...
+  EXPECT_EQ(2, plan[1].size_class);
+  EXPECT_EQ(true, plan[1].write_begin_mark);
+  EXPECT_EQ(3, plan[2].size_class);
+  EXPECT_EQ(false, plan[2].write_begin_mark);
+
+  // ...and then finally #4 can go in place, again sharing the marker.
+  EXPECT_EQ(4, plan[3].size_class);
+  EXPECT_EQ(false, plan[3].write_begin_mark);
+}
+
+TEST(InPlaceMaxCapacityTest, MoveRightAcrossBegins) {
+  std::array<TcmallocSlab::InPlaceMove, kStressSlabs> plan;
+  unsigned old_max_capacity[] = {0, 9, 9, 9, 9};
+  unsigned new_max_capacity[] = {0, 27, 9, 1, 1};
+  std::atomic<uint16_t> old_begins[] = {0, 100, 110, 120, 130};
+  std::array<uint16_t, kStressSlabs> new_begins = {0, 100, 130, 140, 142};
+  unsigned num_ops = TcmallocSlab::PlanInPlaceMaxCapacityResize(
+      [&](size_t size_class) { return old_max_capacity[size_class]; },
+      [&](size_t size_class) { return new_max_capacity[size_class]; },
+      old_begins, new_begins, plan);
+  ASSERT_EQ(4, num_ops);
+
+  // The first expand can be done even though it overlaps with the other
+  // classes.
+  EXPECT_EQ(1, plan[0].size_class);
+  EXPECT_EQ(false, plan[0].write_begin_mark);
+
+  // We also need to move #2, but we cannot, because it now overlaps with
+  // #3 and #4. So first we need to move #4...
+  EXPECT_EQ(4, plan[1].size_class);
+  EXPECT_EQ(true, plan[1].write_begin_mark);
+
+  // Now #3 is ready to be moved.
+  EXPECT_EQ(3, plan[2].size_class);
+  EXPECT_EQ(true, plan[2].write_begin_mark);
+
+  // And finally, we can move #2 to the right.
+  EXPECT_EQ(2, plan[3].size_class);
+  EXPECT_EQ(true, plan[3].write_begin_mark);
 }
 
 }  // namespace
