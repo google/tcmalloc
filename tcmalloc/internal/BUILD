@@ -528,6 +528,7 @@ cc_library(
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
+        "@do_not_use_for_gloop_visibility_only//gloop/util/gtl:c_memcpy",
     ],
 )
 
