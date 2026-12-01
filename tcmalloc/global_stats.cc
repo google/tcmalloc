@@ -663,11 +663,6 @@ void DumpStats(Printer& out, int level) {
         Parameters::prefer_backed_filler_pages() == PreferBackedPages::kEnabled
             ? 1
             : 0);
-    out.printf(
-        "PARAMETER tcmalloc_filler_append_on_free %d\n",
-        Parameters::filler_append_on_free() == FillerAppendOnFree::kEnabled
-            ? 1
-            : 0);
     out.printf("PARAMETER tcmalloc_filler_prefer_released_over_donated %d\n",
                Parameters::filler_prefer_released_over_donated() ==
                        PreferReleasedOverDonated::kEnabled
@@ -974,9 +969,6 @@ void DumpStatsInPbtxt(Printer& out, int level) {
   region.PrintBool(
       "tcmalloc_prefer_backed_filler_pages",
       Parameters::prefer_backed_filler_pages() == PreferBackedPages::kEnabled);
-  region.PrintBool(
-      "tcmalloc_filler_append_on_free",
-      Parameters::filler_append_on_free() == FillerAppendOnFree::kEnabled);
   region.PrintBool("tcmalloc_filler_prefer_released_over_donated",
                    Parameters::filler_prefer_released_over_donated() ==
                        PreferReleasedOverDonated::kEnabled);

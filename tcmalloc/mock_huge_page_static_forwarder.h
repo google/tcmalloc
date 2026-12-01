@@ -108,8 +108,6 @@ class FakeHugePageStaticForwarder : private Parameters {
       Length(1), kPagesPerHugePage)};
   FakeParameter<PreferBackedPages> prefer_backed_filler_pages{
       Parameters::prefer_backed_filler_pages()};
-  FakeParameter<FillerAppendOnFree> filler_append_on_free{
-      Parameters::filler_append_on_free()};
   FakeParameter<PreferReleasedOverDonated> filler_prefer_released_over_donated{
       Parameters::filler_prefer_released_over_donated()};
   FakeParameter<SubreleaseOrderByAllocationTime>

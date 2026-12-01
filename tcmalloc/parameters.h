@@ -189,14 +189,6 @@ class Parameters {
     TCMalloc_Internal_SetPreferBackedFillerPages(value);
   }
 
-  [[nodiscard]] static FillerAppendOnFree filler_append_on_free() {
-    return filler_append_on_free_.load(std::memory_order_relaxed);
-  }
-
-  static void set_filler_append_on_free(bool value) {
-    TCMalloc_Internal_SetFillerAppendOnFree(value);
-  }
-
   [[nodiscard]] static PreferReleasedOverDonated
   filler_prefer_released_over_donated() {
     return filler_prefer_released_over_donated_.load(std::memory_order_relaxed);
@@ -401,7 +393,6 @@ class Parameters {
   friend void ::TCMalloc_Internal_SetPreserveDonatedOnCollapse(bool v);
   friend void ::TCMalloc_Internal_SetCollapseReleasedHugepages(bool v);
   friend void ::TCMalloc_Internal_SetPreferBackedFillerPages(bool v);
-  friend void ::TCMalloc_Internal_SetFillerAppendOnFree(bool v);
   friend void ::TCMalloc_Internal_SetFillerPreferReleasedOverDonated(bool v);
   friend void ::TCMalloc_Internal_SetSubreleaseOrderByAllocationTime(bool v);
   friend void ::TCMalloc_Internal_SetMadviseColdRegionsNoHugepage(bool v);
@@ -449,7 +440,6 @@ class Parameters {
   static std::atomic<TrackBrokenHugepages> track_broken_hugepages_;
   static std::atomic<PreserveDonatedOnCollapse> preserve_donated_on_collapse_;
   static std::atomic<PreferBackedPages> prefer_backed_filler_pages_;
-  static std::atomic<FillerAppendOnFree> filler_append_on_free_;
   static std::atomic<PreferReleasedOverDonated>
       filler_prefer_released_over_donated_;
   static std::atomic<SubreleaseOrderByAllocationTime>

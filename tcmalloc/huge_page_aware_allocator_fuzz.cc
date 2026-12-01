@@ -541,17 +541,6 @@ struct SetPreferBackedFillerPages {
   }
 };
 
-struct SetFillerAppendOnFree {
-  bool value;
-
-  void Perform(State& state) const;
-
-  template <typename Sink>
-  friend void AbslStringify(Sink& sink, const SetFillerAppendOnFree& s) {
-    absl::Format(&sink, "SetFillerAppendOnFree{.value=%v}", s.value);
-  }
-};
-
 struct SetFillerPreferReleasedOverDonated {
   bool value;
 
@@ -705,7 +694,7 @@ using ParamOp = std::variant<
     SetPreserveDonatedOnCollapse, SetReleaseSucceeds, SetCollapseSucceeds,
     SetHugeRegionAdaptiveRelease, SetAllocateSucceeds, SetBackAllocations,
     SetBackSizeThresholdBytes, ReentrantSubprogram, SetEnableUnfilteredCollapse,
-    SetReleaseMaxFillerPages, SetPreferBackedFillerPages, SetFillerAppendOnFree,
+    SetReleaseMaxFillerPages, SetPreferBackedFillerPages,
     SetFillerPreferReleasedOverDonated, SetEnableReleaseStalePages,
     SetCollapseReleasedHugepages, SetMadvNoHugepageHugeRegions,
     SetReobserveHugepageBacked, UpdateBitmaps, SetUsageLimitPressure,
@@ -1379,11 +1368,6 @@ void SetPreferBackedFillerPages::Perform(State& state) const {
       value ? PreferBackedPages::kEnabled : PreferBackedPages::kDisabled);
 }
 
-void SetFillerAppendOnFree::Perform(State& state) const {
-  state.allocator.forwarder().filler_append_on_free.set(
-      value ? FillerAppendOnFree::kEnabled : FillerAppendOnFree::kDisabled);
-}
-
 void SetFillerPreferReleasedOverDonated::Perform(State& state) const {
   state.allocator.forwarder().filler_prefer_released_over_donated.set(
       value ? PreferReleasedOverDonated::kEnabled
@@ -1583,8 +1567,6 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
                     fuzztest::Arbitrary<SetReleaseMaxFillerPages>()),
       fuzztest::Map([](SetPreferBackedFillerPages s) { return ChangeParam{s}; },
                     fuzztest::Arbitrary<SetPreferBackedFillerPages>()),
-      fuzztest::Map([](SetFillerAppendOnFree s) { return ChangeParam{s}; },
-                    fuzztest::Arbitrary<SetFillerAppendOnFree>()),
       fuzztest::Map(
           [](SetFillerPreferReleasedOverDonated s) { return ChangeParam{s}; },
           fuzztest::Arbitrary<SetFillerPreferReleasedOverDonated>()),

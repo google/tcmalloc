@@ -172,9 +172,6 @@ TEST_F(GetStatsTest, Pbtxt) {
   EXPECT_THAT(
       buf, HasSubstr(absl::StrCat("tcmalloc_prefer_backed_filler_pages: ",
                                   Parameters::prefer_backed_filler_pages())));
-  EXPECT_THAT(buf,
-              HasSubstr(absl::StrCat("tcmalloc_filler_append_on_free: ",
-                                     Parameters::filler_append_on_free())));
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
                        "tcmalloc_filler_prefer_released_over_donated: ",
                        Parameters::filler_prefer_released_over_donated())));
@@ -271,10 +268,6 @@ TEST_F(GetStatsTest, Parameters) {
       Parameters::prefer_backed_filler_pages() ==
       tcmalloc_internal::PreferBackedPages::kEnabled;
   Parameters::set_prefer_backed_filler_pages(false);
-  const bool old_filler_append_on_free =
-      Parameters::filler_append_on_free() ==
-      tcmalloc_internal::FillerAppendOnFree::kEnabled;
-  Parameters::set_filler_append_on_free(false);
   ScopedFillerPreferReleasedOverDonated filler_prefer_released_over_donated(
       false);
   const bool old_subrelease_order_by_allocation_time =
@@ -371,8 +364,6 @@ TEST_F(GetStatsTest, Parameters) {
         buf, HasSubstr(R"(PARAMETER tcmalloc_collapse_released_hugepages 0)"));
     EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_prefer_backed_filler_pages 0)"));
-    EXPECT_THAT(buf,
-                HasSubstr(R"(PARAMETER tcmalloc_filler_append_on_free 0)"));
     EXPECT_THAT(
         buf,
         HasSubstr(
@@ -408,7 +399,6 @@ TEST_F(GetStatsTest, Parameters) {
                 HasSubstr(R"(tcmalloc_collapse_released_hugepages: false)"));
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_prefer_backed_filler_pages: false)"));
-    EXPECT_THAT(pbtxt, HasSubstr(R"(tcmalloc_filler_append_on_free: false)"));
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_filler_prefer_released_over_donated: false)"));
@@ -490,7 +480,6 @@ TEST_F(GetStatsTest, Parameters) {
   Parameters::set_preserve_donated_on_collapse(true);
   Parameters::set_collapse_released_hugepages(true);
   Parameters::set_prefer_backed_filler_pages(true);
-  Parameters::set_filler_append_on_free(true);
   Parameters::set_filler_prefer_released_over_donated(true);
   Parameters::set_subrelease_order_by_allocation_time(true);
   Parameters::set_min_free_bytes_to_break_dense_hugepage(131072);
@@ -544,8 +533,6 @@ TEST_F(GetStatsTest, Parameters) {
         buf, HasSubstr(R"(PARAMETER tcmalloc_collapse_released_hugepages 1)"));
     EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_prefer_backed_filler_pages 1)"));
-    EXPECT_THAT(buf,
-                HasSubstr(R"(PARAMETER tcmalloc_filler_append_on_free 1)"));
     EXPECT_THAT(
         buf,
         HasSubstr(
@@ -601,7 +588,6 @@ TEST_F(GetStatsTest, Parameters) {
                 HasSubstr(R"(tcmalloc_collapse_released_hugepages: true)"));
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_prefer_backed_filler_pages: true)"));
-    EXPECT_THAT(pbtxt, HasSubstr(R"(tcmalloc_filler_append_on_free: true)"));
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_filler_prefer_released_over_donated: true)"));
@@ -638,7 +624,6 @@ TEST_F(GetStatsTest, Parameters) {
       old_preserve_donated_on_collapse);
   Parameters::set_collapse_released_hugepages(old_collapse_released_hugepages);
   Parameters::set_prefer_backed_filler_pages(old_prefer_backed_filler_pages);
-  Parameters::set_filler_append_on_free(old_filler_append_on_free);
   Parameters::set_subrelease_order_by_allocation_time(
       old_subrelease_order_by_allocation_time);
   Parameters::set_min_free_bytes_to_break_dense_hugepage(
