@@ -277,6 +277,10 @@ enum class AllocationAccess {
   switch (GetMemoryTag(ptr)) {
     case MemoryTag::kNormalP1:
       return 1;
+    case MemoryTag::kSampledOrColdP1:
+      // Only sampled allocations of security partition 1 under kFull heap
+      // partitioning are tagged kSampledOrColdP1.
+      return 1;
     default:
       return 0;
   }
