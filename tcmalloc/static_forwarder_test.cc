@@ -34,6 +34,7 @@
 #include "tcmalloc/common.h"
 #include "tcmalloc/experiment.h"
 #include "tcmalloc/experiment_config.h"
+#include "tcmalloc/huge_page_tracker.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/pagemap.h"
@@ -211,6 +212,19 @@ TEST(StaticForwarderTest, PageMap) {
 
   EXPECT_EQ(ProdForwarder::GetHugepage(hp).Raw(),
             tc_globals.pagemap().GetHugepage(hp.first_page()));
+  // HugepageUsedPages does not require pageheap_lock.  Hold it across both
+  // reads anyway, so that no other thread can allocate from or free to this
+  // hugepage between them.
+  const PageTracker* tracker = ProdForwarder::GetHugepage(hp).Get();
+  ASSERT_NE(tracker, nullptr);
+  Length used, expected;
+  {
+    PageHeapSpinLockHolder l;
+    used = ProdForwarder::HugepageUsedPages(p);
+    expected = tracker->used_pages();
+  }
+  EXPECT_EQ(used, expected);
+  EXPECT_GE(used, pages_per_span);
   {
     PageHeapSpinLockHolder l;
     EXPECT_TRUE(ProdForwarder::Ensure(Range(p, pages_per_span)));

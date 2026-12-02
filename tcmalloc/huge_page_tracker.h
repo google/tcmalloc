@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
@@ -198,6 +197,9 @@ class PageTracker : public TList<PageTracker>::Elem {
   }
   [[nodiscard]] size_t nallocs() const { return tracker_.allocs(); }
   [[nodiscard]] size_t nobjects() const { return num_objects_; }
+  // Exact when called with pageheap_lock held.  Also callable without the
+  // lock, in which case the result may be stale; CentralFreeList uses it that
+  // way as a hint to prioritize spans.
   [[nodiscard]] Length used_pages() const { return Length(tracker_.used()); }
   [[nodiscard]] Length released_pages() const {
     return Length(released_count_);
