@@ -839,6 +839,133 @@ TEST_F(PageTrackerTest, PreferBackedFreePages) {
   }
 }
 
+TEST_F(PageTrackerTest, DenseFastPath) {
+  tracker_.SetHasDenseSpans();
+  SpanAllocInfo info = {64, AccessDensityPrediction::kDense};
+
+  EXPECT_TRUE(tracker_.empty());
+  EXPECT_TRUE(tracker_.fully_freed());
+  EXPECT_EQ(tracker_.longest_free_range(), kPagesPerHugePage);
+
+  // Fill the entire hugepage with 1-page dense allocations.
+  std::vector<PAlloc> allocs;
+  allocs.reserve(kPagesPerHugePage.raw_num());
+  for (size_t i = 0; i < kPagesPerHugePage.raw_num(); ++i) {
+    allocs.push_back(Get(Length(1), info));
+    EXPECT_EQ(allocs.back().p, huge_.first_page() + Length(i));
+  }
+  EXPECT_FALSE(tracker_.empty());
+  EXPECT_FALSE(tracker_.fully_freed());
+  EXPECT_EQ(tracker_.used_pages(), kPagesPerHugePage);
+  EXPECT_EQ(tracker_.nallocs(), kPagesPerHugePage.raw_num());
+  EXPECT_EQ(tracker_.longest_free_range(), Length(0));
+
+  // Create a 3-page hole at [2, 5) and an isolated 1-page hole at [10, 11).
+  Put(allocs[2]);
+  Put(allocs[3]);
+  Put(allocs[4]);
+  Put(allocs[10]);
+  EXPECT_EQ(tracker_.used_pages(), kPagesPerHugePage - Length(4));
+  EXPECT_EQ(tracker_.nallocs(), kPagesPerHugePage.raw_num() - 4);
+  EXPECT_EQ(tracker_.longest_free_range(), Length(3));
+  EXPECT_FALSE(tracker_.fully_freed());
+
+  // Without legacy locking, dense Get(1) uses lowest-index FindClear(0) rather
+  // than best-fit, so it selects page 2 instead of isolated hole 10.
+  PAlloc next = Get(Length(1), info);
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  EXPECT_EQ(next.p, huge_.first_page() + Length(10));
+  EXPECT_EQ(tracker_.longest_free_range(), Length(3));
+#else
+  EXPECT_EQ(next.p, huge_.first_page() + Length(2));
+  EXPECT_EQ(tracker_.longest_free_range(), Length(2));
+#endif
+
+  // Refill remaining holes and then free everything back to empty.
+  std::vector<PAlloc> refill;
+  refill.push_back(next);
+  for (int i = 0; i < 3; ++i) {
+    refill.push_back(Get(Length(1), info));
+  }
+  EXPECT_EQ(tracker_.used_pages(), kPagesPerHugePage);
+  EXPECT_EQ(tracker_.longest_free_range(), Length(0));
+
+  for (size_t i = 0; i < allocs.size(); ++i) {
+    if (i == 2 || i == 3 || i == 4 || i == 10) continue;
+    Put(allocs[i]);
+  }
+  for (const PAlloc& a : refill) {
+    Put(a);
+  }
+  EXPECT_TRUE(tracker_.empty());
+  EXPECT_TRUE(tracker_.fully_freed());
+  EXPECT_EQ(tracker_.used_pages(), Length(0));
+  EXPECT_EQ(tracker_.nallocs(), 0);
+  EXPECT_EQ(tracker_.longest_free_range(), kPagesPerHugePage);
+}
+
+TEST_F(PageTrackerTest, DensePreferBackedFreePages) {
+  tracker_.SetHasDenseSpans();
+  SpanAllocInfo info = {64, AccessDensityPrediction::kDense};
+
+  // Fill the entire hugepage with 1-page dense allocations.
+  std::vector<PAlloc> allocs;
+  allocs.reserve(kPagesPerHugePage.raw_num());
+  for (size_t i = 0; i < kPagesPerHugePage.raw_num(); ++i) {
+    allocs.push_back(Get(Length(1), info));
+  }
+
+  // Free page 1 and subrelease it so [1, 2) is an unbacked free hole.
+  Put(allocs[1]);
+  ExpectUnbackPages(allocs[1]);
+  EXPECT_EQ(ReleaseFree(), Length(1));
+  EXPECT_EQ(tracker_.released_pages(), Length(1));
+
+  // Free a 3-page backed hole at [4, 7) and a 1-page backed hole at [10, 11).
+  Put(allocs[4]);
+  Put(allocs[5]);
+  Put(allocs[6]);
+  Put(allocs[10]);
+  EXPECT_EQ(tracker_.longest_free_range(), Length(3));
+
+  // PreferBackedPages::kEnabled must avoid unbacked page 1 and pick a backed
+  // free page (lowest-index page 4 without legacy locking; best-fit page 10
+  // with legacy locking).
+  PageTracker::PageAllocation a1;
+  {
+    PageHeapSpinLockHolder l;
+    a1 = tracker_.Get(Length(1), info, PreferBackedPages::kEnabled);
+  }
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  EXPECT_EQ(a1.page, huge_.first_page() + Length(10));
+#else
+  EXPECT_EQ(a1.page, huge_.first_page() + Length(4));
+#endif
+  EXPECT_EQ(a1.previously_unbacked, Length(0));
+  EXPECT_EQ(tracker_.released_pages(), Length(1));
+
+  // Consume the remaining 3 backed free pages.
+  for (int i = 0; i < 3; ++i) {
+    PageTracker::PageAllocation a;
+    {
+      PageHeapSpinLockHolder l;
+      a = tracker_.Get(Length(1), info, PreferBackedPages::kEnabled);
+    }
+    EXPECT_EQ(a.previously_unbacked, Length(0));
+  }
+  EXPECT_EQ(tracker_.released_pages(), Length(1));
+
+  // With no backed free pages left, fall back to the unbacked hole at page 1.
+  PageTracker::PageAllocation fallback;
+  {
+    PageHeapSpinLockHolder l;
+    fallback = tracker_.Get(Length(1), info, PreferBackedPages::kEnabled);
+  }
+  EXPECT_EQ(fallback.page, huge_.first_page() + Length(1));
+  EXPECT_EQ(fallback.previously_unbacked, Length(1));
+  EXPECT_EQ(tracker_.released_pages(), Length(0));
+}
+
 }  // namespace
 }  // namespace tcmalloc_internal
 }  // namespace tcmalloc

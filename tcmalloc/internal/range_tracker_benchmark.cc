@@ -42,7 +42,7 @@ static void BM_MarkUnmark(benchmark::State& state) {
   while (range.used() < N / 2) {
     size_t len =
         absl::LogUniform<int32_t>(rng, 0, range.longest_free() - 1) + 1;
-    size_t i = range.FindAndMark(len);
+    size_t i = range.template FindAndMark<LongestFreeMode::kEager>(len);
     things.push_back({i, len});
   }
 
@@ -50,10 +50,11 @@ static void BM_MarkUnmark(benchmark::State& state) {
   for (auto s : state) {
     size_t index = absl::Uniform<int32_t>(rng, 0, things.size());
     auto p = things[index];
-    range.Unmark(p.index, p.len);
+    range.template Unmark<LongestFreeMode::kEager>(p.index, p.len);
     size_t len =
         absl::LogUniform<int32_t>(rng, 0, range.longest_free() - 1) + 1;
-    things[index] = {range.FindAndMark(len), len};
+    things[index] = {range.template FindAndMark<LongestFreeMode::kEager>(len),
+                     len};
   }
 
   state.SetItemsProcessed(state.iterations());
@@ -67,9 +68,9 @@ static void BM_MarkUnmarkEmpty(benchmark::State& state) {
   RangeTracker<N> range;
   absl::BitGen rng;
   for (auto s : state) {
-    size_t index = range.FindAndMark(K);
+    size_t index = range.template FindAndMark<LongestFreeMode::kEager>(K);
     benchmark::DoNotOptimize(index);
-    range.Unmark(index, K);
+    range.template Unmark<LongestFreeMode::kEager>(index, K);
   }
 
   state.SetItemsProcessed(state.iterations());
@@ -85,7 +86,8 @@ BENCHMARK_TEMPLATE(BM_MarkUnmarkEmpty, 256 * 32, 256 * 32);
 template <size_t N>
 static void BM_MarkUnmarkChunks(benchmark::State& state) {
   RangeTracker<N> range;
-  benchmark::DoNotOptimize(range.FindAndMark(N));
+  benchmark::DoNotOptimize(
+      range.template FindAndMark<LongestFreeMode::kEager>(N));
   size_t index = 0;
   absl::BitGen rng;
   while (index < N) {
@@ -93,15 +95,15 @@ static void BM_MarkUnmarkChunks(benchmark::State& state) {
     len = std::min(len, N - index);
     size_t drop = absl::Uniform<int32_t>(rng, 0, len);
     if (drop > 0) {
-      range.Unmark(index, drop);
+      range.template Unmark<LongestFreeMode::kEager>(index, drop);
     }
     index += len;
   }
   size_t m = range.longest_free();
   for (auto s : state) {
-    size_t index = range.FindAndMark(m);
+    size_t index = range.template FindAndMark<LongestFreeMode::kEager>(m);
     benchmark::DoNotOptimize(index);
-    range.Unmark(index, m);
+    range.template Unmark<LongestFreeMode::kEager>(index, m);
   }
 
   state.SetItemsProcessed(state.iterations());
@@ -119,7 +121,8 @@ static void BM_FillOnes(benchmark::State& state) {
     range.Clear();
     state.ResumeTiming();
     for (size_t j = 0; j < N; ++j) {
-      benchmark::DoNotOptimize(range.FindAndMark(1));
+      benchmark::DoNotOptimize(
+          range.template FindAndMark<LongestFreeMode::kEager>(1));
     }
   }
 
@@ -135,10 +138,11 @@ static void BM_EmptyOnes(benchmark::State& state) {
   while (state.KeepRunningBatch(N)) {
     state.PauseTiming();
     range.Clear();
-    benchmark::DoNotOptimize(range.FindAndMark(N));
+    benchmark::DoNotOptimize(
+        range.template FindAndMark<LongestFreeMode::kEager>(N));
     state.ResumeTiming();
     for (size_t j = 0; j < N; ++j) {
-      range.Unmark(j, 1);
+      range.template Unmark<LongestFreeMode::kEager>(j, 1);
     }
   }
 

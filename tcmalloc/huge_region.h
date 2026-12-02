@@ -430,7 +430,8 @@ inline bool HugeRegion::MaybeGet(Length n, PageId* absl_nonnull p,
                                  bool* absl_nonnull from_released) {
   if (n > longest_free()) return false;
   TC_ASSERT_GT(n, Length(0));
-  auto index = Length(tracker_.FindAndMark(n.raw_num()));
+  auto index =
+      Length(tracker_.FindAndMark<LongestFreeMode::kEager>(n.raw_num()));
 
   PageId page = location_.start().first_page() + index;
   *p = page;
@@ -444,7 +445,7 @@ inline bool HugeRegion::MaybeGet(Length n, PageId* absl_nonnull p,
 inline HugeRegion::PutResult HugeRegion::Put(
     Range r, bool release, absl::FunctionRef<void()> on_longest_free_changed) {
   Length index = r.p - location_.start().first_page();
-  tracker_.Unmark(index.raw_num(), r.n.raw_num());
+  tracker_.Unmark<LongestFreeMode::kEager>(index.raw_num(), r.n.raw_num());
 
   return Dec(r, release, on_longest_free_changed);
 }
@@ -678,7 +679,8 @@ inline HugeLength HugeRegion::UnbackHugepages(
     // until the syscall returns.
     //
     // TODO(b/73749855): Optimize release by consulting the bitmap first.
-    tracker_.Mark(NHugePages(i).in_pages().raw_num(), hl.in_pages().raw_num());
+    tracker_.Mark<LongestFreeMode::kEager>(NHugePages(i).in_pages().raw_num(),
+                                           hl.in_pages().raw_num());
     Length used;
     for (size_t k = i; k != j; ++k) {
       used += std::exchange(pages_used_[k], kPagesPerHugePage);
@@ -717,8 +719,8 @@ inline HugeLength HugeRegion::UnbackHugepages(
     }
     TC_CHECK_EQ(used, hl.in_pages());
 
-    tracker_.Unmark(NHugePages(i).in_pages().raw_num(),
-                    hl.in_pages().raw_num());
+    tracker_.Unmark<LongestFreeMode::kEager>(NHugePages(i).in_pages().raw_num(),
+                                             hl.in_pages().raw_num());
     on_longest_free_changed();
 
     i = j;

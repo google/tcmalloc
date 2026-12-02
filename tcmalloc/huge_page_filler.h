@@ -1117,7 +1117,16 @@ HugePageFiller<TrackerType>::TryGet(
     return {nullptr, PageId{0}, false};
   } while (false);
   ASSUME(pt != nullptr);
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   TC_ASSERT_GE(pt->longest_free_range(), n);
+#else
+  if (type == AccessDensityPrediction::kDense) {
+    TC_ASSERT_EQ(n, Length(1));
+    TC_ASSERT_GE(pt->free_pages(), n);
+  } else {
+    TC_ASSERT_GE(pt->longest_free_range(), n);
+  }
+#endif
   // type == AccessDensityPrediction::kDense => pt->HasDenseSpans(). This
   // also verifies we do not end up with a donated pt on the kDense path.
   TC_ASSERT(type == AccessDensityPrediction::kSparse || pt->HasDenseSpans());
@@ -2603,8 +2612,10 @@ HugePageFiller<TrackerType>::FetchFullyFreedTracker() {
 
 template <class TrackerType>
 inline void HugePageFiller<TrackerType>::AddToFillerList(TrackerType* pt) {
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   Length longest = pt->longest_free_range();
   TC_ASSERT_LE(longest, kPagesPerHugePage);
+#endif
 
   if (ABSL_PREDICT_FALSE(pt->BeingReleased())) {
     // In flight in ReleaseFreeFromTracker: stays off the lists, but counts as
@@ -2617,7 +2628,11 @@ inline void HugePageFiller<TrackerType>::AddToFillerList(TrackerType* pt) {
     return;
   }
 
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   if (longest == kPagesPerHugePage) {
+#else
+  if (pt->empty()) {
+#endif
     TC_ASSERT(pt->empty());
     TC_ASSERT(pt->DontFreeTracker());
     fully_freed_trackers_.prepend(pt);
