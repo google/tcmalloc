@@ -488,23 +488,23 @@ TEST_F(RangeTrackerTest, Trivial) {
   EXPECT_EQ(kBits, range_.longest_free());
   EXPECT_THAT(FreeRanges(), ElementsAre(Pair(0, kBits)));
   EXPECT_THAT(FreeRangesBackwards(), ElementsAre(Pair(0, kBits)));
-  ASSERT_EQ(0, range_.FindAndMark(kBits));
+  ASSERT_EQ(0, range_.FindAndMark<LongestFreeMode::kEager>(kBits));
   EXPECT_EQ(0, range_.longest_free());
   EXPECT_EQ(kBits, range_.used());
   EXPECT_THAT(FreeRanges(), ElementsAre());
   EXPECT_THAT(FreeRangesBackwards(), ElementsAre());
-  range_.Unmark(0, 100);
+  range_.Unmark<LongestFreeMode::kEager>(0, 100);
   EXPECT_EQ(100, range_.longest_free());
   EXPECT_EQ(kBits - 100, range_.used());
   EXPECT_THAT(FreeRanges(), ElementsAre(Pair(0, 100)));
   EXPECT_THAT(FreeRangesBackwards(), ElementsAre(Pair(0, 100)));
   // non-contiguous - shouldn't increase longest
-  range_.Unmark(200, 100);
+  range_.Unmark<LongestFreeMode::kEager>(200, 100);
   EXPECT_EQ(100, range_.longest_free());
   EXPECT_EQ(kBits - 200, range_.used());
   EXPECT_THAT(FreeRanges(), ElementsAre(Pair(0, 100), Pair(200, 100)));
   EXPECT_THAT(FreeRangesBackwards(), ElementsAre(Pair(200, 100), Pair(0, 100)));
-  range_.Unmark(100, 100);
+  range_.Unmark<LongestFreeMode::kEager>(100, 100);
   EXPECT_EQ(300, range_.longest_free());
   EXPECT_EQ(kBits - 300, range_.used());
   EXPECT_THAT(FreeRanges(), ElementsAre(Pair(0, 300)));
@@ -513,15 +513,76 @@ TEST_F(RangeTrackerTest, Trivial) {
 
 TEST_F(RangeTrackerTest, Mark) {
   EXPECT_EQ(range_.longest_free(), kBits);
-  range_.Mark(100, 100);
+  range_.Mark<LongestFreeMode::kEager>(100, 100);
   EXPECT_EQ(range_.used(), 100);
   EXPECT_EQ(range_.longest_free(), kBits - 200);
   EXPECT_THAT(FreeRanges(), ElementsAre(Pair(0, 100), Pair(200, kBits - 200)));
   EXPECT_THAT(FreeRangesBackwards(),
               ElementsAre(Pair(200, kBits - 200), Pair(0, 100)));
-  range_.Unmark(100, 100);
+  range_.Unmark<LongestFreeMode::kEager>(100, 100);
   EXPECT_EQ(range_.used(), 0);
   EXPECT_EQ(range_.longest_free(), kBits);
+}
+
+TEST_F(RangeTrackerTest, LazyLongestFreeMode) {
+  EXPECT_EQ(range_.ComputeLongestFree(), kBits);
+
+  // Fill the entire tracker via FindAndMark<LongestFreeMode::kLazy>(1).
+  for (size_t i = 0; i < kBits; ++i) {
+    EXPECT_EQ(range_.FindAndMark<LongestFreeMode::kLazy>(1), i);
+  }
+  EXPECT_EQ(range_.used(), kBits);
+  EXPECT_EQ(range_.allocs(), kBits);
+  EXPECT_EQ(range_.ComputeLongestFree(), 0);
+
+  // Open a 3-bit hole [2, 5) and an isolated 1-bit hole [10, 11).
+  range_.Unmark<LongestFreeMode::kLazy>(2, 1);
+  range_.Unmark<LongestFreeMode::kLazy>(3, 1);
+  range_.Unmark<LongestFreeMode::kLazy>(4, 1);
+  range_.Unmark<LongestFreeMode::kLazy>(10, 1);
+  EXPECT_EQ(range_.used(), kBits - 4);
+  EXPECT_EQ(range_.allocs(), kBits - 4);
+  EXPECT_EQ(range_.ComputeLongestFree(), 3);
+
+  // FindAndMark<LongestFreeMode::kLazy>(1) picks the lowest-index clear bit
+  // (2), not best-fit (10).
+  EXPECT_EQ(range_.FindAndMark<LongestFreeMode::kLazy>(1), 2);
+  EXPECT_EQ(range_.ComputeLongestFree(), 2);
+
+  // Mark<LongestFreeMode::kLazy>() marks an explicit index.
+  range_.Mark<LongestFreeMode::kLazy>(10, 1);
+  EXPECT_EQ(range_.used(), kBits - 2);
+  EXPECT_EQ(range_.allocs(), kBits - 2);
+  EXPECT_EQ(range_.ComputeLongestFree(), 2);
+
+  // Refill remaining bits and then unmark everything.
+  EXPECT_EQ(range_.FindAndMark<LongestFreeMode::kLazy>(1), 3);
+  EXPECT_EQ(range_.FindAndMark<LongestFreeMode::kLazy>(1), 4);
+  EXPECT_EQ(range_.ComputeLongestFree(), 0);
+
+  for (size_t i = 0; i < kBits; ++i) {
+    range_.Unmark<LongestFreeMode::kLazy>(i, 1);
+  }
+  EXPECT_EQ(range_.used(), 0);
+  EXPECT_EQ(range_.allocs(), 0);
+  EXPECT_EQ(range_.ComputeLongestFree(), kBits);
+}
+
+TEST(RangeTrackerSmallTest, LazyLongestFreeModeWithDeadBits) {
+  // Exercise N < 64 (e.g., 256 KiB pages with 8 pages per 2 MiB hugepage).
+  RangeTracker<8> range;
+  EXPECT_EQ(range.ComputeLongestFree(), 8);
+  for (size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(range.FindAndMark<LongestFreeMode::kLazy>(1), i);
+  }
+  EXPECT_EQ(range.ComputeLongestFree(), 0);
+  range.Unmark<LongestFreeMode::kLazy>(5, 1);
+  range.Unmark<LongestFreeMode::kLazy>(6, 1);
+  EXPECT_EQ(range.ComputeLongestFree(), 2);
+  range.Mark<LongestFreeMode::kLazy>(6, 1);
+  EXPECT_EQ(range.ComputeLongestFree(), 1);
+  EXPECT_EQ(range.FindAndMark<LongestFreeMode::kLazy>(1), 5);
+  EXPECT_EQ(range.ComputeLongestFree(), 0);
 }
 
 TEST(BitmapScaleTest, ScaleAssertionFailures) {
