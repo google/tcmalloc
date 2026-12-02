@@ -71,7 +71,6 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
   absl::Time last_shuffle = prev_time;
   absl::Time last_size_class_resize = prev_time;
   absl::Time last_size_class_max_capacity_resize = prev_time;
-  absl::Time last_slab_resize_check = prev_time;
   absl::Time last_hpaa_hugepage_check = prev_time;
 
 #ifndef TCMALLOC_INTERNAL_SMALL_BUT_SLOW
@@ -109,13 +108,12 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
     const absl::Duration cpu_cache_shuffle_period = 5 * sleep_time;
 
     const absl::Duration size_class_resize_period = 2 * sleep_time;
+
+    // See if we should resize max capacities and/or the entire slab
+    // once per size_class_max_capacity_resize_period. This period is
+    // coprime to cpu_cache_shuffle_period and cpu_cache_shuffle_period.
     const absl::Duration size_class_max_capacity_resize_period =
         29 * sleep_time;
-
-    // See if we should resize the slab once per cpu_cache_slab_resize_period.
-    // This period is coprime to cpu_cache_shuffle_period and
-    // cpu_cache_shuffle_period.
-    const absl::Duration cpu_cache_slab_resize_period = 29 * sleep_time;
 
 #ifndef TCMALLOC_INTERNAL_SMALL_BUT_SLOW
     // We drain unused objects from the transfer caches once per
@@ -160,19 +158,16 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
         last_size_class_resize = now;
       }
 
-      if (Parameters::resize_size_class_max_capacity() &&
-          now - last_size_class_max_capacity_resize >=
-              size_class_max_capacity_resize_period) {
-        tc_globals.cpu_cache().ResizeSizeClassMaxCapacities();
+      // See if we want to grow the slab and/or resize max capacities.
+      if (now - last_size_class_max_capacity_resize >=
+          size_class_max_capacity_resize_period) {
+        if (Parameters::resize_size_class_max_capacity()) {
+          tc_globals.cpu_cache().ResizeSizeClassMaxCapacities();
+        }
+        if (Parameters::per_cpu_caches_dynamic_slab_enabled()) {
+          tc_globals.cpu_cache().ResizeSlabIfNeeded();
+        }
         last_size_class_max_capacity_resize = now;
-      }
-
-      // See if we need to grow the slab once every kCpuCacheSlabResizePeriod
-      // when enabled.
-      if (Parameters::per_cpu_caches_dynamic_slab_enabled() &&
-          now - last_slab_resize_check >= cpu_cache_slab_resize_period) {
-        tc_globals.cpu_cache().ResizeSlabIfNeeded();
-        last_slab_resize_check = now;
       }
 
       tc_globals.cpu_cache().ClearTouchedCpus();
