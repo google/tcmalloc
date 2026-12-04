@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <limits>
@@ -148,26 +149,46 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
         last_drain = now;
       }
 
-      if (now - last_shuffle >= cpu_cache_shuffle_period) {
-        tc_globals.cpu_cache().ShuffleCpuCaches();
-        last_shuffle = now;
-      }
+      if (tc_globals.cpu_cache().capacity_pi() ==
+          tcmalloc::tcmalloc_internal::CapacityControlMode::kPI) {
+        if (now - last_size_class_resize >= size_class_resize_period) {
+          std::array<float, tcmalloc::tcmalloc_internal::kNumClasses>
+              max_uncapped_desire;
+          tc_globals.cpu_cache().ResizeSizeClassesPI(max_uncapped_desire);
+          last_size_class_resize = now;
 
-      if (now - last_size_class_resize >= size_class_resize_period) {
-        tc_globals.cpu_cache().ResizeSizeClasses();
-        last_size_class_resize = now;
-      }
+          // NOTE: If resize_size_class_max_capacity() is false, we will also
+          // not attempt to resize the slab in PI mode, as there is nothing to
+          // drive the increased demand.
+          if (Parameters::resize_size_class_max_capacity() &&
+              now - last_size_class_max_capacity_resize >=
+                  size_class_max_capacity_resize_period) {
+            tc_globals.cpu_cache().ResizeSizeClassMaxCapacitiesPI(
+                max_uncapped_desire,
+                Parameters::per_cpu_caches_dynamic_slab_enabled());
+            last_size_class_max_capacity_resize = now;
+          }
+        }
+      } else {
+        TC_ASSERT_EQ(
+            tc_globals.cpu_cache().capacity_pi(),
+            tcmalloc::tcmalloc_internal::CapacityControlMode::kClassic);
+        if (now - last_shuffle >= cpu_cache_shuffle_period) {
+          tc_globals.cpu_cache().ShuffleCpuCaches();
+          last_shuffle = now;
+        }
 
-      // See if we want to grow the slab and/or resize max capacities.
-      if (now - last_size_class_max_capacity_resize >=
-          size_class_max_capacity_resize_period) {
-        if (Parameters::resize_size_class_max_capacity()) {
-          tc_globals.cpu_cache().ResizeSizeClassMaxCapacities();
+        // See if we want to grow the slab and/or resize max capacities.
+        if (now - last_size_class_max_capacity_resize >=
+            size_class_max_capacity_resize_period) {
+          if (Parameters::resize_size_class_max_capacity()) {
+            tc_globals.cpu_cache().ResizeSizeClassMaxCapacitiesClassic();
+          }
+          if (Parameters::per_cpu_caches_dynamic_slab_enabled()) {
+            tc_globals.cpu_cache().ResizeSlabIfNeeded();
+          }
+          last_size_class_max_capacity_resize = now;
         }
-        if (Parameters::per_cpu_caches_dynamic_slab_enabled()) {
-          tc_globals.cpu_cache().ResizeSlabIfNeeded();
-        }
-        last_size_class_max_capacity_resize = now;
       }
 
       tc_globals.cpu_cache().ClearTouchedCpus();

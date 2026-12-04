@@ -76,6 +76,9 @@ class DumpForwarder {
   void set_num_active_partitions(size_t value) {
     num_active_partitions_ = value;
   }
+  CapacityControlMode capacity_pi() const {
+    return CapacityControlMode::kClassic;
+  }
 
  private:
   NumaTopology<kNumaPartitions, kNumBaseClasses> numa_topology_;

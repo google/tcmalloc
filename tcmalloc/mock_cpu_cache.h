@@ -45,6 +45,7 @@
 #include "tcmalloc/internal/sysinfo.h"
 #include "tcmalloc/mock_central_freelist.h"
 #include "tcmalloc/mock_transfer_cache.h"
+#include "tcmalloc/pages.h"
 #include "tcmalloc/parameters.h"
 #include "tcmalloc/sizemap.h"
 #include "tcmalloc/transfer_cache.h"
@@ -197,6 +198,20 @@ class CpuCachePeer {
     for (int cpu = 0; cpu < num_cpus; ++cpu) {
       cpu_cache.resize_[cpu].lock.unlock();
     }
+  }
+
+  template <typename CpuCache>
+  static void ResizeCpuSizeClassesPI(
+      CpuCache& cpu_cache, int cpu,
+      std::array<float, kNumClasses>& max_uncapped_desire) {
+    cpu_cache.ResizeCpuSizeClassesPI(cpu, max_uncapped_desire);
+  }
+
+  template <typename CpuCache>
+  [[nodiscard]] static size_t UpdateCapacityPI(CpuCache& cpu_cache, int cpu,
+                                               size_t size_class,
+                                               bool overflow) {
+    return cpu_cache.UpdateCapacityPI(cpu, size_class, overflow);
   }
 };
 
@@ -361,6 +376,15 @@ class TestStaticForwarder : private Parameters {
     }
   }
 
+  Length class_to_pages(int size_class) const {
+    if (size_map_.has_value()) {
+      return size_map_->class_to_pages(size_class);
+    } else {
+      // Fallback: Anything that is large enough.
+      return BytesToLengthCeil(class_to_size(size_class));
+    }
+  }
+
   size_t num_objects_to_move(int size_class) const {
     if (size_map_.has_value()) {
       if (!IsColdSizeClass(size_class) &&
@@ -419,6 +443,14 @@ class TestStaticForwarder : private Parameters {
 
   bool fix_max_capacity_bug() const { return fix_max_capacity_bug_; }
 
+  [[nodiscard]] CapacityControlMode capacity_pi() const { return capacity_pi_; }
+  [[nodiscard]] float capacity_multi_span_lambda() const {
+    return capacity_multi_span_lambda_;
+  }
+  [[nodiscard]] float capacity_single_span_lambda() const {
+    return capacity_single_span_lambda_;
+  }
+
   [[nodiscard]] Clock clock() const { return clock_; }
 
   size_t arena_reported_nonresident_bytes_ = 0;
@@ -432,6 +464,9 @@ class TestStaticForwarder : private Parameters {
   bool release_drained_slab_metadata_ = false;
   size_t active_partitions_ = 1u;
   bool fix_max_capacity_bug_ = true;
+  CapacityControlMode capacity_pi_ = CapacityControlMode::kClassic;
+  float capacity_multi_span_lambda_ = 0.17f;
+  float capacity_single_span_lambda_ = 1.0f;
   Clock clock_{};
 
  private:
