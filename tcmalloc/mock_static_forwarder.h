@@ -30,12 +30,12 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "tcmalloc/central_freelist.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/internal/central_freelist_hooks.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/hook_list.h"
 #include "tcmalloc/pages.h"
+#include "tcmalloc/parameters.h"
 #include "tcmalloc/span.h"
 
 namespace tcmalloc {
@@ -227,14 +227,12 @@ class FakeCentralFreeListEnvironment {
   }
   [[nodiscard]] size_t batch_size() const { return batch_size_; }
 
-  explicit FakeCentralFreeListEnvironment(
-      size_t class_size, Bytes span_bytes, size_t num_objects_to_move,
-      central_freelist_internal::CflSubbucketPrioritization
-          cfl_subbucket_prioritization,
-      size_t page_size = kPageSize)
+  explicit FakeCentralFreeListEnvironment(size_t class_size, Bytes span_bytes,
+                                          size_t num_objects_to_move,
+                                          size_t page_size = kPageSize)
       : batch_size_(num_objects_to_move) {
     forwarder().Init(class_size, span_bytes, num_objects_to_move, page_size);
-    cache_.Init(kSizeClass, cfl_subbucket_prioritization);
+    cache_.Init(kSizeClass);
   }
 
   ~FakeCentralFreeListEnvironment() { EXPECT_EQ(cache_.length(), 0); }

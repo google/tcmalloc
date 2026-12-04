@@ -33,7 +33,6 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/numeric/bits.h"
 #include "absl/types/span.h"
-#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/experiment.h"
 #include "tcmalloc/experiment_config.h"
@@ -102,16 +101,12 @@ class CentralFreeList {
         objects_per_span_(0),
         pages_per_span_(0),
         nonempty_(),
-        use_all_buckets_for_few_object_spans_(false),
-        cfl_subbucket_prioritization_(CflSubbucketPrioritization::kDisabled) {
-  }
+        use_all_buckets_for_few_object_spans_(false) {}
 
   CentralFreeList(const CentralFreeList&) = delete;
   CentralFreeList& operator=(const CentralFreeList&) = delete;
 
-  void Init(size_t size_class,
-            CflSubbucketPrioritization cfl_subbucket_prioritization)
-      ABSL_LOCKS_EXCLUDED(lock_);
+  void Init(size_t size_class) ABSL_LOCKS_EXCLUDED(lock_);
 
   // These methods all do internal locking.
 
@@ -306,15 +301,12 @@ class CentralFreeList {
 
   bool use_all_buckets_for_few_object_spans_;
 
-  CflSubbucketPrioritization cfl_subbucket_prioritization_;
-
   ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS Forwarder forwarder_;
 };
 
 // Like a constructor and hence we disable thread safety analysis.
 template <class Forwarder>
-inline void CentralFreeList<Forwarder>::Init(
-    size_t size_class, CflSubbucketPrioritization cfl_subbucket_prioritization)
+inline void CentralFreeList<Forwarder>::Init(size_t size_class)
     ABSL_NO_THREAD_SAFETY_ANALYSIS {
   TC_CHECK_EQ(size_class_, 0);
   size_class_ = size_class;
@@ -341,7 +333,6 @@ inline void CentralFreeList<Forwarder>::Init(
   use_all_buckets_for_few_object_spans_ = objects_per_span_ <= 2 * kNumLists;
 
   TC_ASSERT_LE(absl::bit_width(objects_per_span_), kSpanUtilBucketCapacity);
-  cfl_subbucket_prioritization_ = cfl_subbucket_prioritization;
 }
 
 template <class Forwarder>
@@ -349,11 +340,6 @@ template <typename T>
 inline Span* CentralFreeList<Forwarder>::ReleaseToSpans(
     absl::Span<T> batch, Span* span, size_t object_size,
     uint32_t objects_per_span, Span::BitmapMode bitmap_mode) {
-  // By default, we prepend (AddFront) to the nonempty_ list. When the
-  // CflSubbucketPrioritization feature is enabled, we append (AddBack).
-  const bool use_prepend =
-      cfl_subbucket_prioritization_ == CflSubbucketPrioritization::kDisabled;
-
   const bool was_empty = span->FreelistEmpty(objects_per_span);
   const uint8_t prev_index = span->nonempty_index();
   const uint16_t prev_allocated = span->Allocated();
@@ -383,12 +369,16 @@ inline Span* CentralFreeList<Forwarder>::ReleaseToSpans(
   // If span allocation changes so that it moved to a different nonempty_ list,
   // we remove it from the previous list and add it to the desired list indexed
   // by cur_index.
+  //
+  // Unlike the allocation paths, which prepend, we append here: a span that
+  // just had objects returned to it goes to the back of its list, so it is
+  // deprioritized for allocation and has a chance to drain.
   const uint8_t cur_index = IndexFor(cur_allocated, cur_bitwidth);
   if (ABSL_PREDICT_FALSE(was_empty)) {
-    nonempty_.Add(span, cur_index, use_prepend);
+    nonempty_.Add(span, cur_index, /*prepend=*/false);
     span->set_nonempty_index(cur_index);
   } else if (ABSL_PREDICT_FALSE(cur_index != prev_index)) {
-    nonempty_.Move(span, prev_index, cur_index, use_prepend);
+    nonempty_.Move(span, prev_index, cur_index, /*prepend=*/false);
     span->set_nonempty_index(cur_index);
   }
   return nullptr;
