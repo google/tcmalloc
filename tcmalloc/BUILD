@@ -421,15 +421,6 @@ cc_library(
 )
 
 cc_library(
-    name = "want_disable_cfl_subbucket_prioritization",
-    srcs = ["want_disable_cfl_subbucket_prioritization.cc"],
-    copts = ["-g0"] + TCMALLOC_DEFAULT_COPTS,
-    visibility = ["//visibility:public"],
-    deps = ["@com_google_absl//absl/base:core_headers"],
-    alwayslink = 1,
-)
-
-cc_library(
     name = "want_disable_subrelease_unbacked_hugepages",
     srcs = ["want_disable_subrelease_unbacked_hugepages.cc"],
     copts = ["-g0"] + TCMALLOC_DEFAULT_COPTS,
