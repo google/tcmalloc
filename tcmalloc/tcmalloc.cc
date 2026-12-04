@@ -849,13 +849,15 @@ bool CorrectAlignment(void* ptr, std::align_val_t alignment);
 ABSL_ATTRIBUTE_NOINLINE static void do_unsized_free_irregular(
     void* ptr, DynamicPolicy policy) {
   const uintptr_t uptr = absl::bit_cast<uintptr_t>(ptr);
-  // Only aligned kSampledOrCold pointers can belong to small cold spans.
-  // GWP-ASan guarded allocations (which may be right-aligned and tagged
-  // kGuarded), sampled allocations in kSampledOrColdP1, and ill-formed
-  // pointers (misaligned, bad high bits, or other tags) have sizeclass == 0
-  // and are handled or rejected by InvokeHooksAndFreePages().
-  if (ABSL_PREDICT_FALSE((uptr & kTagOrBadDeallocationMask) !=
-                         kSampledOrColdMask)) {
+  // Well-formed normal pointers are handled by the caller.  Any bad bits (bad
+  // high bits, misalignment, or a tag other than kSampledOrCold and
+  // kSampledOrColdP1, e.g. kGuarded for GWP-ASan allocations, which may be
+  // right-aligned) send the pointer to InvokeHooksAndFreePages(), which handles
+  // or rejects it.  Only aligned cold-tagged pointers can belong to small cold
+  // spans; sampled and large cold allocations have sizeclass 0 and go there
+  // too.
+  if (ABSL_PREDICT_FALSE(
+          (uptr & kTagOrBadDeallocationMask & ~kSampledOrColdTagBits) != 0)) {
     SLOW_PATH_BARRIER();
     InvokeHooksAndFreePages(ptr, std::nullopt, policy);
     return;
@@ -915,8 +917,8 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void do_free(void* ptr, Policy policy) {
 // `ptr` is non-null and is one of:
 //
 //   Valid:
-//   - Sampled allocation (any size, either partition): kSampledOrCold tag,
-//     span-aligned, size class 0; must be unsampled.
+//   - Sampled allocation (any size, either partition): kSampledOrCold or
+//     kSampledOrColdP1 tag, span-aligned, size class 0; must be unsampled.
 //   - GWP-ASan guarded allocation: kGuarded tag, and may be right-aligned
 //     (low bits set).
 //   - Large cold allocation (> kMaxSize): kSampledOrCold tag, span-aligned,
@@ -927,10 +929,12 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void do_free(void* ptr, Policy policy) {
 //   Invalid:
 //   - Misaligned (kBadAlignmentMask bits set) and not kGuarded.
 //   - Corrupted high bits (kBadDeallocationHighMask) or an illegal tag.
-//   - Wild or double-freed pointer with a kSampledOrCold or kGuarded tag.
+//   - Wild or double-freed pointer with a kSampledOrCold, kSampledOrColdP1 or
+//     kGuarded tag.
 //
 // Routing:
-//   - kGuarded or kSampledOrCold tag: InvokeHooksAndFreePages().  It validates
+//   - kGuarded, kSampledOrCold or kSampledOrColdP1 tag:
+//     InvokeHooksAndFreePages().  It validates
 //     against the pagemap (null span -> corrupted, invalid span -> double
 //     free, misaligned and not in a sampled span -> alignment, ptr != span
 //     start -> corrupted, size mismatch -> mismatched delete).  Misaligned

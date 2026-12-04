@@ -48,6 +48,16 @@ inline constexpr uintptr_t kTagMask =
     uintptr_t{kSanitizerAddressSpace ? 0x3 : 0x7} << kTagShift;
 inline constexpr uintptr_t kNormalTagMask =
     uintptr_t{kSanitizerAddressSpace ? 0x3 : 0x5} << kTagShift;
+// The tag bits set in kSampledOrCold or kSampledOrColdP1. A pointer has one of
+// the two tags iff it has no other tag bits set, which holds because
+// kSampledOrCold is 0 and the two tags differ in at most one tag bit.
+inline constexpr uintptr_t kSampledOrColdTagBits =
+    ((static_cast<uintptr_t>(MemoryTag::kSampledOrCold) |
+      static_cast<uintptr_t>(MemoryTag::kSampledOrColdP1))
+     << kTagShift) &
+    kTagMask;
+static_assert(static_cast<uintptr_t>(MemoryTag::kSampledOrCold) == 0);
+static_assert((kSampledOrColdTagBits & (kSampledOrColdTagBits - 1)) == 0);
 
 [[nodiscard]] inline MemoryTag GetMemoryTag(const void* ptr) {
   return static_cast<MemoryTag>((reinterpret_cast<uintptr_t>(ptr) & kTagMask) >>
@@ -73,8 +83,9 @@ inline constexpr uintptr_t kNormalTagMask =
 }
 
 [[nodiscard]] inline bool IsSampledOrColdMemory(const void* ptr) {
-  bool res = (static_cast<uintptr_t>(GetMemoryTag(ptr)) &
-              ~static_cast<uintptr_t>(MemoryTag::kSampledOrColdP1)) == 0;
+  // This is slightly faster than checking kSampledOrCold/P1 separately.
+  bool res = (reinterpret_cast<uintptr_t>(ptr) & kTagMask &
+              ~kSampledOrColdTagBits) == 0;
   TC_ASSERT(res == IsSampledOrColdMemory(GetMemoryTag(ptr)),
             "ptr=%p res=%d tag=%d", ptr, res,
             static_cast<int>(GetMemoryTag(ptr)));

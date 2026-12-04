@@ -40,6 +40,7 @@
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/exponential_biased.h"
 #include "tcmalloc/internal/logging.h"
+#include "tcmalloc/internal/memory_tag.h"
 #include "tcmalloc/internal/page_size.h"
 #include "tcmalloc/internal/sampled_allocation.h"
 #include "tcmalloc/malloc_extension.h"
@@ -161,8 +162,7 @@ SampleifyAllocation(Static& state, DynamicPolicy policy, size_t requested_size,
     // the current assumption is that only class sized allocs are sampled
     // for gwp-asan.
     stack_trace.allocated_size = r.in_bytes();
-    stack_trace.cold_allocated =
-        GetMemoryTag(r.start_addr()) == MemoryTag::kSampledOrCold;
+    stack_trace.cold_allocated = IsSampledOrColdMemory(r.start_addr());
     capacity = stack_trace.allocated_size;
   }
 
