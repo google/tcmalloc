@@ -284,6 +284,8 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
                 "Bitmap and List representations should be equivalent to "
                 "maximize byte efficiency");
 
+  friend class SpanTestPeer;
+
   [[nodiscard]] size_t ListPopBatch(void** __restrict batch, size_t N,
                                     size_t size) __restrict__;
 
