@@ -34,6 +34,7 @@
 #include "absl/base/dynamic_annotations.h"
 #include "absl/base/internal/cycleclock.h"
 #include "absl/base/internal/spinlock.h"
+#include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/fixed_array.h"
@@ -446,6 +447,8 @@ class CpuCache {
     // <successive> will contain number of successive overflows/underflows.
     // Returns if capacity needs to be grown aggressively (i.e. by batch size).
     [[nodiscard]] bool Update(bool overflow, bool grow, uint32_t* successive);
+    template <bool kOverflow>
+    [[nodiscard]] bool Update(bool grow, uint32_t* successive);
     [[nodiscard]] uint32_t Tick();
 
     // Records a miss for a provided <type>. A miss occurs when size class
@@ -656,12 +659,20 @@ class CpuCache {
   // Fetches objects from backing transfer cache.
   [[nodiscard]] int FetchFromBackingCache(size_t size_class,
                                           absl::Span<void*> batch);
+  [[nodiscard]] int FetchFromBackingCache(size_t size_class,
+                                          absl::Span<void*> batch,
+                                          bool use_sharded);
 
   // Releases free batch of objects to the backing transfer cache.
   void ReleaseToBackingCache(size_t size_class,
                              absl::Span<void* absl_nonnull> batch);
+  void ReleaseToBackingCache(size_t size_class,
+                             absl::Span<void* absl_nonnull> batch,
+                             bool use_sharded);
 
   [[nodiscard]] void* absl_nullable Refill(int cpu, size_t size_class);
+  [[nodiscard]] void* absl_nullable Refill(int cpu, size_t size_class,
+                                           ResizeInfo& resize);
   [[nodiscard]] ABSL_ATTRIBUTE_ALWAYS_INLINE std::pair<int, bool>
   CacheCpuSlab();
   void Populate(int cpu);
@@ -680,6 +691,9 @@ class CpuCache {
   // Returns number of objects to return/request from transfer cache.
   [[nodiscard]] size_t UpdateCapacity(int cpu, size_t size_class,
                                       bool overflow);
+  template <bool kOverflow>
+  [[nodiscard]] size_t UpdateCapacityImpl(int cpu, size_t size_class,
+                                          ResizeInfo& resize);
 
   // Tries to grow freelist <size_class> on the current <cpu> by up to
   // <desired_increase> objects if there is available capacity.
@@ -689,6 +703,13 @@ class CpuCache {
   [[nodiscard]] size_t
 #endif
   Grow(int cpu, size_t size_class, size_t desired_increase);
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  void
+#else
+  [[nodiscard]] size_t
+#endif
+  GrowImpl(int cpu, size_t size_class, size_t desired_increase,
+           ResizeInfo& resize, PerClassResizeInfo& per_class);
 
   // Depending on the number of misses that cpu caches encountered in the
   // previous resize interval, returns if slabs should be grown, shrunk or
@@ -1186,24 +1207,40 @@ inline CpuCache<Forwarder>::~CpuCache() {
 
 template <class Forwarder>
 inline int CpuCache<Forwarder>::FetchFromBackingCache(size_t size_class,
-                                                      absl::Span<void*> batch) {
+                                                      absl::Span<void*> batch,
+                                                      bool use_sharded) {
   // Make sure that the thread is registered with rseq.
   TC_ASSERT(subtle::percpu::IsFastNoInit());
-  if (UseBackingShardedTransferCache(size_class)) {
+  if (use_sharded) {
     return forwarder_.sharded_transfer_cache().RemoveRange(size_class, batch);
   }
   return forwarder_.transfer_cache().RemoveRange(size_class, batch);
 }
 
 template <class Forwarder>
-inline void CpuCache<Forwarder>::ReleaseToBackingCache(
-    size_t size_class, absl::Span<void*> batch) {
-  if (UseBackingShardedTransferCache(size_class)) {
+inline int CpuCache<Forwarder>::FetchFromBackingCache(size_t size_class,
+                                                      absl::Span<void*> batch) {
+  return FetchFromBackingCache(size_class, batch,
+                               UseBackingShardedTransferCache(size_class));
+}
+
+template <class Forwarder>
+inline void CpuCache<Forwarder>::ReleaseToBackingCache(size_t size_class,
+                                                       absl::Span<void*> batch,
+                                                       bool use_sharded) {
+  if (use_sharded) {
     forwarder_.sharded_transfer_cache().InsertRange(size_class, batch);
     return;
   }
 
   forwarder_.transfer_cache().InsertRange(size_class, batch);
+}
+
+template <class Forwarder>
+inline void CpuCache<Forwarder>::ReleaseToBackingCache(
+    size_t size_class, absl::Span<void*> batch) {
+  ReleaseToBackingCache(size_class, batch,
+                        UseBackingShardedTransferCache(size_class));
 }
 
 template <class Forwarder>
@@ -1232,12 +1269,12 @@ void* CpuCache<Forwarder>::AllocateSlowNoHooks(size_t size_class, size_t size) {
       return ptr;
     }
     if (void* ret = AllocateFast(size_class, size);
-        ABSL_PREDICT_FALSE(ret != nullptr)) {
+        ABSL_PREDICT_TRUE(ret != nullptr)) {
       return ret;
     }
   }
   RecordCacheMissStat(cpu, true);
-  return Refill(cpu, size_class);
+  return Refill(cpu, size_class, resize_[cpu]);
 }
 
 // Fetch more items from the central cache, refill our local cache,
@@ -1252,34 +1289,57 @@ void* CpuCache<Forwarder>::AllocateSlowNoHooks(size_t size_class, size_t size) {
 // return memory to the correct CPU.)
 template <class Forwarder>
 inline void* CpuCache<Forwarder>::Refill(int cpu, size_t size_class) {
-  const size_t target = UpdateCapacity(cpu, size_class, false);
+  return Refill(cpu, size_class, resize_[cpu]);
+}
 
-  // Refill target objects in batch_length batches.
-  size_t total = 0;
-  size_t got;
-  size_t i;
-  void* result = nullptr;
+template <class Forwarder>
+inline void* CpuCache<Forwarder>::Refill(int cpu, size_t size_class,
+                                         ResizeInfo& resize) {
+  const size_t target = UpdateCapacityImpl<false>(cpu, size_class, resize);
+  const bool use_sharded = UseBackingShardedTransferCache(size_class);
   void* batch[kMaxObjectsToMove];
 
+  // Refill target objects in batch_length batches, peeling the common
+  // single-batch case (target <= kMaxObjectsToMove).
+  const size_t first_want = std::min(kMaxObjectsToMove, target);
+  const size_t first_got = static_cast<size_t>(FetchFromBackingCache(
+      size_class, absl::MakeSpan(batch, first_want), use_sharded));
+  if (ABSL_PREDICT_FALSE(first_got == 0)) {
+    return nullptr;
+  }
+  size_t rem = first_got - 1;
+  void* const result = batch[rem];
+  if (rem != 0) {
+    rem -= freelist_.PushBatch(size_class, batch, rem);
+    if (ABSL_PREDICT_FALSE(rem != 0)) {
+      ReleaseToBackingCache(size_class, absl::Span<void*>(batch, rem),
+                            use_sharded);
+      return result;
+    }
+  }
+  if (ABSL_PREDICT_TRUE(first_got != kMaxObjectsToMove ||
+                        target <= kMaxObjectsToMove)) {
+    return result;
+  }
+  size_t total = kMaxObjectsToMove;
   do {
     const size_t want = std::min(kMaxObjectsToMove, target - total);
-    got = FetchFromBackingCache(size_class, absl::MakeSpan(batch, want));
+    const size_t got = static_cast<size_t>(FetchFromBackingCache(
+        size_class, absl::MakeSpan(batch, want), use_sharded));
     if (ABSL_PREDICT_FALSE(got == 0)) {
       break;
     }
     total += got;
-    i = got;
-    if (result == nullptr) {
-      i--;
-      result = batch[i];
+    const size_t unpushed = got - freelist_.PushBatch(size_class, batch, got);
+    if (ABSL_PREDICT_FALSE(unpushed != 0)) {
+      ReleaseToBackingCache(size_class, absl::Span<void*>(batch, unpushed),
+                            use_sharded);
+      break;
     }
-    if (i) {
-      i -= freelist_.PushBatch(size_class, batch, i);
-      if (ABSL_PREDICT_FALSE(i != 0)) {
-        ReleaseToBackingCache(size_class, {batch, i});
-      }
+    if (got != kMaxObjectsToMove) {
+      break;
     }
-  } while (got == kMaxObjectsToMove && i == 0 && total < target);
+  } while (total < target);
   return result;
 }
 
@@ -1297,9 +1357,9 @@ inline bool CpuCache<Forwarder>::UseBackingShardedTransferCache(
     size_t size_class) const {
   // We enable sharded cache as a backing cache for all size classes when
   // generic configuration is enabled and the thread is registered with rseq.
-  return subtle::percpu::IsFastNoInit() &&
-         forwarder_.sharded_transfer_cache().UseGenericCache() &&
-         forwarder_.sharded_transfer_cache().should_use(size_class);
+  return forwarder_.sharded_transfer_cache().UseGenericCache() &&
+         forwarder_.sharded_transfer_cache().should_use(size_class) &&
+         subtle::percpu::IsFastNoInit();
 }
 
 // Calculate number of objects to return/request from transfer cache.
@@ -1311,7 +1371,7 @@ inline size_t TargetOverflowRefillCount(size_t capacity, size_t batch_length,
   // half of the batches we have. We do this to save on the cost of hitting
   // malloc/free slow path, reduce instruction cache pollution, avoid cache
   // misses when accessing transfer/central caches, etc.
-  const size_t max = (1 << std::min<uint32_t>(successive, 10)) * batch_length;
+  const size_t max = batch_length << std::min<size_t>(successive, 10);
   // Aim at returning/refilling roughly half of objects.
   // Round up odd sizes, e.g. if the capacity is 3, we want to refill 2 objects.
   // Also always add 1 to the result to account for the additional object
@@ -1340,6 +1400,16 @@ inline size_t TargetOverflowRefillCount(size_t capacity, size_t batch_length,
 template <class Forwarder>
 inline size_t CpuCache<Forwarder>::UpdateCapacity(int cpu, size_t size_class,
                                                   bool overflow) {
+  ResizeInfo& resize = resize_[cpu];
+  return overflow ? UpdateCapacityImpl<true>(cpu, size_class, resize)
+                  : UpdateCapacityImpl<false>(cpu, size_class, resize);
+}
+
+template <class Forwarder>
+template <bool kOverflow>
+inline size_t CpuCache<Forwarder>::UpdateCapacityImpl(int cpu,
+                                                      size_t size_class,
+                                                      ResizeInfo& resize) {
   // Freelist size balancing strategy:
   //  - We grow a size class only on overflow/underflow.
   //  - We shrink size classes in Steal as it scans all size classes.
@@ -1362,10 +1432,10 @@ inline size_t CpuCache<Forwarder>::UpdateCapacity(int cpu, size_t size_class,
   // We assert that the return value, target, is non-zero, so starting from an
   // initial capacity of zero means we may be populating this core for the
   // first time.
-  size_t batch_length = forwarder_.num_objects_to_move(size_class);
+  const size_t batch_length = forwarder_.num_objects_to_move(size_class);
   const size_t max_capacity = GetMaxCapacity(size_class);
   size_t capacity = freelist_.Capacity(cpu, size_class);
-  if (capacity > max_capacity) {
+  if (ABSL_PREDICT_FALSE(capacity > max_capacity)) {
     // The resizer thread shrunk the slab between GetMaxCapacity()
     // and Capacity(), so just abort as quickly as possible.
     // The slab in freelist_ is now obsolete and will be drained soon,
@@ -1375,39 +1445,40 @@ inline size_t CpuCache<Forwarder>::UpdateCapacity(int cpu, size_t size_class,
 
   const bool grow_by_one = capacity < 2 * batch_length;
   uint32_t successive = 0;
-  ResizeInfo& resize = resize_[cpu];
   // TODO(ckennelly): Use a strongly typed enum.
-  if (overflow) {
+  if constexpr (kOverflow) {
     resize.last_miss[size_class].last_overflow_cycles.Update(
         forwarder_.clock());
   } else {
     resize.last_miss[size_class].last_underflow_cycles.Update(
         forwarder_.clock());
   }
-  bool grow_by_batch =
-      resize.per_class[size_class].Update(overflow, grow_by_one, &successive);
+  PerClassResizeInfo& per_class = resize.per_class[size_class];
+  const bool grow_by_batch =
+      per_class.template Update<kOverflow>(grow_by_one, &successive);
   if ((grow_by_one || grow_by_batch) && capacity != max_capacity) {
     size_t increase = 1;
     if (grow_by_batch) {
       increase = std::min(batch_length, max_capacity - capacity);
-    } else if (!overflow && capacity < batch_length) {
-      // On underflow we want to grow to at least batch size, because that's
-      // what we want to request from transfer cache.
-      increase = batch_length - capacity;
+    } else if constexpr (!kOverflow) {
+      if (capacity < batch_length) {
+        // On underflow we want to grow to at least batch size, because that's
+        // what we want to request from transfer cache.
+        increase = batch_length - capacity;
+      }
     }
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
-    Grow(cpu, size_class, increase);
+    GrowImpl(cpu, size_class, increase, resize, per_class);
     capacity = freelist_.Capacity(cpu, size_class);
 #else
-    capacity += Grow(cpu, size_class, increase);
+    capacity += GrowImpl(cpu, size_class, increase, resize, per_class);
 #endif
   }
   // We hit the maximum capacity limit when the size class capacity is equal to
   // its maximum allowed capacity. Record a miss due to that so that we can
   // potentially grow the max capacity for this size class later.
   if (capacity == max_capacity) {
-    resize_[cpu].per_class[size_class].RecordMiss(
-        PerClassMissType::kMaxCapacityTotal);
+    per_class.RecordMiss(PerClassMissType::kMaxCapacityTotal);
   }
   return TargetOverflowRefillCount(capacity, batch_length, successive);
 }
@@ -1446,13 +1517,26 @@ inline void
 inline size_t
 #endif
 CpuCache<Forwarder>::Grow(int cpu, size_t size_class, size_t desired_increase) {
+  ResizeInfo& resize = resize_[cpu];
+  return GrowImpl(cpu, size_class, desired_increase, resize,
+                  resize.per_class[size_class]);
+}
+
+template <class Forwarder>
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+inline void
+#else
+inline size_t
+#endif
+CpuCache<Forwarder>::GrowImpl(int cpu, size_t size_class,
+                              size_t desired_increase, ResizeInfo& resize,
+                              PerClassResizeInfo& per_class) {
   const size_t size = forwarder_.class_to_size(size_class);
   const size_t desired_bytes = desired_increase * size;
-  size_t acquired_bytes =
-      subtract_at_least(&resize_[cpu].available, size, desired_bytes);
+  const size_t acquired_bytes =
+      subtract_at_least(&resize.available, size, desired_bytes);
   if (acquired_bytes < desired_bytes) {
-    resize_[cpu].per_class[size_class].RecordMiss(
-        PerClassMissType::kCapacityTotal);
+    per_class.RecordMiss(PerClassMissType::kCapacityTotal);
   }
   if (ABSL_PREDICT_FALSE(acquired_bytes == 0)) {
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
@@ -1461,16 +1545,19 @@ CpuCache<Forwarder>::Grow(int cpu, size_t size_class, size_t desired_increase) {
     return 0;
 #endif
   }
-  size_t actual_increase = acquired_bytes / size;
+  const size_t actual_increase =
+      ABSL_PREDICT_TRUE(acquired_bytes == desired_bytes)
+          ? desired_increase
+          : (acquired_bytes / size);
   TC_ASSERT_GT(actual_increase, 0);
   TC_ASSERT_LE(actual_increase, desired_increase);
   // Remember, Grow may not give us all we ask for.
-  size_t increase = freelist_.Grow(cpu, size_class, actual_increase, [&]() {
-    return GetMaxCapacity(size_class);
-  });
-  if (size_t unused = acquired_bytes - increase * size) {
+  const size_t increase =
+      freelist_.Grow(cpu, size_class, actual_increase,
+                     [&]() { return GetMaxCapacity(size_class); });
+  if (const size_t unused = acquired_bytes - increase * size) {
     // return whatever we didn't use to the slack.
-    resize_[cpu].available.fetch_add(unused, std::memory_order_relaxed);
+    resize.available.fetch_add(unused, std::memory_order_relaxed);
   }
 #ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   return increase;
@@ -2239,27 +2326,40 @@ void CpuCache<Forwarder>::DeallocateSlowNoHooks(void* ptr, size_t size_class) {
       // The cpu is stopped.
       return ReleaseToBackingCache(size_class, {&ptr, 1});
     }
-    if (ABSL_PREDICT_FALSE(DeallocateFast(ptr, size_class))) {
+    if (ABSL_PREDICT_TRUE(DeallocateFast(ptr, size_class))) {
       return;
     }
   }
   RecordCacheMissStat(cpu, false);
-  const size_t target = UpdateCapacity(cpu, size_class, true);
-  size_t total = 0;
-  size_t count = 1;
+  const size_t target = UpdateCapacityImpl<true>(cpu, size_class, resize_[cpu]);
+  const bool use_sharded = UseBackingShardedTransferCache(size_class);
   void* batch[kMaxObjectsToMove];
   batch[0] = ptr;
-  do {
-    size_t want = std::min(kMaxObjectsToMove, target - total);
-    if (count < want) {
-      count += freelist_.PopBatch(size_class, batch + count, want - count);
-    }
-    if (ABSL_PREDICT_FALSE(!count)) break;
 
-    total += count;
-    ReleaseToBackingCache(size_class, absl::Span<void*>(batch, count));
-    if (count != kMaxObjectsToMove) break;
-    count = 0;
+  const size_t first_want = std::min(kMaxObjectsToMove, target);
+  size_t count = 1;
+  if (first_want > 1) {
+    count += freelist_.PopBatch(size_class, batch + 1, first_want - 1);
+  }
+  ReleaseToBackingCache(size_class, absl::Span<void*>(batch, count),
+                        use_sharded);
+  if (ABSL_PREDICT_TRUE(count != kMaxObjectsToMove ||
+                        target <= kMaxObjectsToMove)) {
+    return;
+  }
+  size_t total = kMaxObjectsToMove;
+  do {
+    const size_t want = std::min(kMaxObjectsToMove, target - total);
+    const size_t next_count = freelist_.PopBatch(size_class, batch, want);
+    if (ABSL_PREDICT_FALSE(next_count == 0)) {
+      break;
+    }
+    total += next_count;
+    ReleaseToBackingCache(size_class, absl::Span<void*>(batch, next_count),
+                          use_sharded);
+    if (next_count != kMaxObjectsToMove) {
+      break;
+    }
   } while (total < target);
 }
 
@@ -2422,9 +2522,13 @@ struct DrainHandler {
     // CPU's slack.
     cache.resize_[cpu].available.fetch_add(cap * size,
                                            std::memory_order_relaxed);
-    for (size_t i = 0; i < count; i += batch_length) {
-      size_t n = std::min(batch_length, count - i);
-      cache.ReleaseToBackingCache(size_class, absl::Span<void*>(batch + i, n));
+    if (count != 0) {
+      const bool use_sharded = cache.UseBackingShardedTransferCache(size_class);
+      for (size_t i = 0; i < count; i += batch_length) {
+        size_t n = std::min(batch_length, count - i);
+        cache.ReleaseToBackingCache(size_class, absl::Span<void*>(batch + i, n),
+                                    use_sharded);
+      }
     }
   }
 
@@ -3063,22 +3167,30 @@ inline void CpuCache<Forwarder>::PerClassResizeInfo::Init() {
 }
 
 template <class Forwarder>
+template <bool kOverflow>
 inline bool CpuCache<Forwarder>::PerClassResizeInfo::Update(
-    bool overflow, bool grow, uint32_t* successive) {
+    bool grow, uint32_t* successive) {
   int32_t raw = state_.load(std::memory_order_relaxed);
   State state;
   memcpy(&state, &raw, sizeof(state));
-  const bool overflow_then_underflow = !overflow && state.overflow;
+  const bool overflow_then_underflow = !kOverflow && state.overflow;
   grow |= overflow_then_underflow;
   // Reset quiescent ticks for Steal clock algorithm if we are going to grow.
   State new_state;
-  new_state.overflow = overflow;
+  new_state.overflow = kOverflow;
   new_state.quiescent_ticks = grow ? 0 : state.quiescent_ticks;
-  new_state.successive = overflow == state.overflow ? state.successive + 1 : 0;
+  new_state.successive = kOverflow == state.overflow ? state.successive + 1 : 0;
   memcpy(&raw, &new_state, sizeof(raw));
   state_.store(raw, std::memory_order_relaxed);
   *successive = new_state.successive;
   return overflow_then_underflow;
+}
+
+template <class Forwarder>
+inline bool CpuCache<Forwarder>::PerClassResizeInfo::Update(
+    bool overflow, bool grow, uint32_t* successive) {
+  return overflow ? Update<true>(grow, successive)
+                  : Update<false>(grow, successive);
 }
 
 template <class Forwarder>

@@ -2660,6 +2660,58 @@ TEST(CpuCacheTest, TargetOverflowRefillCount) {
   EXPECT_EQ(F(48, 8, 3), 25);
   EXPECT_EQ(F(56, 8, 3), 29);
   EXPECT_EQ(F(100, 8, 3), 51);
+  // Large successive values must not truncate to 32 bits before clamping to 10.
+  EXPECT_EQ(F(10000, 8, size_t{1} << 32), 5001);
+}
+
+// Exercises the multi-batch (> kMaxObjectsToMove) loop in both Refill and
+// DeallocateSlowNoHooks once per-class capacity grows large enough and
+// successive underflows/overflows push target past kMaxObjectsToMove.
+TEST(CpuCacheTest, MultiBatchRefillAndOverflow) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+  CpuCache cache;
+  cache.Init();
+  cache.Activate();
+
+  constexpr int kCpuId = 0;
+  constexpr size_t kSizeClass = 1;
+  ScopedFakeCpuId fake_cpu_id(kCpuId);
+
+  // Alternate overflow -> underflow cycles so capacity grows aggressively
+  // beyond 2 * kMaxObjectsToMove.
+  std::vector<void*> held;
+  auto run_burst = [&](size_t count) {
+    held.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      void* p = cache.Allocate(kSizeClass);
+      ASSERT_NE(p, nullptr);
+      held.push_back(p);
+    }
+    for (void* p : held) {
+      cache.Deallocate(p, kSizeClass);
+    }
+    held.clear();
+  };
+
+  for (int round = 0; round < 16; ++round) {
+    ASSERT_NO_FATAL_FAILURE(run_burst(4 * kMaxObjectsToMove));
+  }
+
+  // Drain cache completely, then re-grow capacity via alternating bursts so
+  // successive underflows/overflows push target past kMaxObjectsToMove.
+  cache.Drain(kCpuId);
+  for (int round = 0; round < 16; ++round) {
+    ASSERT_NO_FATAL_FAILURE(run_burst(4 * kMaxObjectsToMove));
+  }
+
+  // Sustained allocation burst exercises multi-batch Refill; sustained
+  // deallocation burst exercises multi-batch DeallocateSlowNoHooks.
+  ASSERT_NO_FATAL_FAILURE(run_burst(16 * kMaxObjectsToMove));
+
+  cache.Drain(kCpuId);
+  EXPECT_EQ(cache.TotalObjectsOfClass(kSizeClass), 0);
 }
 
 TEST(CpuCacheTest, NamedVma) {
