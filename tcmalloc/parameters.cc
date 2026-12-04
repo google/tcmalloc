@@ -522,9 +522,6 @@ want_cfl_subbucket_prioritization() {
         TC_BUG("bad env var '%s'", e);
     }
   }
-  if (IsExperimentActive(Experiment::TCMALLOC_CFL_PRIORITIZATION_ABLATION)) {
-    return central_freelist_internal::CflSubbucketPrioritization::kDisabled;
-  }
   return central_freelist_internal::CflSubbucketPrioritization::kEnabled;
 }
 
