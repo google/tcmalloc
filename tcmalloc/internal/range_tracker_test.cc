@@ -305,6 +305,20 @@ TEST_F(BitmapTest, CountBits) {
   EXPECT_EQ(map.CountBits(0, 250), 242);
 }
 
+TEST_F(BitmapTest, SetAndClearEmptyRange) {
+  Bitmap<253> map;
+  for (size_t index : {0, 1, 63, 64, 65, 127, 252, 253}) {
+    map.SetRange(index, 0);
+    EXPECT_TRUE(map.IsZero()) << index;
+  }
+
+  map.SetRange(0, 253);
+  for (size_t index : {0, 1, 63, 64, 65, 127, 252, 253}) {
+    map.ClearRange(index, 0);
+    EXPECT_EQ(map.CountBits(), 253) << index;
+  }
+}
+
 TEST_F(BitmapTest, BitwiseOperators) {
   // Test with dead bits (N=253 has 3 dead bits in last word)
   {

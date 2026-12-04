@@ -533,6 +533,11 @@ template <size_t N>
 template <bool Value>
 inline void Bitmap<N>::SetRangeValue(size_t index, size_t n) {
   TC_ASSERT_LE(index + n, N);
+  // An empty range leaves the bitmap alone.  SetWordBits() below would shift
+  // by kWordSize, and for index == N it would address bits_[kWords].
+  if (n == 0) {
+    return;
+  }
   size_t word = index / kWordSize;
   size_t offset = index % kWordSize;
   size_t k = offset + n;
