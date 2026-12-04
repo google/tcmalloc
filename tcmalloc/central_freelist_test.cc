@@ -34,6 +34,7 @@
 #include "gtest/gtest.h"
 #include "absl/algorithm/container.h"
 #include "absl/base/internal/spinlock.h"
+#include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/fixed_array.h"
 #include "absl/container/flat_hash_map.h"
@@ -74,10 +75,34 @@ class CentralFreeListTestPeer {
                                size_t index) {
     return cfl.num_same_spans_[absl::bit_width(index)].value();
   }
+
+  template <typename CFL>
+  static void VerifyLayout() {
+    // lock_ and immutable configuration fields share the first cacheline.
+    static_assert(offsetof(CFL, lock_) == 0);
+    static_assert(offsetof(CFL, pages_per_span_) +
+                      sizeof(CFL::pages_per_span_) <=
+                  ABSL_CACHELINE_SIZE);
+    // Lock-guarded mutable fields start on a distinct cacheline from lock_.
+    static_assert(offsetof(CFL, nonempty_) % ABSL_CACHELINE_SIZE == 0);
+    static_assert(offsetof(CFL, nonempty_) >= ABSL_CACHELINE_SIZE);
+    // Post-unlock LossyAdd counters start on their own cacheline, isolated
+    // from both lock_ and objects_to_spans_.
+    static_assert(
+        offsetof(CFL, span_allocations_tracker_) % ABSL_CACHELINE_SIZE == 0);
+    static_assert(offsetof(CFL, span_allocations_tracker_) >=
+                  offsetof(CFL, objects_to_spans_) +
+                      sizeof(CFL::objects_to_spans_));
+  }
 };
 }  // namespace central_freelist_internal
 
 namespace {
+
+TEST(CentralFreeListLayoutTest, HotFieldsDoNotShareCachelines) {
+  central_freelist_internal::CentralFreeListTestPeer::VerifyLayout<
+      CentralFreeList>();
+}
 
 using central_freelist_internal::kNumLists;
 using TypeParam = FakeCentralFreeListEnvironment<
