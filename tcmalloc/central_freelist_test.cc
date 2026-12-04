@@ -34,6 +34,7 @@
 #include "gtest/gtest.h"
 #include "absl/algorithm/container.h"
 #include "absl/base/internal/spinlock.h"
+#include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/fixed_array.h"
 #include "absl/container/flat_hash_map.h"
@@ -74,10 +75,34 @@ class CentralFreeListTestPeer {
                                size_t index) {
     return cfl.num_same_spans_[absl::bit_width(index)].value();
   }
+
+  template <typename CFL>
+  static void VerifyLayout() {
+    // lock_ and immutable configuration fields share the first cacheline.
+    static_assert(offsetof(CFL, lock_) == 0);
+    static_assert(offsetof(CFL, pages_per_span_) +
+                      sizeof(CFL::pages_per_span_) <=
+                  ABSL_CACHELINE_SIZE);
+    // Lock-guarded mutable fields start on a distinct cacheline from lock_.
+    static_assert(offsetof(CFL, nonempty_) % ABSL_CACHELINE_SIZE == 0);
+    static_assert(offsetof(CFL, nonempty_) >= ABSL_CACHELINE_SIZE);
+    // Post-unlock LossyAdd counters start on their own cacheline, isolated
+    // from both lock_ and objects_to_spans_.
+    static_assert(
+        offsetof(CFL, span_allocations_tracker_) % ABSL_CACHELINE_SIZE == 0);
+    static_assert(offsetof(CFL, span_allocations_tracker_) >=
+                  offsetof(CFL, objects_to_spans_) +
+                      sizeof(CFL::objects_to_spans_));
+  }
 };
 }  // namespace central_freelist_internal
 
 namespace {
+
+TEST(CentralFreeListLayoutTest, HotFieldsDoNotShareCachelines) {
+  central_freelist_internal::CentralFreeListTestPeer::VerifyLayout<
+      CentralFreeList>();
+}
 
 using central_freelist_internal::kNumLists;
 using TypeParam = FakeCentralFreeListEnvironment<
@@ -990,6 +1015,150 @@ TEST_P(CentralFreeListTest, ConcurrentRemoveAndInsert) {
     EXPECT_EQ(stats.num_spans_requested, stats.num_spans_returned);
     EXPECT_EQ(stats.obj_capacity, 0);
   }
+}
+
+// Exercises multi-object RemoveRange/InsertRange transitions across every
+// power-of-two utilization boundary to validate the bit-width-change fast path.
+TEST_P(CentralFreeListTest, PowerOfTwoBoundaryMultiObjectTransitions) {
+#if ABSL_HAVE_HWADDRESS_SANITIZER
+  GTEST_SKIP()
+      << "Skipping under HWASan, which uses the top bits of the pointer.";
+#endif
+
+  TypeParam e(std::get<0>(GetParam()).size, std::get<0>(GetParam()).bytes,
+              std::get<0>(GetParam()).num_to_move, std::get<1>(GetParam()));
+  const size_t objs = e.objects_per_span();
+  if (objs <= 2) {
+    GTEST_SKIP() << "Need >2 objects per span for multi-object transitions.";
+  }
+
+  auto expected_list = [&](size_t allocated) -> int {
+    if (objs <= 2 * kNumLists) {
+      return allocated <= kNumLists ? static_cast<int>(kNumLists - allocated)
+                                    : 0;
+    }
+    const size_t bw = absl::bit_width(allocated);
+    return static_cast<int>(kNumLists - std::min<size_t>(bw, kNumLists));
+  };
+
+  auto check_state = [&](size_t allocated) {
+    const int expected_bw = absl::bit_width(allocated);
+    for (int bw = 1; bw <= absl::bit_width(objs); ++bw) {
+      EXPECT_EQ(e.central_freelist().NumSpansWith(bw),
+                bw == expected_bw ? 1 : 0)
+          << "allocated=" << allocated << " bw=" << bw;
+    }
+    const int want_list = allocated < objs ? expected_list(allocated) : -1;
+    for (int i = 0; i < static_cast<int>(kNumLists); ++i) {
+      EXPECT_EQ(e.central_freelist().NumSpansInList(i), i == want_list ? 1 : 0)
+          << "allocated=" << allocated << " list=" << i;
+    }
+    EXPECT_EQ(e.central_freelist().length(), objs - allocated);
+  };
+
+  std::vector<void*> held;
+  held.reserve(objs);
+  void* batch[kMaxObjectsToMove];
+
+  // Drain the span in steps of 1, 2, 3, ... up to batch_size() to cross
+  // boundaries with multi-object pops.
+  size_t step = 1;
+  while (held.size() < objs) {
+    const size_t want = std::min({step, e.batch_size(), objs - held.size()});
+    const int got =
+        e.central_freelist().RemoveRange(absl::MakeSpan(batch, want));
+    ASSERT_EQ(got, want);
+    held.insert(held.end(), batch, batch + got);
+    check_state(held.size());
+    step = (step % 5) + 1;
+  }
+
+  // Return objects in multi-object steps of 1..5 until the span frees cleanly.
+  step = 2;
+  while (!held.empty()) {
+    const size_t to_return = std::min({step, e.batch_size(), held.size()});
+    for (size_t i = 0; i < to_return; ++i) {
+      batch[i] = held.back();
+      held.pop_back();
+    }
+    e.central_freelist().InsertRange(absl::MakeSpan(batch, to_return));
+    if (!held.empty()) {
+      check_state(held.size());
+    }
+    step = (step % 5) + 1;
+  }
+  EXPECT_EQ(e.central_freelist().length(), 0);
+  EXPECT_EQ(e.central_freelist().GetSpanStats().num_live_spans(), 0);
+}
+
+// Verifies object count and span stats when RemoveRange drains a partially-full
+// span and then calls Populate() — both when Populate() succeeds and when
+// AllocateSpan() returns nullptr (OOM).
+TEST_P(CentralFreeListTest, PartialDrainThenPopulateAndOom) {
+#if ABSL_HAVE_HWADDRESS_SANITIZER
+  GTEST_SKIP()
+      << "Skipping under HWASan, which uses the top bits of the pointer.";
+#endif
+
+  TypeParam e(std::get<0>(GetParam()).size, std::get<0>(GetParam()).bytes,
+              std::get<0>(GetParam()).num_to_move, std::get<1>(GetParam()));
+  const size_t objs = e.objects_per_span();
+  if (objs <= 2 || e.batch_size() <= 1) {
+    GTEST_SKIP() << "Requires >2 objects per span and batch_size > 1.";
+  }
+
+  std::vector<void*> held;
+  void* batch[kMaxObjectsToMove];
+
+  // Drain span 1 down to 1 free object remaining.
+  while (held.size() + 1 < objs) {
+    const size_t want = std::min(e.batch_size(), objs - 1 - held.size());
+    const int got =
+        e.central_freelist().RemoveRange(absl::MakeSpan(batch, want));
+    ASSERT_EQ(got, want);
+    held.insert(held.end(), batch, batch + got);
+  }
+  ASSERT_EQ(e.central_freelist().length(), 1);
+
+  // Request min(batch_size(), objs) (>= 2): drains last 1 object from span 1
+  // and calls Populate() for a second span, leaving >= 1 free object in span 2.
+  const size_t pop_want = std::min(e.batch_size(), objs);
+  const int got_with_pop =
+      e.central_freelist().RemoveRange(absl::MakeSpan(batch, pop_want));
+  ASSERT_EQ(got_with_pop, pop_want);
+  held.insert(held.end(), batch, batch + got_with_pop);
+  EXPECT_EQ(e.central_freelist().GetSpanStats().num_spans_requested, 2);
+  EXPECT_EQ(e.central_freelist().length(), 2 * objs - held.size());
+
+  // Now drain span 2 down to 1 free object, then force AllocateSpan() to fail.
+  while (held.size() + 1 < 2 * objs) {
+    const size_t want = std::min(e.batch_size(), 2 * objs - 1 - held.size());
+    const int got =
+        e.central_freelist().RemoveRange(absl::MakeSpan(batch, want));
+    ASSERT_EQ(got, want);
+    held.insert(held.end(), batch, batch + got);
+  }
+  ASSERT_EQ(e.central_freelist().length(), 1);
+
+  EXPECT_CALL(e.forwarder(), AllocateSpan).WillOnce(testing::Return(nullptr));
+  const int got_oom =
+      e.central_freelist().RemoveRange(absl::MakeSpan(batch, e.batch_size()));
+  EXPECT_EQ(got_oom, 1);
+  held.push_back(batch[0]);
+  EXPECT_EQ(e.central_freelist().length(), 0);
+  EXPECT_EQ(e.central_freelist().GetSpanStats().num_spans_requested, 2);
+
+  // Return all objects and verify clean teardown.
+  while (!held.empty()) {
+    const size_t to_return = std::min(e.batch_size(), held.size());
+    for (size_t i = 0; i < to_return; ++i) {
+      batch[i] = held.back();
+      held.pop_back();
+    }
+    e.central_freelist().InsertRange(absl::MakeSpan(batch, to_return));
+  }
+  EXPECT_EQ(e.central_freelist().length(), 0);
+  EXPECT_EQ(e.central_freelist().GetSpanStats().num_live_spans(), 0);
 }
 INSTANTIATE_TEST_SUITE_P(
     CentralFreeList, CentralFreeListTest,

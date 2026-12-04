@@ -100,11 +100,10 @@ class CentralFreeList {
         size_class_(0),
         object_size_(0),
         objects_per_span_(0),
-        pages_per_span_(0),
-        nonempty_(),
         use_all_buckets_for_few_object_spans_(false),
-        cfl_subbucket_prioritization_(CflSubbucketPrioritization::kDisabled) {
-  }
+        cfl_subbucket_prioritization_(CflSubbucketPrioritization::kDisabled),
+        pages_per_span_(0),
+        nonempty_() {}
 
   CentralFreeList(const CentralFreeList&) = delete;
   CentralFreeList& operator=(const CentralFreeList&) = delete;
@@ -184,6 +183,8 @@ class CentralFreeList {
 
   // Allocate a span from the forwarder.
   [[nodiscard]] Span* AllocateSpan();
+  ABSL_ATTRIBUTE_NOINLINE static void LogAllocationFailed(
+      Length pages_per_span);
 
   // Deallocate spans to the forwarder.
   void DeallocateSpans(absl::Span<Span* absl_nonnull> spans);
@@ -192,6 +193,18 @@ class CentralFreeList {
   // list with the lowest possible index. Returns the span if one exists in the
   // lists. Else, returns nullptr.
   [[nodiscard]] auto FirstNonEmptySpan() ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_);
+
+  // For 0 < small < large, returns true iff absl::bit_width(small) !=
+  // absl::bit_width(large). If they share the same MSB position k, bit k
+  // cancels in (small ^ large) so (small ^ large) < 2^k <= small; otherwise
+  // bit k remains set so (small ^ large) >= 2^k > small.
+  [[nodiscard]] static ABSL_ATTRIBUTE_ALWAYS_INLINE bool BitWidthChanged(
+      uint16_t small, uint16_t large) {
+    TC_ASSERT_GT(small, 0);
+    TC_ASSERT_LT(small, large);
+    return (static_cast<uint32_t>(small) ^ static_cast<uint32_t>(large)) >
+           static_cast<uint32_t>(small);
+  }
 
   // Returns index into nonempty_ based on the number of allocated objects for
   // the span. Depending on the number of objects per span, either the absolute
@@ -209,12 +222,25 @@ class CentralFreeList {
   void RecordSpanUtil(uint8_t bitwidth, bool increase)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_) {
     TC_ASSERT_GT(bitwidth, 0);
+    ASSUME(bitwidth >= 1 && bitwidth <= kSpanUtilBucketCapacity);
     // Updates to objects_to_span_ are guarded by lock_, so writes may be
     // performed using LossyAdd.
     objects_to_spans_[bitwidth - 1].LossyAdd(increase ? 1 : -1);
   }
 
-  // This lock protects all the mutable data members.
+  // Updates objects_to_spans_ when a span's allocated count transitions from
+  // prev_allocated to a different bit-width cur_bitwidth.
+  void RecordSpanUtilTransition(uint16_t prev_allocated, uint8_t cur_bitwidth)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_) {
+    const uint8_t prev_bitwidth =
+        absl::bit_width(static_cast<unsigned>(prev_allocated));
+    TC_ASSERT_NE(prev_bitwidth, cur_bitwidth);
+    RecordSpanUtil(prev_bitwidth, /*increase=*/false);
+    RecordSpanUtil(cur_bitwidth, /*increase=*/true);
+  }
+
+  // This lock protects all the mutable data members. Immutable configuration
+  // fields are collocated with lock_ on the first cacheline.
   absl::base_internal::SpinLock lock_;
 
   size_t size_class_;  // My size class (immutable after Init())
@@ -224,6 +250,8 @@ class CentralFreeList {
   // computing object indices in the Span bitmap.
   uint32_t size_reciprocal_ = 0;
   Span::BitmapMode bitmap_mode_ = Span::BitmapMode::kDisabled;
+  bool use_all_buckets_for_few_object_spans_;
+  CflSubbucketPrioritization cfl_subbucket_prioritization_;
   Length pages_per_span_;
 
   [[nodiscard]] size_t num_spans() const {
@@ -233,38 +261,25 @@ class CentralFreeList {
     return (requested - returned);
   }
 
-  void RecordSpanAllocated() ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_) {
-    counter_.LossyAdd(objects_per_span_);
-    num_spans_requested_.LossyAdd(1);
-  }
-
-  void RecordMultiSpansDeallocated(size_t num_spans_returned)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_) {
-    counter_.LossyAdd(-num_spans_returned * objects_per_span_);
-    num_spans_returned_.LossyAdd(num_spans_returned);
-  }
-
   void UpdateObjectCounts(int num) ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_) {
     counter_.LossyAdd(num);
   }
 
-  // Tracks the number of spans used to fill a batch in RemoveRange
-  StatsCounters<kSpansUsedStatBuckets> span_allocations_tracker_;
+  // Non-empty lists that distinguish spans based on the number of objects
+  // allocated from them. As we prioritize spans, spans may be added to any of
+  // the kNumLists nonempty_ lists based on their allocated objects.
+  // If span prioritization is disabled, we add spans to the
+  // nonempty_[kNumLists-1] list, leaving other lists unused.
+  //
+  // Start lock-guarded mutable fields on a fresh cacheline apart from lock_
+  // and immutable metadata.
+  alignas(ABSL_CACHELINE_SIZE) HintedTrackerLists<Span, kNumLists> nonempty_
+      ABSL_GUARDED_BY(lock_);
 
   // The followings are kept as a StatsCounter so that they can read without
   // acquiring a lock. Updates to these variables are guarded by lock_
   // so writes are performed using LossyAdd for speed, the lock still
   // guarantees accuracy.
-
-  // Records histogram of how many consecutive objects fell on the same span for
-  // batches.
-  //
-  // Index in this array corresponds to absl::bit_width(same_span), yielding
-  // 8 buckets total because same_span has range [0, 127] (assuming
-  // kMaxObjectsToMove is 128).
-  //
-  // TODO(b/527641380): Delete this after wrapping up optimizations.
-  StatsCounter num_same_spans_[kSameSpanBucketCapacity];
 
   // Num free objects in cache entry
   StatsCounter counter_;
@@ -297,16 +312,23 @@ class CentralFreeList {
   static constexpr size_t kSpanUtilBucketCapacity = 16;
   StatsCounter objects_to_spans_[kSpanUtilBucketCapacity];
 
-  // Non-empty lists that distinguish spans based on the number of objects
-  // allocated from them. As we prioritize spans, spans may be added to any of
-  // the kNumLists nonempty_ lists based on their allocated objects.
-  // If span prioritization is disabled, we add spans to the
-  // nonempty_[kNumLists-1] list, leaving other lists unused.
-  HintedTrackerLists<Span, kNumLists> nonempty_ ABSL_GUARDED_BY(lock_);
+  // Post-unlock LossyAdd counters are isolated onto their own cacheline so
+  // concurrent updates after releasing lock_ do not false-share with lock_,
+  // nonempty_, counter_, or objects_to_spans_.
+  //
+  // Tracks the number of spans used to fill a batch in RemoveRange
+  alignas(ABSL_CACHELINE_SIZE)
+      StatsCounters<kSpansUsedStatBuckets> span_allocations_tracker_;
 
-  bool use_all_buckets_for_few_object_spans_;
-
-  CflSubbucketPrioritization cfl_subbucket_prioritization_;
+  // Records histogram of how many consecutive objects fell on the same span for
+  // batches.
+  //
+  // Index in this array corresponds to absl::bit_width(same_span), yielding
+  // 8 buckets total because same_span has range [0, 127] (assuming
+  // kMaxObjectsToMove is 128).
+  //
+  // TODO(b/527641380): Delete this after wrapping up optimizations.
+  StatsCounter num_same_spans_[kSameSpanBucketCapacity];
 
   ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS Forwarder forwarder_;
 };
@@ -353,41 +375,53 @@ inline Span* CentralFreeList<Forwarder>::ReleaseToSpans(
   // CflSubbucketPrioritization feature is enabled, we append (AddBack).
   const bool use_prepend =
       cfl_subbucket_prioritization_ == CflSubbucketPrioritization::kDisabled;
+  const bool use_all_buckets = use_all_buckets_for_few_object_spans_;
 
-  const bool was_empty = span->FreelistEmpty(objects_per_span);
-  const uint8_t prev_index = span->nonempty_index();
   const uint16_t prev_allocated = span->Allocated();
-  const uint8_t prev_bitwidth =
-      absl::bit_width(static_cast<unsigned>(prev_allocated));
+  const bool was_empty = prev_allocated == objects_per_span;
+  TC_ASSERT_EQ(was_empty, span->FreelistEmpty(objects_per_span));
   if (ABSL_PREDICT_FALSE(
           !span->FreelistPushBatch(batch, object_size, bitmap_mode))) {
+    const uint8_t prev_bitwidth =
+        absl::bit_width(static_cast<unsigned>(prev_allocated));
     // Update the histogram as the span is full and will be removed from the
     // nonempty_ list.
     RecordSpanUtil(prev_bitwidth, /*increase=*/false);
     if (ABSL_PREDICT_TRUE(!was_empty)) {
+      const uint8_t prev_index = span->nonempty_index();
+      ASSUME(prev_index < kNumLists);
       nonempty_.Remove(span, prev_index);
     }
     return span;
   }
   // As the objects are being added to the span, its utilization might change.
-  // We remove the stale utilization from the histogram and add the new
-  // utilization to the histogram after we release objects to the span.
-  uint16_t cur_allocated = prev_allocated - batch.size();
+  // We only need to update the histogram and nonempty_ bucket when the
+  // allocated count crosses a power-of-two boundary, leaves the empty state,
+  // or uses exact per-object buckets.
+  const uint16_t cur_allocated =
+      static_cast<uint16_t>(prev_allocated - batch.size());
   TC_ASSERT_EQ(cur_allocated, span->Allocated());
+  const bool bw_changed = BitWidthChanged(cur_allocated, prev_allocated);
+  if (ABSL_PREDICT_TRUE(!bw_changed && !was_empty && !use_all_buckets)) {
+    return nullptr;
+  }
   const uint8_t cur_bitwidth =
       absl::bit_width(static_cast<unsigned>(cur_allocated));
-  if (cur_bitwidth != prev_bitwidth) {
-    RecordSpanUtil(prev_bitwidth, /*increase=*/false);
-    RecordSpanUtil(cur_bitwidth, /*increase=*/true);
+  if (bw_changed) {
+    RecordSpanUtilTransition(prev_allocated, cur_bitwidth);
   }
-  // If span allocation changes so that it moved to a different nonempty_ list,
-  // we remove it from the previous list and add it to the desired list indexed
-  // by cur_index.
+  // If span allocation changes so that it moved to a different nonempty_
+  // list, we remove it from the previous list and add it to the desired list
+  // indexed by cur_index.
   const uint8_t cur_index = IndexFor(cur_allocated, cur_bitwidth);
   if (ABSL_PREDICT_FALSE(was_empty)) {
     nonempty_.Add(span, cur_index, use_prepend);
     span->set_nonempty_index(cur_index);
-  } else if (ABSL_PREDICT_FALSE(cur_index != prev_index)) {
+    return nullptr;
+  }
+  const uint8_t prev_index = span->nonempty_index();
+  ASSUME(prev_index < kNumLists);
+  if (cur_index != prev_index) {
     nonempty_.Move(span, prev_index, cur_index, use_prepend);
     span->set_nonempty_index(cur_index);
   }
@@ -515,14 +549,22 @@ inline void CentralFreeList<Forwarder>::InsertRange(absl::Span<void*> batch) {
     num_same_spans_[absl::bit_width(static_cast<unsigned int>(same_span))]
         .LossyAdd(1);
 
-    RecordMultiSpansDeallocated(free_count);
-    UpdateObjectCounts(batch.size());
+    if (ABSL_PREDICT_FALSE(free_count > 0)) {
+      counter_.LossyAdd(static_cast<int64_t>(batch.size()) -
+                        static_cast<int64_t>(free_count) * objects_per_span);
+      num_spans_returned_.LossyAdd(free_count);
+    } else {
+      UpdateObjectCounts(batch.size());
+    }
   }
 #else
     if (ABSL_PREDICT_FALSE(free_count > 0)) {
-      RecordMultiSpansDeallocated(free_count);
+      counter_.LossyAdd(static_cast<int64_t>(batch.size()) -
+                        static_cast<int64_t>(free_count) * objects_per_span);
+      num_spans_returned_.LossyAdd(free_count);
+    } else {
+      UpdateObjectCounts(batch.size());
     }
-    UpdateObjectCounts(batch.size());
   }
 
   const int same_span = batch.size() - runs;
@@ -557,10 +599,12 @@ inline int CentralFreeList<Forwarder>::RemoveRange(absl::Span<void*> batch) {
     }
   } else {
     // Use local copy of variable to ensure that it is not reloaded.
-    size_t object_size = object_size_;
+    const size_t object_size = object_size_;
     size_t num_spans = 0;
-    size_t objects_per_span = objects_per_span_;
-    Span::BitmapMode bitmap_mode = bitmap_mode_;
+    const uint32_t objects_per_span = objects_per_span_;
+    const Span::BitmapMode bitmap_mode = bitmap_mode_;
+    const bool use_all_buckets = use_all_buckets_for_few_object_spans_;
+    bool populated = false;
 
     {
       CentralFreeListLockHolder h(lock_);
@@ -569,14 +613,17 @@ inline int CentralFreeList<Forwarder>::RemoveRange(absl::Span<void*> batch) {
         num_spans++;
         auto [span, prev_index] = FirstNonEmptySpan();
         if (ABSL_PREDICT_FALSE(!span)) {
+          if (ABSL_PREDICT_FALSE(result > 0)) {
+            UpdateObjectCounts(-result);
+          }
+          populated = true;
           result += Populate(batch.subspan(result));
           break;
         }
 
         const uint16_t prev_allocated = span->Allocated();
         ASSUME(prev_allocated > 0);
-        const uint8_t prev_bitwidth =
-            absl::bit_width(static_cast<unsigned>(prev_allocated));
+        ASSUME(prev_index < kNumLists);
         TC_ASSERT_EQ(prev_index, span->nonempty_index());
 
         // Pass pointer + count directly to avoid absl::Span::subspan's
@@ -588,21 +635,27 @@ inline int CentralFreeList<Forwarder>::RemoveRange(absl::Span<void*> batch) {
             objects_per_span, bitmap_mode);
         ASSUME(here > 0 && "Failed to make progress.  Freelist corrupted?");
         // As the objects are being popped from the span, its utilization might
-        // change. So, we remove the stale utilization from the histogram here
-        // and add it again once we pop the objects.
-        const uint16_t cur_allocated = prev_allocated + here;
+        // change. We only update the histogram and nonempty_ bucket when
+        // allocated crosses a power-of-two boundary or uses exact buckets.
+        const uint16_t cur_allocated =
+            static_cast<uint16_t>(prev_allocated + here);
         TC_ASSERT_EQ(cur_allocated, span->Allocated());
-        const uint8_t cur_bitwidth =
-            absl::bit_width(static_cast<unsigned>(cur_allocated));
-        if (cur_bitwidth != prev_bitwidth) {
-          RecordSpanUtil(prev_bitwidth, /*increase=*/false);
-          RecordSpanUtil(cur_bitwidth, /*increase=*/true);
-        }
         const bool is_empty = cur_allocated == objects_per_span;
         TC_ASSERT_EQ(is_empty, span->FreelistEmpty(objects_per_span));
+        const bool bw_changed = BitWidthChanged(prev_allocated, cur_allocated);
         if (ABSL_PREDICT_FALSE(is_empty)) {
+          if (bw_changed) {
+            const uint8_t cur_bitwidth =
+                absl::bit_width(static_cast<unsigned>(cur_allocated));
+            RecordSpanUtilTransition(prev_allocated, cur_bitwidth);
+          }
           nonempty_.Remove(span, prev_index);
-        } else {
+        } else if (ABSL_PREDICT_FALSE(bw_changed || use_all_buckets)) {
+          const uint8_t cur_bitwidth =
+              absl::bit_width(static_cast<unsigned>(cur_allocated));
+          if (bw_changed) {
+            RecordSpanUtilTransition(prev_allocated, cur_bitwidth);
+          }
           // If span allocation changes so that it must be moved to a different
           // nonempty_ list, we remove it from the previous list and add it to
           // the desired list indexed by cur_index.
@@ -620,10 +673,14 @@ inline int CentralFreeList<Forwarder>::RemoveRange(absl::Span<void*> batch) {
       TC_ASSERT_LE(num_spans, kMaxObjectsToMove);
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
       span_allocations_tracker_[absl::bit_width(num_spans) - 1].LossyAdd(1);
-      UpdateObjectCounts(-result);
+      if (ABSL_PREDICT_TRUE(!populated)) {
+        UpdateObjectCounts(-result);
+      }
     }
 #else
-      UpdateObjectCounts(-result);
+      if (ABSL_PREDICT_TRUE(!populated)) {
+        UpdateObjectCounts(-result);
+      }
     }
     span_allocations_tracker_[absl::bit_width(num_spans) - 1].LossyAdd(1);
 #endif
@@ -674,16 +731,23 @@ inline int CentralFreeList<Forwarder>::Populate(absl::Span<void*> batch) {
   if (!span_empty) {
     nonempty_.Add(span, index, /*prepend=*/true);
   }
-  RecordSpanAllocated();
+  counter_.LossyAdd(static_cast<int64_t>(objects_per_span_) - result);
+  num_spans_requested_.LossyAdd(1);
   return result;
 }
 
 template <class Forwarder>
-Span* CentralFreeList<Forwarder>::AllocateSpan() {
+ABSL_ATTRIBUTE_NOINLINE void CentralFreeList<Forwarder>::LogAllocationFailed(
+    Length pages_per_span) {
+  TC_LOG("tcmalloc: allocation failed %v", pages_per_span);
+}
+
+template <class Forwarder>
+inline Span* CentralFreeList<Forwarder>::AllocateSpan() {
   Span* span =
       forwarder_.AllocateSpan(size_class_, objects_per_span_, pages_per_span_);
   if (ABSL_PREDICT_FALSE(span == nullptr)) {
-    TC_LOG("tcmalloc: allocation failed %v", pages_per_span_);
+    LogAllocationFailed(pages_per_span_);
   }
   return span;
 }
@@ -771,8 +835,6 @@ inline void CentralFreeList<Forwarder>::PrintSpanUtilStats(Printer& out) {
   out.printf("\n");
 }
 
-
-
 template <class Forwarder>
 inline void CentralFreeList<Forwarder>::PrintNumSpansUsed(Printer& out) {
   out.printf("class %3d [ %8zu bytes ] : ", size_class_, object_size_);
@@ -827,7 +889,6 @@ inline void CentralFreeList<Forwarder>::PrintNumSpansUsedInPbtxt(
     lower_bound = upper_bound;
   }
 }
-
 
 }  // namespace central_freelist_internal
 
