@@ -84,6 +84,9 @@ class PageFlagsBase {
     ResidencyBitmap stale;
     ResidencyBitmap locked;
     ResidencyBitmap incompressible;
+    // Pages mapped to the shared kernel zero page (4 KiB ZERO_PAGE or 2 MiB
+    // huge_zero_folio, indicated by KPF_ZERO_PAGE).
+    ResidencyBitmap zero_page;
     uint64_t stale_scan_seconds = 0;
     absl::StatusCode status = absl::StatusCode::kOk;
   };

@@ -119,6 +119,7 @@ constexpr uint64_t kPageTail = (1UL << 16);
 constexpr uint64_t kPageHuge = (1UL << 17);
 constexpr uint64_t kPageUnevictable = (1UL << 18);
 constexpr uint64_t kPageThp = (1UL << 22);
+constexpr uint64_t kPageZero = (1UL << 24);
 constexpr uint64_t kPageMlocked = (1UL << 33);
 constexpr uint64_t kPageStale = (1UL << 44);
 constexpr uint64_t kPageIncompressible = (1UL << 47);
@@ -668,6 +669,8 @@ TEST(PageFlagsTest, IsHugepageBacked) {
   test_hugepage_status(kPageHuge, /*expected=*/true);
   test_hugepage_status(kPageHuge | kPageThp, /*expected=*/true);
   test_hugepage_status(kPageThp, /*expected=*/true);
+  test_hugepage_status(kPageThp | kPageZero, /*expected=*/false);
+  test_hugepage_status(kPageHead | kPageThp | kPageZero, /*expected=*/false);
   test_hugepage_status(/*flags=*/0, /*expected=*/false);
 }
 
@@ -890,6 +893,9 @@ TEST(PageFlagsTest, GetSinglePageBitmapsSuccess) {
     if (i % 8 == 0) {
       data[i] |= kPageIncompressible | kPageUnevictable;
     }
+    if (i % 16 == 0) {
+      data[i] |= kPageZero;
+    }
   }
 
   std::string content(reinterpret_cast<const char*>(data.data()),
@@ -905,7 +911,29 @@ TEST(PageFlagsTest, GetSinglePageBitmapsSuccess) {
   EXPECT_EQ(ret.stale.CountBits(), kHardwarePagesInHugePage / 2);
   EXPECT_EQ(ret.locked.CountBits(), kHardwarePagesInHugePage / 4);
   EXPECT_EQ(ret.incompressible.CountBits(), kHardwarePagesInHugePage / 8);
+  EXPECT_EQ(ret.zero_page.CountBits(), kHardwarePagesInHugePage / 16);
   EXPECT_EQ(ret.stale_scan_seconds, kSetScanSeconds);
+}
+
+TEST(PageFlagsTest, GetSinglePageBitmapsHugeZeroPage) {
+  const size_t kHardwarePagesInHugePage = kHugePageSize / GetPageSize();
+  std::vector<uint64_t> data(kHardwarePagesInHugePage,
+                             kPageTail | kPageThp | kPageZero);
+  data[0] = kPageHead | kPageThp | kPageZero;
+
+  std::string fake_pageflags =
+      absl::StrCat(testing::TempDir(), "/fake_pageflags_huge_zero");
+  SetContents(fake_pageflags,
+              absl::string_view(reinterpret_cast<const char*>(data.data()),
+                                data.size() * sizeof(uint64_t)));
+
+  PageFlagsFriend s(fake_pageflags);
+  auto ret = s.GetSinglePageBitmaps(nullptr);
+  EXPECT_EQ(ret.status, absl::StatusCode::kOk);
+  EXPECT_EQ(ret.zero_page.CountBits(), kHardwarePagesInHugePage);
+  EXPECT_TRUE(ret.stale.IsZero());
+  EXPECT_TRUE(ret.locked.IsZero());
+  EXPECT_TRUE(ret.incompressible.IsZero());
 }
 
 TEST(PageFlagsTest, DeferredSplitThpFlags) {

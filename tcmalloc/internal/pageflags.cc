@@ -48,6 +48,10 @@ namespace {
 #define KPF_HUGE 17
 #endif
 
+#ifndef KPF_ZERO_PAGE
+#define KPF_ZERO_PAGE 24
+#endif
+
 #ifndef KPF_MLOCKED
 #define KPF_MLOCKED 33
 #endif
@@ -76,8 +80,12 @@ constexpr bool PageHugetlbfs(uint64_t flags) {
   constexpr uint64_t kPageHuge{uint64_t{1} << KPF_HUGE};
   return (flags & kPageHuge) == kPageHuge;
 }
+constexpr bool PageZero(uint64_t flags) {
+  constexpr uint64_t kPageZero{uint64_t{1} << KPF_ZERO_PAGE};
+  return (flags & kPageZero) == kPageZero;
+}
 constexpr bool IsHugepage(uint64_t flags) {
-  return PageThp(flags) || PageHugetlbfs(flags);
+  return (PageThp(flags) || PageHugetlbfs(flags)) && !PageZero(flags);
 }
 constexpr bool PageStale(uint64_t flags) {
   constexpr uint64_t kPageStale{uint64_t{1} << KPF_STALE};
@@ -315,6 +323,7 @@ PageFlagsBase::PageFlagsBitmaps PageFlags::GetSinglePageBitmaps(
   int stale_start = -1;
   int locked_start = -1;
   int incompressible_start = -1;
+  int zero_page_start = -1;
   for (int i = 0; i < kHardwarePagesInHugePage; ++i) {
     uint64_t flags = buf_[i];
 
@@ -333,6 +342,7 @@ PageFlagsBase::PageFlagsBitmaps PageFlags::GetSinglePageBitmaps(
     UpdateBitmapRun(PageLocked(flags), i, locked_start, ret.locked);
     UpdateBitmapRun(PageIncompressible(flags), i, incompressible_start,
                     ret.incompressible);
+    UpdateBitmapRun(PageZero(flags), i, zero_page_start, ret.zero_page);
   }
   UpdateBitmapRun(/*cond=*/false, kHardwarePagesInHugePage, stale_start,
                   ret.stale);
@@ -340,6 +350,8 @@ PageFlagsBase::PageFlagsBitmaps PageFlags::GetSinglePageBitmaps(
                   ret.locked);
   UpdateBitmapRun(/*cond=*/false, kHardwarePagesInHugePage,
                   incompressible_start, ret.incompressible);
+  UpdateBitmapRun(/*cond=*/false, kHardwarePagesInHugePage, zero_page_start,
+                  ret.zero_page);
 
   if (!ret.stale.IsZero()) {
     ret.stale_scan_seconds = MaybeReadStaleScanSeconds();
