@@ -1637,13 +1637,13 @@ extern "C" ABSL_ATTRIBUTE_SECTION(google_malloc)
         TCMALLOC_ALIAS(TCMallocInternalSizeReturningNewAligned);
 
 extern "C" ABSL_ATTRIBUTE_SECTION(google_malloc)
-    TCMALLOC_INTERNAL_CACHELINE_ALIGNED __sized_ptr_t
+    TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT __sized_ptr_t
     __size_returning_new_hot_cold(size_t size, __hot_cold_t hot_cold) {
   return fast_alloc(size, CppPolicy().AccessAs(hot_cold).SizeReturning());
 }
 
 extern "C" ABSL_ATTRIBUTE_SECTION(google_malloc)
-    TCMALLOC_INTERNAL_CACHELINE_ALIGNED __sized_ptr_t
+    TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT __sized_ptr_t
     __size_returning_new_aligned_hot_cold(size_t size,
                                           std::align_val_t alignment,
                                           __hot_cold_t hot_cold) {
@@ -1668,24 +1668,24 @@ TCMallocInternalNewAlignedNothrow(size_t size, std::align_val_t alignment,
   return fast_alloc(size, CppPolicy().Nothrow().AlignAs(alignment));
 }
 
-extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* TCMallocInternalNewHotCold(
-    size_t size, tcmalloc::hot_cold_t hot_cold) {
+extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void*
+TCMallocInternalNewHotCold(size_t size, tcmalloc::hot_cold_t hot_cold) {
   return fast_alloc(size, CppPolicy().AccessAs(hot_cold));
 }
 
-extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED void*
+extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void*
 TCMallocInternalNewAlignedHotCold(size_t size, std::align_val_t alignment,
                                   tcmalloc::hot_cold_t hot_cold) {
   return fast_alloc(size, CppPolicy().AlignAs(alignment).AccessAs(hot_cold));
 }
 
-extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED void*
+extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void*
 TCMallocInternalNewHotColdNothrow(size_t size, const std::nothrow_t&,
                                   tcmalloc::hot_cold_t hot_cold) noexcept {
   return fast_alloc(size, CppPolicy().Nothrow().AccessAs(hot_cold));
 }
 
-extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED void*
+extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void*
 TCMallocInternalNewAlignedHotColdNothrow(
     size_t size, std::align_val_t alignment, const std::nothrow_t&,
     tcmalloc::hot_cold_t hot_cold) noexcept {
@@ -1826,7 +1826,7 @@ extern "C" ABSL_ATTRIBUTE_SECTION(google_malloc)
 }
 
 extern "C" ABSL_ATTRIBUTE_SECTION(google_malloc)
-    TCMALLOC_INTERNAL_CACHELINE_ALIGNED __sized_ptr_t
+    TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT __sized_ptr_t
     tcmalloc_size_returning_operator_new_hot_cold_nothrow(
         size_t size, __hot_cold_t hot_cold) noexcept {
   return fast_alloc(size,
@@ -1834,7 +1834,7 @@ extern "C" ABSL_ATTRIBUTE_SECTION(google_malloc)
 }
 
 extern "C" ABSL_ATTRIBUTE_SECTION(google_malloc)
-    TCMALLOC_INTERNAL_CACHELINE_ALIGNED __sized_ptr_t
+    TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT __sized_ptr_t
     tcmalloc_size_returning_operator_new_aligned_hot_cold_nothrow(
         size_t size, std::align_val_t alignment,
         __hot_cold_t hot_cold) noexcept {
@@ -1940,25 +1940,25 @@ TCMallocInternalNewArrayAlignedNothrow(size_t size, std::align_val_t alignment,
   return fast_alloc(size, CppArrayPolicy().Nothrow().AlignAs(alignment));
 }
 
-extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED void*
+extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void*
 TCMallocInternalNewArrayHotCold(size_t size, tcmalloc::hot_cold_t hot_cold) {
   return fast_alloc(size, CppArrayPolicy().AccessAs(hot_cold));
 }
 
-extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED void*
+extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void*
 TCMallocInternalNewArrayAlignedHotCold(size_t size, std::align_val_t alignment,
                                        tcmalloc::hot_cold_t hot_cold) {
   return fast_alloc(size,
                     CppArrayPolicy().AlignAs(alignment).AccessAs(hot_cold));
 }
 
-extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED void*
+extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void*
 TCMallocInternalNewArrayHotColdNothrow(size_t size, const std::nothrow_t&,
                                        tcmalloc::hot_cold_t hot_cold) noexcept {
   return fast_alloc(size, CppArrayPolicy().Nothrow().AccessAs(hot_cold));
 }
 
-extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED void*
+extern "C" TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void*
 TCMallocInternalNewArrayAlignedHotColdNothrow(
     size_t size, std::align_val_t alignment, const std::nothrow_t&,
     tcmalloc::hot_cold_t hot_cold) noexcept {
@@ -2126,46 +2126,46 @@ static TCMallocGuard module_enter_exit_hook;
 }  // namespace tcmalloc
 
 #ifndef TCMALLOC_INTERNAL_METHODS_ONLY
-TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new(
+TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void* operator new(
     size_t size, __hot_cold_t hot_cold) noexcept(false) {
   return fast_alloc(size, CppPolicy().AccessAs(hot_cold));
 }
 
-TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new(
+TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void* operator new(
     size_t size, const std::nothrow_t&, __hot_cold_t hot_cold) noexcept {
   return fast_alloc(size, CppPolicy().Nothrow().AccessAs(hot_cold));
 }
 
-TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new(
+TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void* operator new(
     size_t size, std::align_val_t align,
     __hot_cold_t hot_cold) noexcept(false) {
   return fast_alloc(size, CppPolicy().AlignAs(align).AccessAs(hot_cold));
 }
 
-TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new(
+TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void* operator new(
     size_t size, std::align_val_t align, const std::nothrow_t&,
     __hot_cold_t hot_cold) noexcept {
   return fast_alloc(size,
                     CppPolicy().Nothrow().AlignAs(align).AccessAs(hot_cold));
 }
 
-TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
+TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void* operator new[](
     size_t size, __hot_cold_t hot_cold) noexcept(false) {
   return fast_alloc(size, CppArrayPolicy().AccessAs(hot_cold));
 }
 
-TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
+TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void* operator new[](
     size_t size, const std::nothrow_t&, __hot_cold_t hot_cold) noexcept {
   return fast_alloc(size, CppArrayPolicy().Nothrow().AccessAs(hot_cold));
 }
 
-TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
+TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void* operator new[](
     size_t size, std::align_val_t align,
     __hot_cold_t hot_cold) noexcept(false) {
   return fast_alloc(size, CppArrayPolicy().AlignAs(align).AccessAs(hot_cold));
 }
 
-TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
+TCMALLOC_INTERNAL_CACHELINE_ALIGNED ABSL_ATTRIBUTE_HOT void* operator new[](
     size_t size, std::align_val_t align, const std::nothrow_t&,
     __hot_cold_t hot_cold) noexcept {
   return fast_alloc(
@@ -2225,18 +2225,21 @@ TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
   }
 
 #define DEFINE_ALLOC_TOKEN_NEW_EXTENSION(id)                                            \
+  ABSL_ATTRIBUTE_HOT                                                                    \
   void* TCMallocInternal_alloc_token_##id##__Znwm12__hot_cold_t(                        \
       size_t size, __hot_cold_t hot_cold) {                                             \
     return fast_alloc(                                                                  \
         size,                                                                           \
         CppPolicy().WithSecurityToken<TokenId{id}>().AccessAs(hot_cold));               \
   }                                                                                     \
+  ABSL_ATTRIBUTE_HOT                                                                    \
   void* TCMallocInternal_alloc_token_##id##__ZnwmRKSt9nothrow_t12__hot_cold_t(          \
       size_t size, const std::nothrow_t&, __hot_cold_t hot_cold) noexcept {             \
     return fast_alloc(                                                                  \
         size, CppPolicy().WithSecurityToken<TokenId{id}>().Nothrow().AccessAs(          \
                   hot_cold));                                                           \
   }                                                                                     \
+  ABSL_ATTRIBUTE_HOT                                                                    \
   void*                                                                                 \
   TCMallocInternal_alloc_token_##id##__ZnwmSt11align_val_t12__hot_cold_t(               \
       size_t size, std::align_val_t align, __hot_cold_t hot_cold) {                     \
@@ -2245,6 +2248,7 @@ TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
         CppPolicy().WithSecurityToken<TokenId{id}>().AlignAs(align).AccessAs(           \
             hot_cold));                                                                 \
   }                                                                                     \
+  ABSL_ATTRIBUTE_HOT                                                                    \
   void*                                                                                 \
   TCMallocInternal_alloc_token_##id##__ZnwmSt11align_val_tRKSt9nothrow_t12__hot_cold_t( \
       size_t size, std::align_val_t align, const std::nothrow_t&,                       \
@@ -2255,12 +2259,14 @@ TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
                                 .AlignAs(align)                                         \
                                 .AccessAs(hot_cold));                                   \
   }                                                                                     \
+  ABSL_ATTRIBUTE_HOT                                                                    \
   void* TCMallocInternal_alloc_token_##id##__Znam12__hot_cold_t(                        \
       size_t size, __hot_cold_t hot_cold) {                                             \
     return fast_alloc(                                                                  \
         size,                                                                           \
         CppArrayPolicy().WithSecurityToken<TokenId{id}>().AccessAs(hot_cold));          \
   }                                                                                     \
+  ABSL_ATTRIBUTE_HOT                                                                    \
   void* TCMallocInternal_alloc_token_##id##__ZnamRKSt9nothrow_t12__hot_cold_t(          \
       size_t size, const std::nothrow_t&, __hot_cold_t hot_cold) noexcept {             \
     return fast_alloc(                                                                  \
@@ -2268,6 +2274,7 @@ TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
         CppArrayPolicy().WithSecurityToken<TokenId{id}>().Nothrow().AccessAs(           \
             hot_cold));                                                                 \
   }                                                                                     \
+  ABSL_ATTRIBUTE_HOT                                                                    \
   void*                                                                                 \
   TCMallocInternal_alloc_token_##id##__ZnamSt11align_val_t12__hot_cold_t(               \
       size_t size, std::align_val_t align, __hot_cold_t hot_cold) {                     \
@@ -2276,6 +2283,7 @@ TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
                                 .AlignAs(align)                                         \
                                 .AccessAs(hot_cold));                                   \
   }                                                                                     \
+  ABSL_ATTRIBUTE_HOT                                                                    \
   void*                                                                                 \
   TCMallocInternal_alloc_token_##id##__ZnamSt11align_val_tRKSt9nothrow_t12__hot_cold_t( \
       size_t size, std::align_val_t align, const std::nothrow_t&,                       \
@@ -2299,6 +2307,7 @@ TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
                                 .AlignAs(alignment)                                     \
                                 .SizeReturning());                                      \
   }                                                                                     \
+  ABSL_ATTRIBUTE_HOT                                                                    \
   __sized_ptr_t                                                                         \
   TCMallocInternal_alloc_token_##id##___size_returning_new_hot_cold(                    \
       size_t size, __hot_cold_t hot_cold) {                                             \
@@ -2307,6 +2316,7 @@ TCMALLOC_INTERNAL_CACHELINE_ALIGNED void* operator new[](
                                 .AccessAs(hot_cold)                                     \
                                 .SizeReturning());                                      \
   }                                                                                     \
+  ABSL_ATTRIBUTE_HOT                                                                    \
   __sized_ptr_t                                                                         \
   TCMallocInternal_alloc_token_##id##___size_returning_new_aligned_hot_cold(            \
       size_t size, std::align_val_t alignment, __hot_cold_t hot_cold) {                 \
