@@ -498,6 +498,12 @@ class CpuCache {
 
   [[nodiscard]] CapacityControlMode capacity_pi() const { return capacity_pi_; }
 
+  [[nodiscard]] absl::Duration size_class_resize_period() const {
+    const absl::Duration sleep_time =
+        forwarder_.background_process_sleep_interval();
+    return 2 * sleep_time;
+  }
+
  private:
   friend struct DrainHandler<CpuCache>;
   friend class ::tcmalloc::tcmalloc_internal::CpuCachePeer;
@@ -523,21 +529,23 @@ class CpuCache {
   //
   // The technique we are using to attain this rate of overflows
   // is a PI (proportional-integral) controller, known from control
-  // theory. We treat the application+allocator as a black box that is
-  // well-behaved enough that we can regulate it by linear techniques;
-  // in particular, we assume that the rate of overflows is a function
-  // of the capacity in a way that is monotonous, not varying wildly
-  // by time, and ideally linear in the area around the operating point.
-  // (It also helps that the system generally has near-zero lag.)
-  // If so, we can generally close in on the right capacity without
-  // using undue amounts of time or oscillating wildly.
+  // theory. (Actually, we drop the proportional term altogether,
+  // making it just an integrator, but still call it PI for ease of
+  // recognition.) We treat the application+allocator as a black box
+  // that is well-behaved enough that we can regulate it by linear
+  // techniques; in particular, we assume that the rate of overflows
+  // is a function of the capacity in a way that is monotonous,
+  // not varying wildly by time, and ideally linear in the area
+  // around the operating point. (It also helps that the system
+  // generally has near-zero lag.) If so, we can generally close
+  // in on the right capacity without using undue amounts of time
+  // or oscillating wildly.
   //
   // Describing the details of a PI controller is beyond the scope
   // of tcmalloc, but we generally track the error (how far away we are
   // from the desired rate) and multiply that by some constant to add
-  // to the current capacity (the I term), plus we have a factor based
-  // on the current error only (P) on top of that which matters a bit less
-  // in our case.
+  // to the current capacity (the I term), while we leak a bit of the
+  // capacity at the same time.
   //
   // There are situations where adjusting the capacity of a given size class
   // will not do much for its miss rate, i.e. the system is unresposive
@@ -550,6 +558,15 @@ class CpuCache {
   //    we stop updating the integrand and avoid infinite blowup that we can
   //    never get out of when conditions change. (This is a pretty common
   //    technique.)
+  //
+  //  - The integrator is also leaky, which means it loses a certain
+  //    fraction of its value every time step. (A PI controller with this
+  //    property is often called a “lag network”.) This keeps it naturally
+  //    from going towards infinity, and also takes completely idle classes
+  //    quickly down towards zero. The main disadvantage is that it will not
+  //    necessarily hit its rate targets exactly even in steady state
+  //    (K_DC < infinity), although this problem is so small with our
+  //    chosen parameters that it is unlikely to matter much.
   //
   //  - When servicing a miss, TargetOverflowRefillCount() will cause us
   //    to eventually scale up the transfer size to a proportion of the
@@ -565,12 +582,8 @@ class CpuCache {
   //
   // Still, this is not ideal for all situations and could be improved.
   //
-  // We also don't have a very good way of reducing a small-size class
-  // that stops getting traffic, as their target rate will be so close
-  // to zero and thus the error is always small. (This mostly matters
-  // for metadata size.) Similarly, we never drain leftover elements past
-  // the minimum size (the batch size), which can matter a little for
-  // large objects.
+  // We never drain leftover elements past the minimum size (the batch size,
+  // for hot classes), which can matter a little for large objects.
   //
   // The chosen capacity is returned in two different formats:
   // First, the actual value to be used after clamping and rounding,
@@ -726,9 +739,7 @@ class CpuCache {
   // See ChooseCapacity().
   struct PIControllerCapacityState {
     // Current value of integrator for the PI controller governing
-    // this size class' capacity. This is the term dominating the capacity;
-    // there's a small proportional term that is added and then the roundoff
-    // to an integer, but this tends to be the most important term.
+    // this size class' capacity.
     //
     // See ChooseCapacity() for more information about the PI controller.
     float cur_value = 0.0;
@@ -1114,6 +1125,18 @@ class CpuCache {
   // Kept for /mallocz only. Only used in PI mode. Not updated atomically, so
   // may contain torn values or similar.
   std::array<float, kNumClasses> max_uncapped_capacity_desire_for_stats_{};
+
+  // The follow factor for the PI controller at zero frequency;
+  // the higher this is, the closer the actual overflow rate will be
+  // to desired_rate in steady state. However, increasing it will also
+  // increase the leak time (tau), wasting more space in the case of
+  // unresponsive size classes (classes where increasing capacity
+  // does not actually reduce misses) and making completely idle classes
+  // go slower towards zero.
+  //
+  // Increasing this towards infinity will make the PI controller behave
+  // like a pure PI controller with no leak.
+  static constexpr float kDC = 35.0f;
 };
 
 template <class Forwarder>
@@ -1824,9 +1847,12 @@ inline void CpuCache<Forwarder>::PossiblyGrowCapacityOutOfSchedule(
     // This normally should not happen here, so just to be safe.
     return;
   }
+  float cur_value = resize_[cpu].pi_capacity[size_class].cur_value;
   float desired_rate = DesiredOverflowRate(size_class);
-  if (overflows <=
-      desired_rate * absl::ToDoubleSeconds(time_since_last_resize)) {
+  // Equivalent to: kDC * (rate - desired_rate) <= cur_value,
+  // where rate = overflows / time_since_last_resize.
+  if (kDC * overflows <= (cur_value + kDC * desired_rate) *
+                             absl::ToDoubleSeconds(time_since_last_resize)) {
     // We don't need to run through the entire PI controller,
     // we're unlikely to be growing anyway. (It's not impossible, though.)
     //
@@ -2620,39 +2646,88 @@ CpuCache<Forwarder>::ChooseCapacity(int cpu, int size_class, size_t overflows,
       forwarder_.num_objects_to_move(size_class) >> relative_shift, 1, max);
   const ssize_t min = IsColdSizeClass(size_class) ? 1 : batch_length;
 
-  // These constants are tuned by hand by looking at benchmark behavior;
-  // turn up the I constant until things start to oscillate too much,
-  // turn it back down a bit, and then turn up the P constant likewise.
+  // We tune the integrator gain as aggressively as we can (to make
+  // the system respond as fast as possible) without risking instability
+  // (oscillatory behavior) in the controller. The complete
+  // derivation of the stability formula is too long to include here
+  // (see the design doc), but is derived by looking at the rest of the
+  // application as a constant gain + single-sample lag, with a gain
+  // derived from certain assumptions about worst case (misses go down
+  // with capacity as 1/C, we are at the equilibrium point with the
+  // most gain). We then add some stability margin to account for
+  // model deficiencies.
   //
-  // It is entirely possible it is possible to improve behavior
-  // by tuning these constants further. It is also possible that the
-  // optimal constants are sizeclass-dependent (e.g., by scaling them
-  // by batch size).
-  constexpr float kProportionalConstant = 0.0055;
-  constexpr float kIntegrationConstant = 0.02;
+  // Given these derivations, a gamma of at most 2.0 is required for
+  // stability under the Jury criterion (assuming linearity in the
+  // system). A gamma of at most 1.0 is required to get eventually
+  // stable behavior under nonlinear 1/C assumptions (we can overshoot,
+  // but only from one side, so the rest of the system will remain
+  // monotonic). We add some more stability margin on top of that,
+  // so that we are 12 dB from the Jury criterion, normally considered
+  // ample.
+  //
+  // Note that an unstable PI controller does not mean that the
+  // application will crash or other disaster, merely that the capacity
+  // can fail to properly converge on its target. Also note that
+  // it will be different for each size class.
+  constexpr float kGamma = 0.50f;
+  TC_ASSERT_NE(desired_rate, 0.0f);
+  float integration_constant = std::min<float>(
+      0.20f, (kGamma / absl::ToDoubleSeconds(size_class_resize_period())) *
+                 (min / desired_rate));
 
   float cur_value = resize_[cpu].pi_capacity[size_class].cur_value;
   if (cur_value == 0.0f) {
     // One-time initialization, or after drains. Note that if max_capacity
     // shrunk since last iteration, we do not hit this path, but will just
-    // clamp the integrator normally below. Wanted capacity will be higher
+    // clamp the integrator normally below. Unclamped capacity will be higher
     // than usual for this single iteration, but there's nothing fundamentally
     // undesirable about that.
     cur_value = cur;
   }
 
+  // By definition, once we've fixed the two others. Note that for
+  // the larger size classes, tau will be very large (on the order of
+  // hours or even days), but there, the desired rate is so high
+  // that idle classes will push the controller quickly down anyway,
+  // so the leak is less important for fast decay there.
+  TC_ASSERT_NE(integration_constant, 0.0f);
+  float inv_tau = integration_constant * (1.0 / kDC);
+
   // The actual PI update step.
   float error = rate - desired_rate;
-  cur_value += kIntegrationConstant * error * delta_t;
+  float alpha = -std::expm1(static_cast<float>(
+      -delta_t * inv_tau));  // Typically slightly above zero.
+  cur_value += alpha * (kDC * error - cur_value);
   resize_[cpu].pi_capacity[size_class].cur_value =
       std::clamp<float>(cur_value, min, max);
 
-  // Note that we use the unclamped cur_value here, in order to express
-  // to the higher resize layers that we'd like to grow (or shrink) if possible.
-  float want = cur_value + kProportionalConstant * error;
-  size_t chosen = std::clamp<ssize_t>(std::lrintf(want), min, max);
+  float unclamped_cur_value = cur_value;
 
-  return {chosen, want};
+  // The caller will use the unclamped value of cur_value to make sizing
+  // decisions (for max capacity and the slab). However, given that we
+  // clamp cur_value every iteration, this value is heavily dependent
+  // on the single-step responsiveness, which is class-dependent
+  // (since different classes have different controller parameters,
+  // calculated above). To make behavior fair between classes,
+  // we simulate a shared P=0, I=0.15 for all of them. This is
+  // a bit of a hack, and it's possible that we should rely on
+  // something else than this signal in the upper layers.
+  //
+  // We take care to keep the continuity at the max edge:
+  // When error * kDC == cur_value, we have net zero change.
+  // So if cur_value == max exactly, we get exactly cur_value = max
+  // below, and after that, we scale linearly upwards. (We could also
+  // enter this case if something else shrunk max since last iteration,
+  // which is why the formula could produce less than zero.)
+  if (unclamped_cur_value > max) {
+    unclamped_cur_value = max + std::max(0.15f * (error - max / kDC), 0.0f);
+  }
+
+  size_t chosen =
+      std::clamp<ssize_t>(std::lrintf(unclamped_cur_value), min, max);
+
+  return {chosen, unclamped_cur_value};
 }
 
 template <class Forwarder>

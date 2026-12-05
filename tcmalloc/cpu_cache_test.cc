@@ -719,11 +719,21 @@ static void RunPICapacityTest(bool overflow) {
   CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
 
   for (int i = 0; i < 100; ++i) {
-    // We should not have much overshoot in this case; only the step function
-    // in kLargeClass is pretty bad.
-    EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 103);
-    EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kLargeClass), 60);
+    // We should not have much over- and undershoot in this case; only the step
+    // function in kLargeClass is pretty bad. The small and large classes will
+    // overshoot a bit and then leak down to right below the limit, before it
+    // shoots up again (this is pretty much the expected behavior at high gain
+    // and an area with zero misses).
+    EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 121);
+    EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kLargeClass), 70);
     EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kVeryLargeClass), 54);
+
+    // Also test undershoot after a certain point; we don't want standing
+    // oscillations around the equilibrium point.
+    if (i > 5) {
+      EXPECT_GT(cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 95);
+      EXPECT_GT(cache.GetCapacityOfSizeClass(kCpuId, kLargeClass), 45);
+    }
 
     InduceOverflowsPI(kCpuId, kSmallClass, overflow, cache, [](int capacity) {
       return 300.0 * std::sqrt(1 - (capacity * 0.01) * (capacity * 0.01));
@@ -742,7 +752,13 @@ static void RunPICapacityTest(bool overflow) {
     }
   }
 
-  EXPECT_NEAR(100, cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 3.0);
+  if (overflow) {
+    // This overshoots a bit to begin with, and since we never shrink
+    // with overflows only, it will get stuck there.
+    EXPECT_NEAR(120, cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 3.0);
+  } else {
+    EXPECT_NEAR(100, cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 3.0);
+  }
   EXPECT_NEAR(50, cache.GetCapacityOfSizeClass(kCpuId, kLargeClass), 5.0);
   EXPECT_NEAR(52, cache.GetCapacityOfSizeClass(kCpuId, kVeryLargeClass), 3.0);
 
@@ -860,7 +876,7 @@ TEST(CpuCacheTest, ResizeMaxCapacityAndResizeSlabPI) {
 
   // Now the first class should have converged, and the busy one
   // should be pegged at the max (which is far below where it would want).
-  EXPECT_NEAR(100, cache.GetCapacityOfSizeClass(kCpuId, /*size_class=*/1), 3.0);
+  EXPECT_NEAR(120, cache.GetCapacityOfSizeClass(kCpuId, /*size_class=*/1), 3.0);
   EXPECT_GT(cache.GetCapacityOfSizeClass(kCpuId, kBusySizeClass), 100);
   EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kBusySizeClass), 1000);
   EXPECT_EQ(cache.GetCapacityOfSizeClass(kCpuId, kBusySizeClass),
@@ -876,8 +892,8 @@ TEST(CpuCacheTest, ResizeMaxCapacityAndResizeSlabPI) {
                                        /*can_resize_slab=*/false);
   EXPECT_EQ(14, CpuCachePeer::GetSlabShift(cache));  // No resize.
 
-  EXPECT_NEAR(55, cache.GetMaxCapacity(/*size_class=*/1), 5.0);
-  EXPECT_NEAR(55, cache.GetMaxCapacity(/*size_class=*/2), 5.0);
+  EXPECT_NEAR(90, cache.GetMaxCapacity(/*size_class=*/1), 5.0);
+  EXPECT_NEAR(90, cache.GetMaxCapacity(/*size_class=*/2), 5.0);
   EXPECT_GT(cache.GetMaxCapacity(kBusySizeClass), 1000);
   EXPECT_LT(cache.GetMaxCapacity(kBusySizeClass), 2000);
 

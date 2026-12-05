@@ -108,7 +108,8 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
     // Shuffle per-cpu caches once per cpu_cache_shuffle_period.
     const absl::Duration cpu_cache_shuffle_period = 5 * sleep_time;
 
-    const absl::Duration size_class_resize_period = 2 * sleep_time;
+    const absl::Duration size_class_resize_period =
+        tc_globals.cpu_cache().size_class_resize_period();
 
     // See if we should resize max capacities and/or the entire slab
     // once per size_class_max_capacity_resize_period. This period is

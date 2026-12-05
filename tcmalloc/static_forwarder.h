@@ -72,6 +72,7 @@ class StaticForwarder : private Parameters {
  public:
   using Parameters::back_size_threshold_bytes;
   using Parameters::back_small_allocations;
+  using Parameters::background_process_sleep_interval;
   using Parameters::background_release_rate;
   using Parameters::capacity_multi_span_lambda;
   using Parameters::capacity_pi;

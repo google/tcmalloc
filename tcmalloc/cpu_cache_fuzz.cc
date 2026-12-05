@@ -924,13 +924,16 @@ struct TickFakeClock {
 struct ChangePIParameters {
   float multi_span_lambda;
   float single_span_lambda;
+  unsigned background_process_sleep_interval;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const ChangePIParameters& param) {
     absl::Format(
         &sink,
-        "ChangePIParameters{.multi_span_lambda=%v, .single_span_lambda=%v}",
-        param.multi_span_lambda, param.single_span_lambda);
+        "ChangePIParameters{.multi_span_lambda=%v, .single_span_lambda=%v, "
+        ".background_process_sleep_interval=%v}",
+        param.multi_span_lambda, param.single_span_lambda,
+        param.background_process_sleep_interval);
   }
 
   void Perform(State& state) const {
@@ -938,6 +941,8 @@ struct ChangePIParameters {
         ClampLambda(multi_span_lambda);
     state.forwarder().capacity_single_span_lambda_ =
         ClampLambda(single_span_lambda);
+    state.forwarder().background_process_sleep_interval_ =
+        absl::Milliseconds(std::max(background_process_sleep_interval, 1u));
   }
 
   static float ClampLambda(float lambda) {

@@ -1008,6 +1008,7 @@ tcmalloc_cc_library(
     "absl::bits"
     "absl::core_headers"
     "absl::string_view"
+    "absl::time"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_allocation_guard"
     "tcmalloc::internal_clock"

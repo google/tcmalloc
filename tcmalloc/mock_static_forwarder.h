@@ -138,6 +138,10 @@ class FakeStaticForwarder {
   float capacity_single_span_lambda() const { return 1.0f; }
   float capacity_multi_span_lambda() const { return 0.17f; }
 
+  [[nodiscard]] static absl::Duration background_process_sleep_interval() {
+    return absl::Seconds(1);
+  }
+
  private:
   struct SpanInfo {
     Span* span;

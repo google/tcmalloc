@@ -33,6 +33,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/numeric/bits.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
 #include "tcmalloc/internal/allocation_guard.h"
@@ -453,6 +454,10 @@ class TestStaticForwarder : private Parameters {
 
   [[nodiscard]] Clock clock() const { return clock_; }
 
+  [[nodiscard]] absl::Duration background_process_sleep_interval() const {
+    return background_process_sleep_interval_;
+  }
+
   size_t arena_reported_nonresident_bytes_ = 0;
   int64_t arena_reported_impending_bytes_ = 0;
   size_t shrink_to_usage_limit_calls_ = 0;
@@ -468,6 +473,7 @@ class TestStaticForwarder : private Parameters {
   float capacity_multi_span_lambda_ = 0.17f;
   float capacity_single_span_lambda_ = 1.0f;
   Clock clock_{};
+  absl::Duration background_process_sleep_interval_ = absl::Seconds(1);
 
  private:
   NumaTopology<kNumaPartitions, kNumBaseClasses> numa_topology_;
