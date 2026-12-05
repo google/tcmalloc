@@ -717,8 +717,7 @@ TEST(ShardedTransferCacheManagerTest, ShardsOnDemand) {
 
 class SingleInitFreeList : public MinimalFakeCentralFreeList {
  public:
-  void Init(size_t size_class,
-            central_freelist_internal::CflSubbucketPrioritization) {
+  void Init(size_t size_class) {
     TC_CHECK(!initialized_);
     initialized_ = true;
     size_class_ = size_class;

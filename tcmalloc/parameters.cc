@@ -503,11 +503,6 @@ HeapPartitioningMode Parameters::heap_partitioning_mode() {
   return heap_partitioning_mode_ptr().load(std::memory_order_relaxed);
 }
 
-central_freelist_internal::CflSubbucketPrioritization
-Parameters::cfl_subbucket_prioritization() {
-  return central_freelist_internal::CflSubbucketPrioritization::kEnabled;
-}
-
 int32_t Parameters::max_per_cpu_cache_size() {
   tc_globals.InitIfNecessary();
   return tc_globals.cpu_cache().CacheLimit();

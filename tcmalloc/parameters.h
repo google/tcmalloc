@@ -21,7 +21,6 @@
 #include <cstdint>
 
 #include "absl/time/time.h"
-#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/logging.h"
@@ -352,10 +351,6 @@ class Parameters {
   [[nodiscard]] static ReleaseStalePages release_stale_pages() {
     return release_stale_pages_.load(std::memory_order_relaxed);
   }
-
-  // TODO: b/557224124 - Remove this function once the experiment is cleaned up.
-  [[nodiscard]] static central_freelist_internal::CflSubbucketPrioritization
-  cfl_subbucket_prioritization();
 
   // NOTE: There is no setter, as we cannot change to and from PI mode at
   // runtime; this can only be activated through experiments.
