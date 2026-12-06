@@ -260,20 +260,22 @@ int Span::DynamicBitmapBuild(size_t size, size_t count, absl::Span<void*> batch,
       TC_ASSERT_LE(l1_words, kBitsPerWord);
       raw_bitmap_[0] = result == count ? 0 : BitmapWordInit(l1_start, l1_words);
       break;
-    case BitmapMode::kOutlineL2_4:
+    case BitmapMode::kOutlineL2_4: {
       TC_ASSERT_LE(l1_words, kRawBitmapSize * kBitsPerWord);
       // Here and in kOutlineL2_8 case, we can leave some trailing bitmap words
       // uninitialized. This is OK since we never try to pop more elements than
       // are available in the span.
-      InitBitmapRange<false>(raw_bitmap_, l1_start, l1_words);
+      const size_t l2_start = result == count ? l1_words : l1_start;
+      InitBitmapRange<false>(raw_bitmap_, l2_start, l1_words);
       break;
+    }
     case BitmapMode::kOutlineL2_8: {
       // Each L2 bit covers two L1 bits.
       if ((l1_words & 1) != 0) {
         bm[-static_cast<ptrdiff_t>(l1_words)] = 0;
       }
-      const size_t l2_start = l1_start / 2;
       const size_t l2_end = (l1_words + 1) / 2;
+      const size_t l2_start = result == count ? l2_end : l1_start / 2;
       TC_ASSERT_LE(l2_end, kRawBitmapSize * kBitsPerWord);
       InitBitmapRange<false>(raw_bitmap_, l2_start, l2_end);
       break;

@@ -41,6 +41,20 @@
 
 namespace tcmalloc {
 namespace tcmalloc_internal {
+
+class SpanTestPeer {
+ public:
+  static absl::Span<const uint64_t> RawBitmap(const Span& span) {
+    return span.raw_bitmap_;
+  }
+  static void FillRawBitmap(Span& span, uint64_t value) {
+    for (uint64_t& word : span.raw_bitmap_) {
+      word = value;
+    }
+  }
+  static uint8_t Level2Bitmap(const Span& span) { return span.level2_bitmap_; }
+};
+
 namespace {
 
 class RawSpan {
@@ -347,6 +361,83 @@ TEST(SpanAllocatorTest, Alignment) {
   }
 
   Span::Delete(absl::MakeSpan(spans));
+}
+
+TEST(SpanBitmapTest, BuildFreelistFullDrainClearsL2Bitmap) {
+#if ABSL_HAVE_HWADDRESS_SANITIZER
+  GTEST_SKIP()
+      << "Skipping under HWASan, which uses the top bits of the pointer.";
+#endif
+  void* mem = nullptr;
+  ASSERT_EQ(posix_memalign(&mem, kPageSize, kPageSize), 0);
+  std::unique_ptr<void, decltype(&free)> holder(mem, &free);
+  const PageId page = PageIdContaining(mem);
+  constexpr size_t kObjSize = 8;
+
+  auto run_full_drain = [&](Span::BitmapMode mode, size_t count,
+                            size_t expected_zero_l2_words) {
+    Span span(page);
+    SpanTestPeer::FillRawBitmap(span, ~uint64_t{0});
+    std::vector<void*> batch(count);
+    ASSERT_EQ(span.BuildFreelist(kObjSize, count, absl::MakeSpan(batch), mode),
+              count)
+        << "count=" << count;
+    EXPECT_TRUE(span.FreelistEmpty(count));
+    if (mode == Span::BitmapMode::kInline256) {
+      EXPECT_EQ(SpanTestPeer::Level2Bitmap(span), 0) << "count=" << count;
+      return;
+    }
+    const absl::Span<const uint64_t> l2 = SpanTestPeer::RawBitmap(span);
+    for (size_t w = 0; w < expected_zero_l2_words; ++w) {
+      EXPECT_EQ(l2[w], 0) << "word=" << w << " count=" << count;
+    }
+  };
+
+  for (size_t count : {size_t{65}, size_t{128}, size_t{129}, size_t{256}}) {
+    run_full_drain(Span::BitmapMode::kInline256, count, 0);
+  }
+  for (size_t count :
+       {size_t{1}, size_t{64}, size_t{65}, size_t{257}, size_t{320}}) {
+    run_full_drain(Span::BitmapMode::kOutlineL2_1, count, 1);
+  }
+  if constexpr (kPageSize == (256 << 10)) {
+    constexpr size_t kBits = Span::kBitsPerWord;
+    for (size_t count : {size_t{1}, size_t{63}, size_t{64}, size_t{65},
+                         size_t{128}, size_t{129}, size_t{4096}, size_t{4097},
+                         size_t{8192}, size_t{16384}}) {
+      const size_t l1_words = (count + kBits - 1) / kBits;
+      const size_t l2_words = (l1_words + kBits - 1) / kBits;
+      run_full_drain(Span::BitmapMode::kOutlineL2_4, count, l2_words);
+    }
+    for (size_t count : {size_t{1}, size_t{64}, size_t{65}, size_t{127},
+                         size_t{128}, size_t{129}, size_t{192}, size_t{4096},
+                         size_t{16384}, size_t{16385}, size_t{32064}}) {
+      const size_t l1_words = (count + kBits - 1) / kBits;
+      const size_t l2_bits = (l1_words + 1) / 2;
+      const size_t l2_words = (l2_bits + kBits - 1) / kBits;
+      run_full_drain(Span::BitmapMode::kOutlineL2_8, count, l2_words);
+    }
+
+    // Verify result == count - 1 still keeps the final L2 bit set and drains.
+    for (auto [mode, count] :
+         {std::pair{Span::BitmapMode::kOutlineL2_4, size_t{4097}},
+          std::pair{Span::BitmapMode::kOutlineL2_8, size_t{16385}},
+          std::pair{Span::BitmapMode::kOutlineL2_8, size_t{32064}}}) {
+      Span span(page);
+      SpanTestPeer::FillRawBitmap(span, ~uint64_t{0});
+      std::vector<void*> batch(count - 1);
+      ASSERT_EQ(
+          span.BuildFreelist(kObjSize, count, absl::MakeSpan(batch), mode),
+          count - 1);
+      EXPECT_FALSE(span.FreelistEmpty(count));
+      void* last = nullptr;
+      EXPECT_EQ(span.FreelistPopBatch(absl::MakeSpan(&last, 1), kObjSize, count,
+                                      mode),
+                1);
+      EXPECT_EQ(last, static_cast<char*>(mem) + (count - 1) * kObjSize);
+      EXPECT_TRUE(span.FreelistEmpty(count));
+    }
+  }
 }
 
 }  // namespace
