@@ -179,6 +179,11 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
           last_shuffle = now;
         }
 
+        if (now - last_size_class_resize >= size_class_resize_period) {
+          tc_globals.cpu_cache().ResizeSizeClassesClassic();
+          last_size_class_resize = now;
+        }
+
         // See if we want to grow the slab and/or resize max capacities.
         if (now - last_size_class_max_capacity_resize >=
             size_class_max_capacity_resize_period) {
