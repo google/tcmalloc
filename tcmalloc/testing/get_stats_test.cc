@@ -212,14 +212,6 @@ TEST_F(GetStatsTest, Pbtxt) {
   EXPECT_THAT(buf, HasSubstr("tcmalloc_reobserve_hugepage_backed: false"));
 
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                       "tcmalloc_cfl_subbucket_prioritization: ",
-                       Parameters::cfl_subbucket_prioritization() ==
-                               tcmalloc_internal::central_freelist_internal::
-                                   CflSubbucketPrioritization::kEnabled
-                           ? "true"
-                           : "false")));
-
-  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
                        "tcmalloc_fix_max_capacity_bug: ",
                        Parameters::fix_max_capacity_bug() ? "true" : "false")));
 
@@ -464,14 +456,6 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(buf, HasSubstr(absl::StrCat(
                          "PARAMETER tcmalloc_release_drained_slab_metadata ",
                          Parameters::release_drained_slab_metadata() ? 1 : 0)));
-
-    EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                         "PARAMETER tcmalloc_cfl_subbucket_prioritization ",
-                         Parameters::cfl_subbucket_prioritization() ==
-                                 tcmalloc_internal::central_freelist_internal::
-                                     CflSubbucketPrioritization::kEnabled
-                             ? 1
-                             : 0)));
 
     EXPECT_THAT(buf, HasSubstr(absl::StrCat(
                          "PARAMETER tcmalloc_fix_max_capacity_bug ",

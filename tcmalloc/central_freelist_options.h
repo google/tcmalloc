@@ -26,11 +26,6 @@ namespace tcmalloc::tcmalloc_internal::central_freelist_internal {
 // used to consider a span sparsely- vs. densely-accessed.
 static constexpr size_t kFewObjectsAllocMaxLimit = 16;
 
-enum class CflSubbucketPrioritization : bool {
-  kDisabled = false,
-  kEnabled = true
-};
-
 }  // namespace tcmalloc::tcmalloc_internal::central_freelist_internal
 GOOGLE_MALLOC_SECTION_END
 
