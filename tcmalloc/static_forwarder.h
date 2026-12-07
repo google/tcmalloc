@@ -34,6 +34,7 @@
 #include "tcmalloc/error_reporting.h"
 #include "tcmalloc/experiment.h"
 #include "tcmalloc/experiment_config.h"
+#include "tcmalloc/huge_page_tracker.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/central_freelist_hooks.h"
 #include "tcmalloc/internal/clock.h"
@@ -55,7 +56,6 @@ GOOGLE_MALLOC_SECTION_BEGIN
 namespace tcmalloc {
 namespace tcmalloc_internal {
 
-class PageTracker;
 class Static;
 extern Static tc_globals TCMALLOC_SMALL_MODEL;
 
@@ -258,6 +258,22 @@ class StaticForwarder : private Parameters {
       span->Prefetch();
       spans[i] = span;
     }
+  }
+
+  // Returns the number of pages allocated from the hugepage containing `p`.
+  //
+  // `p` must belong to a live span on a hugepage managed by the filler.  The
+  // span keeps the hugepage's tracker from being freed or replaced, so the
+  // result is at least the length of that span.  Size class spans smaller than
+  // a hugepage are at most half a hugepage long, which the page heap always
+  // allocates from the filler.
+  //
+  // Reads without pageheap_lock, so the result may be stale; CentralFreeList
+  // only uses it as a hint.
+  [[nodiscard]] static Length HugepageUsedPages(PageId p) {
+    const PageTracker* tracker = GetHugepage(HugePageContaining(p)).Get();
+    TC_ASSERT_NE(tracker, nullptr);
+    return tracker->used_pages();
   }
 
   [[nodiscard]] static Span* absl_nullable AllocateSpan(int size_class,
