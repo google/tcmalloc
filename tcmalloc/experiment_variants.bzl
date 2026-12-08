@@ -29,12 +29,6 @@ experiment_variants = [
         "env": {"BORG_EXPERIMENTS": "TCMALLOC_RELEASE_DRAINED_METADATA_ABLATION"},
     },
     {
-        "name": "tcmalloc_collapse_released_hugepages",
-        "malloc": "//tcmalloc",
-        "deps": ["//tcmalloc:common_8k_pages"],
-        "env": {"BORG_DISABLE_EXPERIMENTS": "TCMALLOC_SONIC_COLLAPSE_RELEASED_HUGEPAGES"},
-    },
-    {
         "name": "tcmalloc_demand_cycle_60s",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],
