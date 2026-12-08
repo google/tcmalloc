@@ -407,7 +407,9 @@ ABSL_CONST_INIT std::atomic<int64_t>
         absl::ToInt64Nanoseconds(absl::Seconds(120))
 #endif
     );
-ABSL_CONST_INIT std::atomic<bool> Parameters::release_max_filler_pages_(false);
+ABSL_CONST_INIT std::atomic<bool> Parameters::release_max_filler_pages_(
+    false
+);
 ABSL_CONST_INIT std::atomic<size_t>
     Parameters::min_free_bytes_to_break_dense_hugepage_(0);
 ABSL_CONST_INIT std::atomic<size_t>
