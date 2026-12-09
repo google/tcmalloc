@@ -1675,6 +1675,8 @@ TYPED_TEST(HotColdTest, HotColdNewMinHotFlag) {
     GTEST_SKIP() << "Cold allocations not enabled";
   }
   // Test using a non-default threshold.
+  const tcmalloc::hot_cold_t orig_min_hot_access_hint =
+      Parameters::min_hot_access_hint();
   constexpr tcmalloc::hot_cold_t kNonDefaultMinHotAccessHint =
       static_cast<tcmalloc::hot_cold_t>(10);
   Parameters::set_min_hot_access_hint(kNonDefaultMinHotAccessHint);
@@ -1721,8 +1723,8 @@ TYPED_TEST(HotColdTest, HotColdNewMinHotFlag) {
     }
   }
 
-  // Reset parameter to default.
-  Parameters::set_min_hot_access_hint(kDefaultMinHotAccessHint);
+  // Reset parameter to original value.
+  Parameters::set_min_hot_access_hint(orig_min_hot_access_hint);
 }
 
 TYPED_TEST(HotColdTest, SampleHasRuntimeHint) {

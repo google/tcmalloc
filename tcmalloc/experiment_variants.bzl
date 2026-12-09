@@ -71,6 +71,12 @@ experiment_variants = [
         "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_64K_SPARSE_64K"},
     },
     {
+        "name": "tcmalloc_pgho_cold_hint_ablation",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_PGHO_COLD_HINT_ABLATION"},
+    },
+    {
         "name": "tcmalloc_prefer_backed_filler_pages",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],
