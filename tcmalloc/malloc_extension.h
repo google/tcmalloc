@@ -739,7 +739,7 @@ extern "C" [[nodiscard]] size_t nallocx(size_t size, int flags) noexcept;
 extern "C" void sdallocx(void* absl_nullable ptr, size_t size,
                          int flags) noexcept;
 
-#if defined(__GLIBC__) || defined(__Fuchsia__)
+#if defined(__GLIBC__) || defined(__Fuchsia__) || defined(__LLVM_LIBC__)
 #define TCMALLOC_FREE_SIZED_NOEXCEPT noexcept
 #else
 #define TCMALLOC_FREE_SIZED_NOEXCEPT

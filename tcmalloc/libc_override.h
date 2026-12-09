@@ -41,9 +41,15 @@
 
 // NOLINTBEGIN(misc-definitions-in-headers)
 
-#if defined(__GLIBC__)
-
+#if defined(__GLIBC__) || defined(__LLVM_LIBC__)
 #define TCMALLOC_NOTHROW noexcept
+#else
+#define TCMALLOC_NOTHROW
+#endif
+
+// Override glibc-internal allocator aliases and hooks (not present in LLVM
+// libc; standard C allocator overrides are declared unconditionally below).
+#if defined(__GLIBC__)
 
 extern "C" {
 
@@ -110,10 +116,6 @@ void* (*__MALLOC_HOOK_VOLATILE __memalign_hook)(size_t, size_t, const void*) =
     &glibc_override_memalign;
 
 }  // extern "C"
-
-#else
-
-#define TCMALLOC_NOTHROW
 
 #endif  // defined(__GLIBC__)
 

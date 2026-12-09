@@ -17,11 +17,17 @@
 
 #include <stddef.h>
 
+#if defined(__has_include)
+#if __has_include(<features.h>)
+#include <features.h>
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#if defined(__cplusplus) && defined(__GLIBC__)
+#if defined(__cplusplus) && (defined(__GLIBC__) || defined(__LLVM_LIBC__))
 #define ALLOC_AT_LEAST_NOEXCEPT noexcept
 #else
 #define ALLOC_AT_LEAST_NOEXCEPT
