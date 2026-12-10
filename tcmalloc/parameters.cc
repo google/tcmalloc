@@ -193,6 +193,12 @@ void Parameters::InitializeFromExperiments() {
   }
 
   if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_PARTIAL_ALLOC_SHORT_SKIP_SUBRELEASE)) {
+    partial_alloc_short_skip_subrelease_.store(
+        PartialAllocShortSkipSubrelease::kEnabled, std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
           Experiment::
               TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K)) {
     min_free_bytes_to_break_dense_hugepage_.store(128 * 1024,
@@ -430,6 +436,9 @@ ABSL_CONST_INIT std::atomic<PreferReleasedOverDonated>
 ABSL_CONST_INIT std::atomic<SubreleaseOrderByAllocationTime>
     Parameters::subrelease_order_by_allocation_time_(
         SubreleaseOrderByAllocationTime::kDisabled);
+ABSL_CONST_INIT std::atomic<PartialAllocShortSkipSubrelease>
+    Parameters::partial_alloc_short_skip_subrelease_(
+        PartialAllocShortSkipSubrelease::kDisabled);
 ABSL_CONST_INIT std::atomic<MadviseRegionsNoHugepage>
     Parameters::madvise_cold_regions_nohugepage_(
         MadviseRegionsNoHugepage::kDisabled);
@@ -983,6 +992,21 @@ void TCMalloc_Internal_SetSubreleaseOrderByAllocationTime(bool v) {
   Parameters::subrelease_order_by_allocation_time_.store(
       v ? tcmalloc::tcmalloc_internal::SubreleaseOrderByAllocationTime::kEnabled
         : tcmalloc::tcmalloc_internal::SubreleaseOrderByAllocationTime::
+              kDisabled,
+      std::memory_order_relaxed);
+}
+
+bool TCMalloc_Internal_GetPartialAllocShortSkipSubrelease() {
+  tc_globals.InitIfNecessary();
+  return Parameters::partial_alloc_short_skip_subrelease() ==
+         tcmalloc::tcmalloc_internal::PartialAllocShortSkipSubrelease::kEnabled;
+}
+
+void TCMalloc_Internal_SetPartialAllocShortSkipSubrelease(bool v) {
+  tc_globals.InitIfNecessary();
+  Parameters::partial_alloc_short_skip_subrelease_.store(
+      v ? tcmalloc::tcmalloc_internal::PartialAllocShortSkipSubrelease::kEnabled
+        : tcmalloc::tcmalloc_internal::PartialAllocShortSkipSubrelease::
               kDisabled,
       std::memory_order_relaxed);
 }

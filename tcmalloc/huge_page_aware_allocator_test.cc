@@ -3525,6 +3525,149 @@ TEST_P(HugePageAwareAllocatorTest, SubreleaseOrderByAllocationTime) {
   }
 }
 
+TEST_P(HugePageAwareAllocatorTest, PartialAllocShortSkipSubrelease) {
+  using FakeForwarder =
+      huge_page_allocator_internal::FakeHugePageStaticForwarder;
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  constexpr Length kHalf = kPagesPerHugePage / 2;
+  constexpr Length kQuarter = kPagesPerHugePage / 4;
+  ASSERT_GE(kQuarter, Length(2));
+
+  auto& fwd = allocator_->forwarder();
+  fwd.hpaa_subrelease.set(true);
+  fwd.release_partial_alloc_pages.set(ReleasePartialAllocPages::kEnabled);
+  fwd.release_max_filler_pages.set(true);
+  fwd.background_release_rate.set(MallocExtension::BytesPerSecond{5 << 20});
+  fwd.filler_skip_subrelease_short_interval.set(absl::Seconds(10));
+  fwd.filler_skip_subrelease_long_interval.set(absl::Seconds(60));
+  fwd.min_free_pages_to_break_sparse_hugepage.set(Length(1));
+  fwd.partial_alloc_short_skip_subrelease.set(
+      PartialAllocShortSkipSubrelease::kDisabled);
+
+  AllocationState keep_partial = New(kHalf, kSparseInfo);
+  AllocationState init_rel = New(kHalf, kSparseInfo);
+  const HugePage hp_partial = HugePageContaining(keep_partial.r.p);
+  ASSERT_EQ(HugePageContaining(init_rel.r.p), hp_partial);
+
+  AllocationState keep_regular = New(kHalf, kSparseInfo);
+  AllocationState temp_regular = New(kHalf, kSparseInfo);
+  const HugePage hp_regular = HugePageContaining(keep_regular.r.p);
+  ASSERT_NE(hp_regular, hp_partial);
+  ASSERT_EQ(HugePageContaining(temp_regular.r.p), hp_regular);
+
+  DeleteWithInfo(init_rel, kSparseInfo);
+  ASSERT_EQ(ReleaseAtLeastNPagesBreakingHugepages(
+                kHalf, PageReleaseReason::kSoftLimitExceeded),
+            kHalf);
+  ASSERT_FALSE(GetHugepageState(hp_partial).unbroken);
+  ASSERT_EQ(GetHugepageState(hp_partial).released_pages, kHalf);
+  ASSERT_TRUE(GetHugepageState(hp_regular).unbroken);
+
+  FakeForwarder::AdvanceClock(absl::Minutes(11));
+
+  AllocationState burst1 = New(kQuarter, kSparseInfo);
+  ASSERT_EQ(HugePageContaining(burst1.r.p), hp_partial);
+  FakeForwarder::AdvanceClock(absl::Seconds(2));
+  DeleteWithInfo(burst1, kSparseInfo);
+  DeleteWithInfo(temp_regular, kSparseInfo);
+  ASSERT_EQ(GetHugepageState(hp_partial).released_pages, kQuarter);
+
+  // Within short_interval (t = 5s), nothing is released.
+  fwd.partial_alloc_short_skip_subrelease.set(
+      PartialAllocShortSkipSubrelease::kEnabled);
+  FakeForwarder::AdvanceClock(absl::Seconds(3));
+  EXPECT_EQ(
+      ReleasePages(Length(1), PageReleaseReason::kProcessBackgroundActions),
+      Length(0));
+  EXPECT_EQ(GetHugepageState(hp_partial).released_pages, kQuarter);
+  EXPECT_TRUE(GetHugepageState(hp_regular).unbroken);
+
+  // Between short and long interval (t = 15s), flip kEnabled -> kDisabled ->
+  // kEnabled with live trackers in flight.
+  fwd.partial_alloc_short_skip_subrelease.set(
+      PartialAllocShortSkipSubrelease::kDisabled);
+  FakeForwarder::AdvanceClock(absl::Seconds(10));
+  EXPECT_EQ(
+      ReleasePages(Length(1), PageReleaseReason::kProcessBackgroundActions),
+      Length(0));
+
+  fwd.partial_alloc_short_skip_subrelease.set(
+      PartialAllocShortSkipSubrelease::kEnabled);
+  EXPECT_EQ(
+      ReleasePages(Length(1), PageReleaseReason::kProcessBackgroundActions),
+      kQuarter);
+  EXPECT_EQ(GetHugepageState(hp_partial).released_pages, kHalf);
+  EXPECT_TRUE(GetHugepageState(hp_regular).unbroken);
+  EXPECT_EQ(GetHugepageState(hp_regular).released_pages, Length(0));
+
+  DeleteWithInfo(keep_partial, kSparseInfo);
+  DeleteWithInfo(keep_regular, kSparseInfo);
+}
+
+TEST(HugePageAwareAllocatorTest,
+     PartialAllocShortSkipSubreleaseIgnoredOnSampledOrCold) {
+  using FakeForwarder =
+      huge_page_allocator_internal::FakeHugePageStaticForwarder;
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  constexpr Length kHalf = kPagesPerHugePage / 2;
+  constexpr Length kQuarter = kPagesPerHugePage / 4;
+  ASSERT_GE(kQuarter, Length(2));
+
+  FakeHugePageAwareAllocator cold_allocator({.tag = MemoryTag::kSampledOrCold});
+  auto& cold_fwd = cold_allocator.forwarder();
+  cold_fwd.release_partial_alloc_pages.set(ReleasePartialAllocPages::kEnabled);
+  cold_fwd.partial_alloc_short_skip_subrelease.set(
+      PartialAllocShortSkipSubrelease::kEnabled);
+  cold_fwd.filler_skip_subrelease_cold_short_interval.set(absl::Seconds(10));
+  cold_fwd.filler_skip_subrelease_cold_long_interval.set(absl::Seconds(60));
+  auto cold_release = [&]() {
+    PageHeapSpinLockHolder l;
+    return cold_allocator.ReleaseAtLeastNPages(
+        Length(1), PageReleaseReason::kProcessBackgroundActions);
+  };
+  auto cold_delete = [&](AllocationState s) {
+    PageHeapSpinLockHolder l;
+    cold_allocator.Delete(s, kSparseInfo);
+  };
+
+  AllocationState cold_keep_partial = cold_allocator.New(kHalf, kSparseInfo);
+  AllocationState cold_init_rel = cold_allocator.New(kHalf, kSparseInfo);
+  const HugePage hp_cold_partial = HugePageContaining(cold_keep_partial.r.p);
+  ASSERT_EQ(HugePageContaining(cold_init_rel.r.p), hp_cold_partial);
+
+  AllocationState cold_keep_regular = cold_allocator.New(kHalf, kSparseInfo);
+  AllocationState cold_temp_regular = cold_allocator.New(kHalf, kSparseInfo);
+  ASSERT_NE(HugePageContaining(cold_keep_regular.r.p), hp_cold_partial);
+  cold_delete(cold_init_rel);
+  {
+    PageHeapSpinLockHolder l;
+    ASSERT_EQ(cold_allocator.ReleaseAtLeastNPagesBreakingHugepages(
+                  kHalf, PageReleaseReason::kSoftLimitExceeded),
+              kHalf);
+  }
+  FakeForwarder::AdvanceClock(absl::Minutes(11));
+
+  AllocationState cold_burst = cold_allocator.New(kQuarter, kSparseInfo);
+  ASSERT_EQ(HugePageContaining(cold_burst.r.p), hp_cold_partial);
+  FakeForwarder::AdvanceClock(absl::Seconds(2));
+  cold_delete(cold_burst);
+  cold_delete(cold_temp_regular);
+
+  // Held at t = 15s (< 60s cold_long_interval), released at t = 65s.
+  FakeForwarder::AdvanceClock(absl::Seconds(13));
+  EXPECT_EQ(cold_release(), Length(0));
+  FakeForwarder::AdvanceClock(absl::Seconds(50));
+  EXPECT_EQ(cold_release(), kQuarter + kHalf);
+  cold_delete(cold_keep_partial);
+  cold_delete(cold_keep_regular);
+}
+
 TEST(HugePageAwareAllocatorDeathTest, DoubleFreeReportsError) {
   FakeHugePageAwareAllocator allocator({.tag = MemoryTag::kNormal});
   constexpr SpanAllocInfo kSpanInfo = {

@@ -325,6 +325,12 @@ class SubreleaseStatsTracker {
     return CalculateDemandPeak(last_skip_subrelease_intervals_.peak_interval);
   }
 
+  // Returns the peak demand over `peak_interval` without mutating
+  // `last_skip_subrelease_intervals_` or skipped subrelease telemetry.
+  [[nodiscard]] Length PeekDemandPeak(absl::Duration peak_interval) const {
+    return CalculateDemandPeak(peak_interval);
+  }
+
   // Calculates demand requirements for the skip subrelease: we do not
   // subrelease if the number of free pages are lower than (or equal to) the
   // demand computed by GetRecentDemand. The demand requirement is the sum of
@@ -471,7 +477,7 @@ class SubreleaseStatsTracker {
 
   // Gets the peak demand recorded in the time series over the last
   // <peak_interval>.
-  [[nodiscard]] Length CalculateDemandPeak(absl::Duration peak_interval) {
+  [[nodiscard]] Length CalculateDemandPeak(absl::Duration peak_interval) const {
     peak_interval =
         std::max(std::min(peak_interval, window_), absl::ZeroDuration());
     Length max_demand_pages;

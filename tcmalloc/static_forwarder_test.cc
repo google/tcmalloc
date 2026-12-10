@@ -34,6 +34,7 @@
 #include "tcmalloc/common.h"
 #include "tcmalloc/experiment.h"
 #include "tcmalloc/experiment_config.h"
+#include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/pagemap.h"
@@ -258,6 +259,8 @@ TEST(StaticForwarderTest, Parameters) {
             Parameters::release_stale_pages());
   EXPECT_EQ(ProdForwarder::subrelease_order_by_allocation_time(),
             Parameters::subrelease_order_by_allocation_time());
+  EXPECT_EQ(ProdForwarder::partial_alloc_short_skip_subrelease(),
+            Parameters::partial_alloc_short_skip_subrelease());
   EXPECT_EQ(ProdForwarder::subrelease_unbacked_hugepages(),
             Parameters::subrelease_unbacked_hugepages());
   EXPECT_EQ(ProdForwarder::track_broken_hugepages(),
@@ -326,6 +329,20 @@ TEST(StaticForwarderTest, Parameters) {
             SubreleaseOrderByAllocationTime::kDisabled);
   Parameters::set_subrelease_order_by_allocation_time(
       initial_order_by_alloc_time);
+
+  const PartialAllocShortSkipSubrelease initial_partial_skip =
+      Parameters::partial_alloc_short_skip_subrelease();
+  Parameters::set_partial_alloc_short_skip_subrelease(
+      PartialAllocShortSkipSubrelease::kEnabled);
+  EXPECT_TRUE(TCMalloc_Internal_GetPartialAllocShortSkipSubrelease());
+  EXPECT_EQ(ProdForwarder::partial_alloc_short_skip_subrelease(),
+            PartialAllocShortSkipSubrelease::kEnabled);
+  Parameters::set_partial_alloc_short_skip_subrelease(
+      PartialAllocShortSkipSubrelease::kDisabled);
+  EXPECT_FALSE(TCMalloc_Internal_GetPartialAllocShortSkipSubrelease());
+  EXPECT_EQ(ProdForwarder::partial_alloc_short_skip_subrelease(),
+            PartialAllocShortSkipSubrelease::kDisabled);
+  Parameters::set_partial_alloc_short_skip_subrelease(initial_partial_skip);
 }
 
 class StaticForwarderSpanTest : public testing::TestWithParam<size_t> {

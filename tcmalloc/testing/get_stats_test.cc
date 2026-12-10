@@ -34,6 +34,7 @@
 #include "absl/time/time.h"
 #include "tcmalloc/experiment.h"
 #include "tcmalloc/experiment_config.h"
+#include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/malloc_extension.h"
 #include "tcmalloc/parameters.h"
@@ -45,6 +46,7 @@ namespace {
 
 using tcmalloc_internal::MadviseSampledAllocations;
 using tcmalloc_internal::Parameters;
+using tcmalloc_internal::PartialAllocShortSkipSubrelease;
 using tcmalloc_internal::ReobserveHugepageBacked;
 using ::testing::AnyOf;
 using ::testing::ContainsRegex;
@@ -186,6 +188,9 @@ TEST_F(GetStatsTest, Pbtxt) {
                        "tcmalloc_filler_prefer_released_over_donated: ",
                        Parameters::filler_prefer_released_over_donated())));
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
+                       "tcmalloc_partial_alloc_short_skip_subrelease: ",
+                       Parameters::partial_alloc_short_skip_subrelease())));
+  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
                        "tcmalloc_min_free_bytes_to_break_dense_hugepage: ",
                        Parameters::min_free_bytes_to_break_dense_hugepage())));
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
@@ -276,6 +281,8 @@ TEST_F(GetStatsTest, Parameters) {
       Parameters::subrelease_order_by_allocation_time() ==
       tcmalloc_internal::SubreleaseOrderByAllocationTime::kEnabled;
   Parameters::set_subrelease_order_by_allocation_time(false);
+  ScopedPartialAllocShortSkipSubrelease partial_alloc_short_skip_subrelease(
+      false);
   const size_t old_min_free_bytes_to_break_dense_hugepage =
       Parameters::min_free_bytes_to_break_dense_hugepage();
   Parameters::set_min_free_bytes_to_break_dense_hugepage(0);
@@ -380,6 +387,10 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         buf,
         HasSubstr(
+            R"(PARAMETER tcmalloc_partial_alloc_short_skip_subrelease 0)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
             R"(PARAMETER tcmalloc_min_free_bytes_to_break_dense_hugepage 0)"));
     EXPECT_THAT(
         buf,
@@ -410,6 +421,9 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_subrelease_order_by_allocation_time: false)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_partial_alloc_short_skip_subrelease: false)"));
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_min_free_bytes_to_break_dense_hugepage: 0)"));
@@ -482,6 +496,8 @@ TEST_F(GetStatsTest, Parameters) {
   Parameters::set_prefer_backed_filler_pages(true);
   Parameters::set_filler_prefer_released_over_donated(true);
   Parameters::set_subrelease_order_by_allocation_time(true);
+  Parameters::set_partial_alloc_short_skip_subrelease(
+      PartialAllocShortSkipSubrelease::kEnabled);
   Parameters::set_min_free_bytes_to_break_dense_hugepage(131072);
   Parameters::set_min_free_bytes_to_break_sparse_hugepage(65536);
   Parameters::set_reobserve_hugepage_backed(ReobserveHugepageBacked::kEnabled);
@@ -550,6 +566,10 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         buf,
         HasSubstr(
+            R"(PARAMETER tcmalloc_partial_alloc_short_skip_subrelease 1)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
             R"(PARAMETER tcmalloc_min_free_bytes_to_break_dense_hugepage 131072)"));
     EXPECT_THAT(
         buf,
@@ -601,6 +621,9 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_subrelease_order_by_allocation_time: true)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_partial_alloc_short_skip_subrelease: true)"));
     EXPECT_THAT(
         pbtxt,
         HasSubstr(

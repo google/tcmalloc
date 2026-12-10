@@ -158,6 +158,29 @@ enum class ReleasePartialAllocPages : bool {
   kEnabled = true,
 };
 
+// Controls whether HugePageFiller::ReleasePages bounds Pass 1 subrelease from
+// partially released hugepages using only the short-interval demand peak
+// (min(short_interval, long_interval)) rather than the full combined demand
+// window (which continues to protect unbroken hugepages). Only applies on
+// normal partitions when release_partial_alloc_pages is enabled and both
+// short_interval and long_interval are positive.
+enum class PartialAllocShortSkipSubrelease : bool {
+  kDisabled = false,
+  kEnabled = true,
+};
+
+template <typename Sink>
+inline void AbslStringify(Sink& sink, PartialAllocShortSkipSubrelease v) {
+  switch (v) {
+    case PartialAllocShortSkipSubrelease::kDisabled:
+      sink.Append("false");
+      return;
+    case PartialAllocShortSkipSubrelease::kEnabled:
+      sink.Append("true");
+      return;
+  }
+}
+
 enum class HugeRegionAdaptiveRelease : bool {
   kDisabled = false,
   kEnabled = true,

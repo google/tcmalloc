@@ -416,6 +416,31 @@ TEST_F(StatsTrackerTest, ZeroDemandNonEmptyReport) {
   EXPECT_EQ(tracker_.min_free_pages(absl::Minutes(1)).free_backed, Length(7));
 }
 
+TEST_F(StatsTrackerTest, PeekDemandPeakDoesNotMutateState) {
+  GenerateDemandPoint(Length(500), Length(100));
+  Advance(absl::Minutes(2));
+  GenerateDemandPoint(Length(200), Length(400));
+
+  EXPECT_EQ(tracker_.GetRecentDemand(absl::Minutes(1), absl::Minutes(4)),
+            Length(500));
+
+  const StatsTrackerType& const_tracker = tracker_;
+  EXPECT_EQ(const_tracker.PeekDemandPeak(absl::Minutes(1)), Length(200));
+  EXPECT_EQ(const_tracker.PeekDemandPeak(absl::Minutes(4)), Length(500));
+  EXPECT_EQ(const_tracker.PeekDemandPeak(-absl::Seconds(1)), Length(0));
+  EXPECT_EQ(const_tracker.PeekDemandPeak(kWindow + absl::Minutes(5)),
+            Length(500));
+
+  // PeekDemandPeak must leave last_skip_subrelease_intervals_ and skipped
+  // subrelease counters untouched.
+  EXPECT_EQ(const_tracker.total_skipped().count, 0);
+  EXPECT_EQ(const_tracker.total_skipped().pages, Length(0));
+  EXPECT_THAT(
+      PrintSummary(),
+      testing::HasSubstr(
+          "short-term (60s) fluctuations and long-term (240s) trends."));
+}
+
 }  // namespace
 }  // namespace tcmalloc_internal
 }  // namespace tcmalloc

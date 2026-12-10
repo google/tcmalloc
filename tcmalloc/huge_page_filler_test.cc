@@ -630,10 +630,10 @@ class FillerTest : public testing::Test {
                       MinFreePagesToBreak min_free_pages_to_break = {
                           .dense = Length(1), .sparse = Length(1)}) {
     PageHeapSpinLockHolder l;
-    return filler_.ReleasePages(desired, intervals,
-                                ReleasePartialAllocPages::kDisabled,
-                                /*hit_limit=*/false, min_free_pages_to_break,
-                                order_by_allocation_time_);
+    return filler_.ReleasePages(
+        desired, intervals, ReleasePartialAllocPages::kDisabled,
+        PartialAllocShortSkipSubrelease::kDisabled, /*hit_limit=*/false,
+        min_free_pages_to_break, order_by_allocation_time_);
   }
 
   Length ReleasePartialPages(Length desired,
@@ -643,6 +643,7 @@ class FillerTest : public testing::Test {
     PageHeapSpinLockHolder l;
     return filler_.ReleasePages(desired, intervals,
                                 ReleasePartialAllocPages::kEnabled,
+                                partial_short_skip_subrelease_,
                                 /*hit_limit=*/false, min_free_pages_to_break,
                                 order_by_allocation_time_);
   }
@@ -653,6 +654,7 @@ class FillerTest : public testing::Test {
     PageHeapSpinLockHolder l;
     return filler_.ReleasePages(
         desired, SkipSubreleaseIntervals{}, ReleasePartialAllocPages::kDisabled,
+        PartialAllocShortSkipSubrelease::kDisabled,
         /*hit_limit=*/true, min_free_pages_to_break, order_by_allocation_time_);
   }
 
@@ -664,6 +666,8 @@ class FillerTest : public testing::Test {
       ReobserveHugepageBacked::kEnabled;
   SubreleaseOrderByAllocationTime order_by_allocation_time_ =
       SubreleaseOrderByAllocationTime::kDisabled;
+  PartialAllocShortSkipSubrelease partial_short_skip_subrelease_ =
+      PartialAllocShortSkipSubrelease::kDisabled;
 
   void TreatHugepageTrackers(
       EnableCollapse enable_collapse,
@@ -2199,7 +2203,8 @@ TEST_F(FillerTest, CollapseDuringRelease) {
   pageheap_lock.lock();
   const Length released = filler_.ReleasePages(
       2 * kPagesPerHugePage, SkipSubreleaseIntervals{},
-      ReleasePartialAllocPages::kDisabled, /*hit_limit=*/false,
+      ReleasePartialAllocPages::kDisabled,
+      PartialAllocShortSkipSubrelease::kDisabled, /*hit_limit=*/false,
       MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)},
       order_by_allocation_time_);
   pageheap_lock.unlock();
@@ -9970,6 +9975,281 @@ TEST_F(FillerTest, SubreleaseOrderByAllocationTime) {
     EXPECT_EQ(ReleasePages(lower_band_used + upper_sparse_used),
               lower_band_used + upper_sparse_used);
   }
+}
+
+TEST_F(FillerTest, PartialAllocShortSkipSubrelease) {
+  randomize_density_ = false;
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  constexpr Length kHalf = kPagesPerHugePage / 2;
+  constexpr Length kQuarter = kPagesPerHugePage / 4;
+  ASSERT_GE(kQuarter, Length(2));
+  constexpr SkipSubreleaseIntervals kIntervals = {
+      .short_interval = absl::Seconds(10),
+      .long_interval = absl::Seconds(60),
+  };
+
+  auto expect_skipped = [&](int64_t count, Length pages,
+                            int64_t correct_count = 0,
+                            Length correct_pages = Length(0)) {
+    FakePageFlags pageflags;
+    const std::string pbtxt = PrintToString(1 << 20, [&](PbtxtRegion& region) {
+      PageHeapSpinLockHolder l;
+      filler_.PrintInPbtxt(region, pageflags);
+    });
+    EXPECT_THAT(pbtxt, testing::HasSubstr(
+                           " skipped_subrelease_short_interval_ms: 10000 "));
+    EXPECT_THAT(pbtxt, testing::HasSubstr(
+                           " skipped_subrelease_long_interval_ms: 60000 "));
+    EXPECT_THAT(pbtxt, testing::HasSubstr(absl::StrCat(
+                           " skipped_subrelease_count: ", count, " ")));
+    EXPECT_THAT(pbtxt,
+                testing::HasSubstr(absl::StrCat(
+                    " skipped_subrelease_pages: ", pages.raw_num(), " ")));
+    EXPECT_THAT(
+        pbtxt,
+        testing::HasSubstr(absl::StrCat(
+            " correctly_skipped_subrelease_count: ", correct_count, " ")));
+    EXPECT_THAT(pbtxt, testing::HasSubstr(
+                           absl::StrCat(" correctly_skipped_subrelease_pages: ",
+                                        correct_pages.raw_num(), " ")));
+  };
+
+  // Two distinct hugepages: unback kHalf on `pt_partial`, keep `pt_regular`
+  // unbroken.
+  std::vector<PAlloc> keep_partial =
+      AllocateVectorWithSpanAllocInfo(kHalf, kSparseInfo);
+  std::vector<PAlloc> init_rel =
+      AllocateVectorWithSpanAllocInfo(kHalf, kSparseInfo);
+  PageTracker* pt_partial = keep_partial.front().pt;
+  ASSERT_EQ(init_rel.front().pt, pt_partial);
+
+  std::vector<PAlloc> keep_regular =
+      AllocateVectorWithSpanAllocInfo(kHalf, kSparseInfo);
+  std::vector<PAlloc> temp_regular =
+      AllocateVectorWithSpanAllocInfo(kHalf, kSparseInfo);
+  PageTracker* pt_regular = keep_regular.front().pt;
+  ASSERT_NE(pt_regular, pt_partial);
+  ASSERT_EQ(temp_regular.front().pt, pt_regular);
+
+  EXPECT_FALSE(DeleteVector(init_rel));
+  ASSERT_EQ(HardReleasePages(kHalf), kHalf);
+  ASSERT_FALSE(pt_partial->unbroken());
+  ASSERT_EQ(pt_partial->released_pages(), kHalf);
+  ASSERT_TRUE(pt_regular->unbroken());
+
+  FakeClock::Advance(absl::Minutes(11));
+
+  // Spike to 7 * kQuarter at t = 0s, drop to kPagesPerHugePage at t = 2s.
+  // Baseline used_pages() > epoch swing so a broken {short=10s, long=0s} check
+  // would release `pt_partial` inside the 10s guard.
+  PAlloc burst = AllocateWithSpanAllocInfo(kQuarter, kSparseInfo);
+  ASSERT_EQ(burst.pt, pt_partial);
+  ASSERT_TRUE(burst.from_released);
+  EXPECT_EQ(filler_.used_pages(), 7 * kQuarter);
+
+  FakeClock::Advance(absl::Seconds(2));
+  EXPECT_FALSE(Delete(burst));
+  EXPECT_FALSE(DeleteVector(temp_regular));
+  ASSERT_EQ(filler_.FreePagesInPartialAllocs(), kQuarter);
+  ASSERT_EQ(filler_.free_pages(), kQuarter + kHalf);
+
+  // 1. t = 5s (< 10s): both PARTIAL and REGULAR remain protected.
+  FakeClock::Advance(absl::Seconds(3));
+  partial_short_skip_subrelease_ = PartialAllocShortSkipSubrelease::kEnabled;
+  EXPECT_EQ(ReleasePartialPages(10 * kPagesPerHugePage, kIntervals), Length(0));
+  EXPECT_EQ(filler_.FreePagesInPartialAllocs(), kQuarter);
+  EXPECT_TRUE(pt_regular->unbroken());
+  expect_skipped(/*count=*/1, kQuarter + kHalf);
+
+  // 2. t = 15s..16s (10s < t < 60s): disabled modes hold PARTIAL; enabled mode
+  // (in a separate 1s epoch for its own 6 * kQuarter retained level) drains
+  // PARTIAL, leaves REGULAR unbroken, and records only kHalf skipped once.
+  FakeClock::Advance(absl::Seconds(10));
+  partial_short_skip_subrelease_ = PartialAllocShortSkipSubrelease::kDisabled;
+  EXPECT_EQ(ReleasePartialPages(10 * kPagesPerHugePage, kIntervals), Length(0));
+  expect_skipped(/*count=*/2, 2 * (kQuarter + kHalf));
+
+  {
+    PageHeapSpinLockHolder l;
+    EXPECT_EQ(filler_.ReleasePages(
+                  10 * kPagesPerHugePage, kIntervals,
+                  ReleasePartialAllocPages::kDisabled,
+                  PartialAllocShortSkipSubrelease::kEnabled,
+                  /*hit_limit=*/false,
+                  MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)},
+                  order_by_allocation_time_),
+              Length(0));
+  }
+  expect_skipped(/*count=*/3, 3 * (kQuarter + kHalf));
+
+  FakeClock::Advance(absl::Seconds(1));
+  partial_short_skip_subrelease_ = PartialAllocShortSkipSubrelease::kEnabled;
+  EXPECT_EQ(ReleasePartialPages(10 * kPagesPerHugePage, kIntervals), kQuarter);
+  EXPECT_EQ(filler_.FreePagesInPartialAllocs(), Length(0));
+  EXPECT_EQ(pt_partial->released_pages(), kHalf);
+  EXPECT_TRUE(pt_regular->unbroken());
+  EXPECT_EQ(pt_regular->released_pages(), Length(0));
+
+  const SubreleaseStats subrelease = filler_.subrelease_stats();
+  EXPECT_EQ(subrelease.num_pages_subreleased, kQuarter);
+  EXPECT_EQ(subrelease.num_partial_alloc_pages_subreleased, kQuarter);
+  EXPECT_EQ(subrelease.num_hugepages_broken, NHugePages(0));
+  const Length total_skipped_pages = 3 * (kQuarter + kHalf) + kHalf;
+  expect_skipped(/*count=*/4, total_skipped_pages);
+
+  // Rebounding to 6 * kQuarter (below the 7 * kQuarter peak) confirms the
+  // skipped REGULAR pages against the post-Pass-1 retained footprint.
+  FakeClock::Advance(absl::Seconds(2));
+  std::vector<PAlloc> rebound_regular =
+      AllocateVectorWithSpanAllocInfo(kHalf, kSparseInfo);
+  ASSERT_EQ(rebound_regular.front().pt, pt_regular);
+  EXPECT_EQ(filler_.used_pages(), kPagesPerHugePage + kHalf);
+  FakeClock::Advance(absl::Seconds(1));
+  EXPECT_FALSE(DeleteVector(rebound_regular));
+  expect_skipped(/*count=*/4, total_skipped_pages, /*correct_count=*/1, kHalf);
+
+  // 3. After > 60s, REGULAR releases without skipping (regular_desired ==
+  // desired).
+  FakeClock::Advance(absl::Seconds(65));
+  EXPECT_EQ(ReleasePartialPages(kHalf, kIntervals), kHalf);
+  EXPECT_FALSE(pt_regular->unbroken());
+  EXPECT_EQ(pt_regular->released_pages(), kHalf);
+  expect_skipped(/*count=*/4, total_skipped_pages, /*correct_count=*/1, kHalf);
+
+  // 4. Interval edge cases: short=0, peak_interval mode, and short > long.
+  FakeClock::Advance(absl::Minutes(11));
+  PAlloc burst2 = AllocateWithSpanAllocInfo(kQuarter, kSparseInfo);
+  FakeClock::Advance(absl::Seconds(2));
+  EXPECT_FALSE(Delete(burst2));
+  ASSERT_EQ(filler_.FreePagesInPartialAllocs(), kQuarter);
+  FakeClock::Advance(absl::Seconds(13));
+  EXPECT_EQ(ReleasePartialPages(
+                10 * kPagesPerHugePage,
+                SkipSubreleaseIntervals{.short_interval = absl::ZeroDuration(),
+                                        .long_interval = absl::Seconds(60)}),
+            Length(0));
+  EXPECT_EQ(ReleasePartialPages(
+                10 * kPagesPerHugePage,
+                SkipSubreleaseIntervals{.peak_interval = absl::Seconds(60),
+                                        .short_interval = absl::Seconds(10)}),
+            Length(0));
+  EXPECT_EQ(ReleasePartialPages(
+                10 * kPagesPerHugePage,
+                SkipSubreleaseIntervals{.short_interval = absl::Seconds(120),
+                                        .long_interval = absl::Seconds(60)}),
+            Length(0));
+  FakeClock::Advance(absl::Seconds(50));
+  EXPECT_EQ(ReleasePartialPages(
+                10 * kPagesPerHugePage,
+                SkipSubreleaseIntervals{.short_interval = absl::Seconds(120),
+                                        .long_interval = absl::Seconds(60)}),
+            kQuarter);
+  EXPECT_EQ(filler_.FreePagesInPartialAllocs(), Length(0));
+
+  EXPECT_TRUE(DeleteVector(keep_partial));
+  EXPECT_TRUE(DeleteVector(keep_regular));
+  EXPECT_EQ(ReleasePages(2 * kHalf), 2 * kHalf);
+}
+
+TEST_F(FillerTest,
+       PartialAllocShortSkipSubreleaseSkipsCollapsedDuringLockDrop) {
+  randomize_density_ = false;
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  constexpr Length kHalf = kPagesPerHugePage / 2;
+  constexpr Length kQuarter = kPagesPerHugePage / 4;
+  ASSERT_GE(kQuarter, Length(2));
+  constexpr SkipSubreleaseIntervals kIntervals = {
+      .short_interval = absl::Seconds(10),
+      .long_interval = absl::Seconds(60),
+  };
+
+  // Two distinct PARTIAL hugepages: `pt_first` has fewer used pages (kQuarter)
+  // so CompareForSubrelease selects it ahead of `pt_second` (kHalf used).
+  std::vector<PAlloc> keep_first =
+      AllocateVectorWithSpanAllocInfo(kQuarter, kSparseInfo);
+  std::vector<PAlloc> rel_first = AllocateVectorWithSpanAllocInfo(
+      kPagesPerHugePage - kQuarter, kSparseInfo);
+  PageTracker* pt_first = keep_first.front().pt;
+  ASSERT_EQ(rel_first.front().pt, pt_first);
+
+  std::vector<PAlloc> keep_second =
+      AllocateVectorWithSpanAllocInfo(kHalf, kSparseInfo);
+  std::vector<PAlloc> rel_second =
+      AllocateVectorWithSpanAllocInfo(kHalf, kSparseInfo);
+  PageTracker* pt_second = keep_second.front().pt;
+  ASSERT_NE(pt_second, pt_first);
+  ASSERT_EQ(rel_second.front().pt, pt_second);
+
+  EXPECT_FALSE(DeleteVector(rel_first));
+  EXPECT_FALSE(DeleteVector(rel_second));
+  ASSERT_EQ(HardReleasePages(2 * kPagesPerHugePage),
+            kPagesPerHugePage - kQuarter + kHalf);
+  ASSERT_FALSE(pt_first->unbroken());
+  ASSERT_FALSE(pt_second->unbroken());
+
+  FakeClock::Advance(absl::Minutes(11));
+
+  // kHalf + 1 only fits on `pt_first`, leaving < kQuarter free so `kQuarter`
+  // lands on `pt_second`.
+  const Length kFirstBurst = kHalf + Length(1);
+  PAlloc burst_first = AllocateWithSpanAllocInfo(kFirstBurst, kSparseInfo);
+  ASSERT_EQ(burst_first.pt, pt_first);
+  PAlloc burst_second = AllocateWithSpanAllocInfo(kQuarter, kSparseInfo);
+  ASSERT_EQ(burst_second.pt, pt_second);
+
+  FakeClock::Advance(absl::Seconds(2));
+  EXPECT_FALSE(Delete(burst_first));
+  EXPECT_FALSE(Delete(burst_second));
+  ASSERT_EQ(filler_.FreePagesInPartialAllocs(), kFirstBurst + kQuarter);
+
+  // At t = 15s, collapse `pt_second` back onto `regular_alloc_` while
+  // `pageheap_lock` is dropped for `pt_first`; Pass 1 must skip `pt_second`.
+  FakeClock::Advance(absl::Seconds(13));
+  int unback_calls = 0;
+  blocking_unback_without_lock_.unlocked_hook_ = [&](Range r) {
+    if (unback_calls++ > 0) {
+      return;
+    }
+    EXPECT_EQ(HugePageContaining(r.p), pt_first->location());
+    EXPECT_TRUE(pt_first->BeingReleased());
+    const MemoryModifyStatus status =
+        filler_.Collapse(pt_second, PreserveDonatedOnCollapse::kDisabled,
+                         CollapseReleasedHugePages::kEnabled);
+    EXPECT_TRUE(status.success);
+    EXPECT_TRUE(pt_second->unbroken());
+    EXPECT_FALSE(pt_second->released());
+  };
+
+  // Lock pageheap_lock directly (without PageHeapSpinLockHolder's
+  // AllocationGuard) so MockCollapse can allocate inside unlocked_hook_.
+  pageheap_lock.lock();
+  const Length released = filler_.ReleasePages(
+      10 * kPagesPerHugePage, kIntervals, ReleasePartialAllocPages::kEnabled,
+      PartialAllocShortSkipSubrelease::kEnabled, /*hit_limit=*/false,
+      MinFreePagesToBreak{.dense = kPagesPerHugePage,
+                          .sparse = kPagesPerHugePage},
+      order_by_allocation_time_);
+  pageheap_lock.unlock();
+  blocking_unback_without_lock_.unlocked_hook_ = nullptr;
+
+  EXPECT_EQ(unback_calls, 1);
+  EXPECT_EQ(released, kFirstBurst);
+  EXPECT_TRUE(pt_second->unbroken());
+  EXPECT_EQ(pt_second->released_pages(), Length(0));
+  EXPECT_EQ(filler_.subrelease_stats().num_hugepages_broken, NHugePages(0));
+  EXPECT_EQ(filler_.subrelease_stats().num_partial_alloc_pages_subreleased,
+            kFirstBurst);
+  CheckStats();
+
+  EXPECT_TRUE(DeleteVector(keep_first));
+  EXPECT_TRUE(DeleteVector(keep_second));
+  EXPECT_EQ(ReleasePages(kPagesPerHugePage), kQuarter);
 }
 }  // namespace
 }  // namespace tcmalloc_internal
