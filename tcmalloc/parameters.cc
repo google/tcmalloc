@@ -169,12 +169,6 @@ void Parameters::InitializeFromExperiments() {
   }
 
   if (IsExperimentActive(
-          Experiment::TCMALLOC_SONIC_COLLAPSE_RELEASED_HUGEPAGES)) {
-    collapse_released_hugepages_.store(CollapseReleasedHugePages::kEnabled,
-                                       std::memory_order_relaxed);
-  }
-
-  if (IsExperimentActive(
           Experiment::TCMALLOC_SONIC_PREFER_BACKED_FILLER_PAGES)) {
     prefer_backed_filler_pages_.store(PreferBackedPages::kEnabled,
                                       std::memory_order_relaxed);
@@ -335,7 +329,7 @@ ABSL_CONST_INIT std::atomic<int64_t> Parameters::profile_sampling_interval_(
 
 ABSL_CONST_INIT std::atomic<CollapseReleasedHugePages>
     Parameters::collapse_released_hugepages_(
-        CollapseReleasedHugePages::kDisabled);
+        CollapseReleasedHugePages::kEnabled);
 
 // TODO: b/134694141 - Remove this opt out.
 ABSL_CONST_INIT std::atomic<bool> Parameters::back_small_allocations_(false);
