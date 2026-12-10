@@ -121,9 +121,9 @@ static_assert(sizeof(void*) == 8);
 #if TCMALLOC_PAGE_SHIFT == 12
 inline constexpr size_t kPageShift = 12;
 #if defined(__cpp_aligned_new) && __STDCPP_DEFAULT_NEW_ALIGNMENT__ <= 8
-inline constexpr size_t kNumBaseClasses = 80;
+inline constexpr size_t kNumBaseClasses = 85;
 #else
-inline constexpr size_t kNumBaseClasses = 68;
+inline constexpr size_t kNumBaseClasses = 79;
 #endif
 inline constexpr bool kHasColdClasses = false;
 inline constexpr size_t kMaxSize = 8 << 10;
