@@ -174,6 +174,7 @@ cc_library(
     visibility = ["//tcmalloc:__subpackages__"],
     deps = [
         ":config",
+        ":logging",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/time",
     ],

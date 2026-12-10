@@ -26,6 +26,7 @@
 #include "absl/strings/string_view.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
+#include "tcmalloc/internal/clock.h"
 #include "tcmalloc/internal/numa.h"
 #include "tcmalloc/internal/percpu_tcmalloc.h"
 #include "tcmalloc/mock_central_freelist.h"
@@ -79,6 +80,7 @@ class DumpForwarder {
   CapacityControlMode capacity_pi() const {
     return CapacityControlMode::kClassic;
   }
+  [[nodiscard]] static Clock clock() { return Clock{}; }
 
  private:
   NumaTopology<kNumaPartitions, kNumBaseClasses> numa_topology_;

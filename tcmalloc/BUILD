@@ -2041,6 +2041,7 @@ cc_binary(
         ":common_8k_pages",
         ":mock_central_freelist",
         ":mock_transfer_cache",
+        "//tcmalloc/internal:clock",
         "//tcmalloc/internal:numa",
         "//tcmalloc/internal:percpu_tcmalloc",
         "@com_google_absl//absl/strings:string_view",

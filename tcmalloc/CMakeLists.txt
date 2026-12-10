@@ -2346,6 +2346,7 @@ tcmalloc_cc_binary(
   DEPS
     "absl::string_view"
     "tcmalloc::common_8k_pages"
+    "tcmalloc::internal_clock"
     "tcmalloc::internal_numa"
     "tcmalloc::internal_percpu_tcmalloc"
     "tcmalloc::mock_central_freelist"

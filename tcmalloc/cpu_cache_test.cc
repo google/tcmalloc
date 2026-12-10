@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -656,13 +657,34 @@ TEST(CpuCacheTest, ResizeMaxCapacityTest) {
   }
 }
 
+// Temporarily disable FE_INEXACT while we are running operations that are
+// actually allowed to use floats (test-only code, or things that would normally
+// be run from the background thread, where we control the floating-point
+// environment).
+class ScopedDisableFPExceptions {
+ public:
+  ScopedDisableFPExceptions() {
+    std::fegetenv(&saved_fenv_);
+    fedisableexcept(FE_INEXACT);
+  }
+  ~ScopedDisableFPExceptions() { std::fesetenv(&saved_fenv_); }
+
+ private:
+  std::fenv_t saved_fenv_;
+};
+
 static void InduceOverflowsPI(
     int cpu, size_t size_class, bool overflow, CpuCache& cache,
     absl::FunctionRef<double(int)> overflows_for_capacity) {
-  int capacity = cache.GetCapacityOfSizeClass(cpu, size_class);
-  double overflows = overflows_for_capacity(capacity);
-  if (std::isnan(overflows) || overflows < 0.0) overflows = 0.0;
-  for (int j = 0; j < std::lrint(overflows * 2.0); ++j) {
+  int overflows_int;
+  {
+    ScopedDisableFPExceptions fpe;
+    int capacity = cache.GetCapacityOfSizeClass(cpu, size_class);
+    double overflows = overflows_for_capacity(capacity);
+    if (std::isnan(overflows) || overflows < 0.0) overflows = 0.0;
+    overflows_int = std::lrint(overflows * 2.0);
+  }
+  for (int j = 0; j < overflows_int; ++j) {
     (void)CpuCachePeer::UpdateCapacityPI(cache, cpu, size_class, overflow);
   }
 }
@@ -673,13 +695,16 @@ static void InduceOverflowsPI(
 //
 // This is mostly qualitative and not quantitative; we do not attempt
 // to rigorously verify properties such as bandwidth, stability etc..
-static void RunPICapacityTest(bool overflow) {
-  FakeClock::ResetClock();
-  FakeClock::Advance(absl::Milliseconds(10));
-
+static void RunPICapacityTest(bool overflow, bool run_explicit_resize) {
   CpuCache cache;
-  cache.Init();
-  cache.forwarder().capacity_pi_ = tcmalloc_internal::CapacityControlMode::kPI;
+  {
+    ScopedDisableFPExceptions fpe;
+    FakeClock::ResetClock();
+    FakeClock::Advance(absl::Milliseconds(10));
+    cache.Init();
+    cache.forwarder().capacity_pi_ =
+        tcmalloc_internal::CapacityControlMode::kPI;
+  }
 
   // We set up two size classes with very different behavior:
   //
@@ -705,7 +730,10 @@ static void RunPICapacityTest(bool overflow) {
   ASSERT_TRUE(size_map.Init(classes));
   cache.forwarder().size_map_ = size_map;
   cache.forwarder().clock_ = FakeClock::GetClock();
-  cache.Activate();
+  {
+    ScopedDisableFPExceptions fpe;
+    cache.Activate();
+  }
 
   // Temporarily fake being on the given CPU.
   constexpr int kCpuId = 0;
@@ -716,7 +744,10 @@ static void RunPICapacityTest(bool overflow) {
   cache.Deallocate(ptr, kSmallClass);
 
   std::array<float, kNumClasses> max_uncapped_desire{0.0f};
-  CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
+  {
+    ScopedDisableFPExceptions fpe;
+    CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
+  }
 
   for (int i = 0; i < 100; ++i) {
     // We should not have much over- and undershoot in this case; only the step
@@ -746,27 +777,34 @@ static void RunPICapacityTest(bool overflow) {
           return 300.0 * std::sqrt(1 - (capacity * 0.01) * (capacity * 0.01));
         });
 
-    FakeClock::Advance(absl::Seconds(2));
-    if (!overflow) {
-      CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
+    {
+      ScopedDisableFPExceptions fpe;
+      FakeClock::Advance(absl::Seconds(2));
+      if (run_explicit_resize) {
+        CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId,
+                                             max_uncapped_desire);
+      }
     }
   }
 
-  if (overflow) {
-    // This overshoots a bit to begin with, and since we never shrink
-    // with overflows only, it will get stuck there.
-    EXPECT_NEAR(120, cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 3.0);
-  } else {
-    EXPECT_NEAR(100, cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 3.0);
-  }
-  EXPECT_NEAR(50, cache.GetCapacityOfSizeClass(kCpuId, kLargeClass), 5.0);
-  EXPECT_NEAR(52, cache.GetCapacityOfSizeClass(kCpuId, kVeryLargeClass), 3.0);
+  {
+    ScopedDisableFPExceptions fpe;
+    if (overflow && !run_explicit_resize) {
+      // This overshoots a bit to begin with, and since we never shrink
+      // with overflows only, it will get stuck there.
+      EXPECT_NEAR(120, cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 3.0);
+    } else {
+      EXPECT_NEAR(100, cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 3.0);
+    }
+    EXPECT_NEAR(50, cache.GetCapacityOfSizeClass(kCpuId, kLargeClass), 5.0);
+    EXPECT_NEAR(52, cache.GetCapacityOfSizeClass(kCpuId, kVeryLargeClass), 3.0);
 
-  // Now stop activity in all size classes; the capacity should go down to
-  // the minimum batch size, although very slowly for some.
-  for (int i = 0; i < 200; ++i) {
-    FakeClock::Advance(absl::Seconds(2));
-    CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
+    // Now stop activity in all size classes; the capacity should go down to
+    // the minimum batch size, although very slowly for some.
+    for (int i = 0; i < 200; ++i) {
+      FakeClock::Advance(absl::Seconds(2));
+      CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
+    }
   }
 
   // This should go down, but the zero rate is so close to the target
@@ -781,14 +819,25 @@ TEST(CpuCacheTest, ResizeCapacityPITest) {
   if (!subtle::percpu::IsFast()) {
     return;
   }
-  RunPICapacityTest(/*overflow=*/false);
+  RunPICapacityTest(/*overflow=*/false, /*run_explicit_resize=*/true);
 }
 
 TEST(CpuCacheTest, MaxCapacityGrowsEvenWithoutResizePITest) {
   if (!subtle::percpu::IsFast()) {
     return;
   }
-  RunPICapacityTest(/*overflow=*/true);
+  RunPICapacityTest(/*overflow=*/true, /*run_explicit_resize=*/false);
+}
+
+TEST(CpuCacheTest, ResizeCapacityUnderUnusualFloatingPointModes) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+  std::fenv_t saved_fenv;
+  std::fegetenv(&saved_fenv);
+  feenableexcept(FE_INEXACT);
+  RunPICapacityTest(/*overflow=*/true, /*run_explicit_resize=*/true);
+  std::fesetenv(&saved_fenv);
 }
 
 TEST(CpuCacheTest, ResizeMaxCapacityAndResizeSlabPI) {

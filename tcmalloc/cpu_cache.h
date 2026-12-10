@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cfenv>
 #include <cmath>
 #include <limits>
 #include <new>
@@ -1111,6 +1112,12 @@ class CpuCache {
 
   ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS Forwarder forwarder_;
 
+  // How often to (at most) check for out-of-schedule growth in the PI
+  // controller. 50 ms, in the unit of Cycles32 Elapsed() ticks. We precompute
+  // this so that we don't do any floating-point calculations in the non-growth
+  // case. Initialized by Activate().
+  uint32_t minimum_ticks_between_rate_checks_ = 0;
+
   DynamicSlabInfo dynamic_slab_info_{};
 
   // Pointers to allocations for slabs of each shift value for use in
@@ -1474,6 +1481,9 @@ inline void CpuCache<Forwarder>::Activate() {
     resize_ = resize;
   }
 
+  minimum_ticks_between_rate_checks_ =
+      Cycles32::AsShiftedCycles(absl::Milliseconds(50), forwarder_.clock());
+
   auto Alloc = [&](size_t size, std::align_val_t alignment) {
     return forwarder_.AllocCpuCache(size, alignment);
   };
@@ -1807,10 +1817,12 @@ inline void CpuCache<Forwarder>::PossiblyGrowCapacityOutOfSchedule(
   if (last_rate_check_raw == 0) {
     last_rate_check_raw = resize_[cpu].last_resize.raw();
   }
-  absl::Duration time_since_last_rate_check =
-      Cycles32(last_rate_check_raw).AsDuration(forwarder_.clock());
-  if (time_since_last_rate_check < absl::Milliseconds(50)) {
-    return;
+  if (last_rate_check_raw != 0) {
+    uint32_t ticks_since_last_rate_check =
+        Cycles32(last_rate_check_raw).Elapsed(forwarder_.clock().now());
+    if (ticks_since_last_rate_check < minimum_ticks_between_rate_checks_) {
+      return;
+    }
   }
 
   AllocationGuard enforce_no_alloc;
@@ -1833,6 +1845,19 @@ inline void CpuCache<Forwarder>::PossiblyGrowCapacityOutOfSchedule(
 
   resize_[cpu].pi_capacity[size_class].last_out_of_schedule_rate_check.Update(
       forwarder_.clock());
+
+#if defined(__GLIBC__) || defined(__LLVM_LIBC__) || defined(__BIONIC__)
+  // At this point, we are going to start doing floating-point operations.
+  // Since we run from the free() path, we inherit the caller's floating-point
+  // environment; we don't care particularly about the rounding modes etc.
+  // in use, but things that can raise exceptions on pretty arbitrary operations
+  // are too much for us to work around. Instead of trying to save and restore
+  // the environment, we simply exit out in these situations; they should be
+  // very rare.
+  if (fegetexcept() & (FE_INEXACT | FE_UNDERFLOW)) {
+    return;
+  }
+#endif
 
   size_t overflows = resize_[cpu].per_class[size_class].GetIntervalMisses(
       PerClassMissType::kOverflowsTotal, PerClassMissType::kOverflowsResize);

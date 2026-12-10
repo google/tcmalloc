@@ -172,6 +172,7 @@ tcmalloc_cc_library(
     "absl::base"
     "absl::time"
     "tcmalloc::internal_config"
+    "tcmalloc::internal_logging"
 )
 
 tcmalloc_cc_test(
