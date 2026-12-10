@@ -15,11 +15,9 @@
 #include "tcmalloc/transfer_cache.h"
 
 #include <fcntl.h>
-#include <string.h>
 
 #include <new>
 
-#include "absl/base/attributes.h"
 #include "absl/types/span.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/static_vars.h"
