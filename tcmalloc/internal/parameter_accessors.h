@@ -179,6 +179,10 @@ ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_SetFillerPreferReleasedOverDonated(
 TCMalloc_Internal_GetSubreleaseOrderByAllocationTime();
 ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_SetSubreleaseOrderByAllocationTime(
     bool v);
+[[nodiscard]] ABSL_ATTRIBUTE_WEAK bool
+TCMalloc_Internal_GetPartialAllocShortSkipSubrelease();
+ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_SetPartialAllocShortSkipSubrelease(
+    bool v);
 
 ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_GetSizeClasses(
     std::vector<tcmalloc::tcmalloc_internal::TracerSizeClassInfo>* absl_nonnull

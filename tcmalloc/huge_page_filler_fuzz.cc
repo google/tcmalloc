@@ -206,6 +206,7 @@ struct Release {
   uint16_t min_free_pages_to_break_dense = 1;
   uint16_t min_free_pages_to_break_sparse = 1;
   bool order_by_allocation_time = false;
+  bool partial_alloc_short_skip_subrelease = false;
 
   void Perform(State& state) const;
 
@@ -219,13 +220,15 @@ struct Release {
         ".long_interval=absl::Nanoseconds(%v), .desired_pages=%d, "
         ".release_partial_allocs=%v, .min_free_pages_to_break_dense=%d, "
         ".min_free_pages_to_break_sparse=%d, "
-        ".order_by_allocation_time=%v}",
+        ".order_by_allocation_time=%v, "
+        ".partial_alloc_short_skip_subrelease=%v}",
         r.hit_limit, r.use_peak_interval,
         absl::ToInt64Nanoseconds(r.peak_interval),
         absl::ToInt64Nanoseconds(r.short_interval),
         absl::ToInt64Nanoseconds(r.long_interval), r.desired_pages,
         r.release_partial_allocs, r.min_free_pages_to_break_dense,
-        r.min_free_pages_to_break_sparse, r.order_by_allocation_time);
+        r.min_free_pages_to_break_sparse, r.order_by_allocation_time,
+        r.partial_alloc_short_skip_subrelease);
   }
 };
 
@@ -930,6 +933,9 @@ void Release::Perform(State& state) const {
         desired, skip_subrelease_intervals,
         release_partial_allocs ? ReleasePartialAllocPages::kEnabled
                                : ReleasePartialAllocPages::kDisabled,
+        partial_alloc_short_skip_subrelease
+            ? PartialAllocShortSkipSubrelease::kEnabled
+            : PartialAllocShortSkipSubrelease::kDisabled,
         hit_limit,
         MinFreePagesToBreak{
             .dense = Length(std::clamp<size_t>(min_free_pages_to_break_dense, 1,
@@ -1025,6 +1031,7 @@ void MemoryLimitHitRelease::Perform(State& state) const {
     released = state.filler.ReleasePages(
         desired_len, SkipSubreleaseIntervals{},
         ReleasePartialAllocPages::kDisabled,
+        PartialAllocShortSkipSubrelease::kDisabled,
         /*hit_limit=*/true,
         MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)},
         order_by_allocation_time ? SubreleaseOrderByAllocationTime::kEnabled
@@ -1192,15 +1199,16 @@ fuzztest::Domain<Instruction> GetInstructionDomain(int depth) {
       fuzztest::Map(
           [](bool hl, bool upi, absl::Duration pi, absl::Duration si,
              absl::Duration li, uint16_t dp, bool rpa, uint16_t mfp_dense,
-             uint16_t mfp_sparse) {
-            return Instruction{
-                Release{hl, upi, pi, si, li, dp, rpa, mfp_dense, mfp_sparse}};
+             uint16_t mfp_sparse, bool partial_short_skip) {
+            return Instruction{Release{
+                hl, upi, pi, si, li, dp, rpa, mfp_dense, mfp_sparse,
+                /*order_by_allocation_time=*/false, partial_short_skip}};
           },
           fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<bool>(),
           NonNegativeDurationDomain(), NonNegativeDurationDomain(),
           NonNegativeDurationDomain(), fuzztest::Arbitrary<uint16_t>(),
           fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<uint16_t>(),
-          fuzztest::Arbitrary<uint16_t>()),
+          fuzztest::Arbitrary<uint16_t>(), fuzztest::Arbitrary<bool>()),
       fuzztest::Map(
           [](absl::Duration d) { return Instruction{AdvanceClock{d}}; },
           AnyDurationDomain()),
@@ -1689,7 +1697,8 @@ TEST(HugePageFillerTest, InstructionStringify) {
               ".long_interval=absl::Nanoseconds(3000000000), .desired_pages=4, "
               ".release_partial_allocs=true, .min_free_pages_to_break_dense=1, "
               ".min_free_pages_to_break_sparse=1, "
-              ".order_by_allocation_time=false}");
+              ".order_by_allocation_time=false, "
+              ".partial_alloc_short_skip_subrelease=false}");
   }
   {
     Instruction inst = GatherStats{.summary_only = true};

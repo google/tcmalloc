@@ -674,6 +674,19 @@ struct SetSubreleaseOrderByAllocationTime {
   }
 };
 
+struct SetPartialAllocShortSkipSubrelease {
+  bool value;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink,
+                            const SetPartialAllocShortSkipSubrelease& s) {
+    absl::Format(&sink, "SetPartialAllocShortSkipSubrelease{.value=%v}",
+                 s.value);
+  }
+};
+
 struct Instruction;
 
 template <typename Sink>
@@ -699,7 +712,7 @@ using ParamOp = std::variant<
     SetCollapseReleasedHugepages, SetMadvNoHugepageHugeRegions,
     SetReobserveHugepageBacked, UpdateBitmaps, SetUsageLimitPressure,
     SetMinFreePagesToBreakDenseHugepage, SetMinFreePagesToBreakSparseHugepage,
-    SetSubreleaseOrderByAllocationTime>;
+    SetSubreleaseOrderByAllocationTime, SetPartialAllocShortSkipSubrelease>;
 
 template <typename Sink>
 void AbslStringify(Sink& sink, const ParamOp& p) {
@@ -1417,6 +1430,12 @@ void SetSubreleaseOrderByAllocationTime::Perform(State& state) const {
             : SubreleaseOrderByAllocationTime::kDisabled);
 }
 
+void SetPartialAllocShortSkipSubrelease::Perform(State& state) const {
+  state.allocator.forwarder().partial_alloc_short_skip_subrelease.set(
+      value ? PartialAllocShortSkipSubrelease::kEnabled
+            : PartialAllocShortSkipSubrelease::kDisabled);
+}
+
 void UpdateBitmaps::Perform(State& state) const {
   if (hugepage_backed_set) {
     state.is_hugepage_backed = hugepage_backed_val;
@@ -1606,7 +1625,10 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
                 SetMinFreePagesToBreakSparseHugepage{.pages = pages}};
           },
           fuzztest::InRange<uint16_t>(
-              1, static_cast<uint16_t>(kPagesPerHugePage.raw_num()))));
+              1, static_cast<uint16_t>(kPagesPerHugePage.raw_num()))),
+      fuzztest::Map(
+          [](SetPartialAllocShortSkipSubrelease s) { return ChangeParam{s}; },
+          fuzztest::Arbitrary<SetPartialAllocShortSkipSubrelease>()));
 
   if (depth <= 0) {
     return fuzztest::OneOf(
@@ -2241,6 +2263,8 @@ TEST(HugePageAwareAllocatorTest, PrinterTest) {
             "SetMinFreePagesToBreakSparseHugepage{.pages=16}");
   EXPECT_EQ(absl::StrCat(SetSubreleaseOrderByAllocationTime{.value = true}),
             "SetSubreleaseOrderByAllocationTime{.value=true}");
+  EXPECT_EQ(absl::StrCat(SetPartialAllocShortSkipSubrelease{.value = true}),
+            "SetPartialAllocShortSkipSubrelease{.value=true}");
 }
 
 // Regression tests for the three lock-drop interleavings while collapsing a
