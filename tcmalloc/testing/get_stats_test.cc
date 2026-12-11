@@ -205,10 +205,6 @@ TEST_F(GetStatsTest, Pbtxt) {
                            ? "true"
                            : "false")));
 
-  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                       "tcmalloc_release_drained_slab_metadata: ",
-                       Parameters::release_drained_slab_metadata() ? "true"
-                                                                   : "false")));
   EXPECT_THAT(buf, HasSubstr("tcmalloc_reobserve_hugepage_backed: false"));
 
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
@@ -452,10 +448,6 @@ TEST_F(GetStatsTest, Parameters) {
                              : 0)));
     EXPECT_THAT(buf,
                 HasSubstr(R"(PARAMETER tcmalloc_reobserve_hugepage_backed 0)"));
-
-    EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                         "PARAMETER tcmalloc_release_drained_slab_metadata ",
-                         Parameters::release_drained_slab_metadata() ? 1 : 0)));
 
     EXPECT_THAT(buf, HasSubstr(absl::StrCat(
                          "PARAMETER tcmalloc_fix_max_capacity_bug ",
