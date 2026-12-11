@@ -194,6 +194,11 @@ class PageTracker : public TList<PageTracker>::Elem {
   // These statistics help us measure the fragmentation of a hugepage and
   // the desirability of allocating from this hugepage.
   [[nodiscard]] Length longest_free_range() const {
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+    if (ABSL_PREDICT_FALSE(has_dense_spans_)) {
+      return Length(tracker_.ComputeLongestFree());
+    }
+#endif
     return Length(tracker_.longest_free());
   }
   [[nodiscard]] size_t nallocs() const { return tracker_.allocs(); }
@@ -210,7 +215,11 @@ class PageTracker : public TList<PageTracker>::Elem {
     return std::max(alloctime_, last_page_allocation_time_);
   }
   [[nodiscard]] bool fully_freed() const {
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
     return longest_free_range() == kPagesPerHugePage;
+#else
+    return empty();
+#endif
   }
   [[nodiscard]] Length free_pages() const;
   [[nodiscard]] bool empty() const;
@@ -496,8 +505,31 @@ inline typename PageTracker::PageAllocation PageTracker::Get(
     Length n, SpanAllocInfo span_alloc_info, PreferBackedPages prefer_backed) {
   Length index;
   bool found_backed = false;
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  if (has_dense_spans_) {
+    // Dense hugepages only serve 1-page spans and are indexed by nallocs()
+    // rather than longest_free_range(), so avoid scanning the full bitmap.
+    TC_ASSERT_EQ(n, Length(1));
+    if (ABSL_PREDICT_FALSE(prefer_backed == PreferBackedPages::kEnabled &&
+                           released_count_ > 0)) {
+      const size_t pos =
+          (allocated_pages_bitmap() | released_by_page_).FindClear(0);
+      if (pos < kPagesPerHugePage.raw_num()) {
+        tracker_.Mark<LongestFreeMode::kLazy>(pos, 1);
+        index = Length(pos);
+        found_backed = true;
+      } else {
+        index = Length(tracker_.FindAndMark<LongestFreeMode::kLazy>(1));
+      }
+    } else {
+      index = Length(tracker_.FindAndMark<LongestFreeMode::kLazy>(1));
+    }
+  } else if (ABSL_PREDICT_FALSE(prefer_backed == PreferBackedPages::kEnabled &&
+                                released_count_ > 0)) {
+#else
   if (ABSL_PREDICT_FALSE(prefer_backed == PreferBackedPages::kEnabled &&
                          released_count_ > 0)) {
+#endif
     PageBitmap allocated_or_released =
         allocated_pages_bitmap() | released_by_page_;
     size_t best_pos = 0;
@@ -513,14 +545,15 @@ inline typename PageTracker::PageAllocation PageTracker::Get(
       idx = pos + len;
     }
     if (best_len != std::numeric_limits<size_t>::max()) {
-      tracker_.Mark(best_pos, n.raw_num());
+      tracker_.Mark<LongestFreeMode::kEager>(best_pos, n.raw_num());
       index = Length(best_pos);
       found_backed = true;
     } else {
-      index = Length(tracker_.FindAndMark(n.raw_num()));
+      index =
+          Length(tracker_.FindAndMark<LongestFreeMode::kEager>(n.raw_num()));
     }
   } else {
-    index = Length(tracker_.FindAndMark(n.raw_num()));
+    index = Length(tracker_.FindAndMark<LongestFreeMode::kEager>(n.raw_num()));
   }
   num_objects_ += span_alloc_info.objects_per_span;
 
@@ -586,7 +619,16 @@ inline PageTracker::HardwarePageResidencyInfo PageTracker::CountInfoInHugePage(
 
 inline void PageTracker::Put(Range r, SpanAllocInfo span_alloc_info) {
   Length index = r.p - location_.first_page();
-  tracker_.Unmark(index.raw_num(), r.n.raw_num());
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  if (has_dense_spans_) {
+    TC_ASSERT_EQ(r.n, Length(1));
+    tracker_.Unmark<LongestFreeMode::kLazy>(index.raw_num(), 1);
+  } else {
+    tracker_.Unmark<LongestFreeMode::kEager>(index.raw_num(), r.n.raw_num());
+  }
+#else
+  tracker_.Unmark<LongestFreeMode::kEager>(index.raw_num(), r.n.raw_num());
+#endif
   if (ABSL_PREDICT_FALSE(PinnedByTreatment(HugePageTreatmentType::kCollapse))) {
     freed_since_selected_ = true;
   }
