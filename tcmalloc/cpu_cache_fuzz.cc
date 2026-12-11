@@ -271,7 +271,6 @@ void AbslStringify(Sink& sink, ShardedBacking backing) {
 
 struct Config {
   bool dynamic_slab_enabled;
-  bool release_drained_slab_metadata;
   bool use_real_size_map;
   ShardedBacking sharded_backing;
   uint8_t cache_limit_index;
@@ -281,11 +280,10 @@ struct Config {
   friend void AbslStringify(Sink& sink, const Config& c) {
     absl::Format(&sink,
                  "Config{.dynamic_slab_enabled=%v, "
-                 ".release_drained_slab_metadata=%v, .use_real_size_map=%v, "
+                 ".use_real_size_map=%v, "
                  ".sharded_backing=%v, .cache_limit_index=%v, .capacity_pi=%v}",
-                 c.dynamic_slab_enabled, c.release_drained_slab_metadata,
-                 c.use_real_size_map, c.sharded_backing, c.cache_limit_index,
-                 c.capacity_pi);
+                 c.dynamic_slab_enabled, c.use_real_size_map, c.sharded_backing,
+                 c.cache_limit_index, c.capacity_pi);
   }
 };
 
@@ -297,8 +295,6 @@ class State {
     cache_.Init();
     FuzzForwarder& forwarder = cache_.forwarder();
     forwarder.dynamic_slab_enabled_ = config.dynamic_slab_enabled;
-    forwarder.release_drained_slab_metadata_ =
-        config.release_drained_slab_metadata;
     if (config.use_real_size_map || config.capacity_pi) {
       SizeMap size_map;
       TC_CHECK(size_map.Init(size_map.CurrentClasses().classes));
@@ -1000,7 +996,6 @@ TEST(CpuCacheFuzzTest, Smoke) {
     for (const bool capacity_pi : {false, true}) {
       FuzzCpuCache(
           Config{.dynamic_slab_enabled = dynamic_slab_enabled,
-                 .release_drained_slab_metadata = true,
                  .use_real_size_map = false,
                  .sharded_backing = ShardedBacking::kNone,
                  .cache_limit_index = 0,
@@ -1052,7 +1047,6 @@ TEST(CpuCacheFuzzTest, RealSizeMap) {
     GTEST_SKIP() << "rseq unavailable";
   }
   FuzzCpuCache(Config{.dynamic_slab_enabled = true,
-                      .release_drained_slab_metadata = false,
                       .use_real_size_map = true,
                       .sharded_backing = ShardedBacking::kNone,
                       .cache_limit_index = 4,
@@ -1073,7 +1067,6 @@ TEST(CpuCacheFuzzTest, ShardedBacking) {
        {ShardedBacking::kLargeClassesOnly, ShardedBacking::kGeneric}) {
     FuzzCpuCache(
         Config{.dynamic_slab_enabled = true,
-               .release_drained_slab_metadata = true,
                .use_real_size_map = false,
                .sharded_backing = sharded_backing,
                .cache_limit_index = 2,
@@ -1107,7 +1100,6 @@ TEST(CpuCacheFuzzTest, AllocateStringify) {
 FUZZ_TEST(CpuCacheFuzzTest, FuzzCpuCache)
     .WithDomains(fuzztest::StructOf<Config>(
                      fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<bool>(),
-                     fuzztest::Arbitrary<bool>(),
                      fuzztest::ElementOf({ShardedBacking::kNone,
                                           ShardedBacking::kLargeClassesOnly,
                                           ShardedBacking::kGeneric}),

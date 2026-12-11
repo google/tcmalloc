@@ -730,8 +730,6 @@ void DumpStats(Printer& out, int level) {
                    ? 1
                    : 0);
 
-    out.printf("PARAMETER tcmalloc_release_drained_slab_metadata %d\n",
-               Parameters::release_drained_slab_metadata());
     out.printf("PARAMETER tcmalloc_fix_max_capacity_bug %d\n",
                Parameters::fix_max_capacity_bug());
   }
@@ -1013,9 +1011,6 @@ void DumpStatsInPbtxt(Printer& out, int level) {
   region.PrintBool("tcmalloc_reobserve_hugepage_backed",
                    Parameters::reobserve_hugepage_backed() ==
                        ReobserveHugepageBacked::kEnabled);
-
-  region.PrintBool("tcmalloc_release_drained_slab_metadata",
-                   Parameters::release_drained_slab_metadata());
 
   region.PrintBool("tcmalloc_fix_max_capacity_bug",
                    Parameters::fix_max_capacity_bug());

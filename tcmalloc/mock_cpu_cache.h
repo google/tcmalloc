@@ -168,9 +168,8 @@ class CpuCachePeer {
     return bytes;
   }
 
-  // Releases the slab metadata of every drained CPU, as TryDrainingCaches does
-  // when release_drained_slab_metadata() is set, without requiring two idle
-  // drain intervals first.
+  // Releases the slab metadata of every drained CPU, as TryDrainingCaches does,
+  // without requiring two idle drain intervals first.
   template <typename CpuCache>
   static void ReleaseDrainedSlabMetadata(CpuCache& cpu_cache)
       ABSL_NO_THREAD_SAFETY_ANALYSIS {
@@ -438,10 +437,6 @@ class TestStaticForwarder : private Parameters {
     return false;
   }
 
-  bool release_drained_slab_metadata() const {
-    return release_drained_slab_metadata_;
-  }
-
   bool fix_max_capacity_bug() const { return fix_max_capacity_bug_; }
 
   [[nodiscard]] CapacityControlMode capacity_pi() const { return capacity_pi_; }
@@ -466,7 +461,6 @@ class TestStaticForwarder : private Parameters {
   double dynamic_slab_shrink_threshold_ = -1;
   DynamicSlab dynamic_slab_ = DynamicSlab::kNoop;
   std::optional<SizeMap> size_map_;
-  bool release_drained_slab_metadata_ = false;
   size_t active_partitions_ = 1u;
   bool fix_max_capacity_bug_ = true;
   CapacityControlMode capacity_pi_ = CapacityControlMode::kClassic;

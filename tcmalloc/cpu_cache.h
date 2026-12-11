@@ -2008,7 +2008,7 @@ inline void CpuCache<Forwarder>::TryDrainingCaches()
     resize_[cpu].drain_used_bytes.store(used_bytes, std::memory_order_relaxed);
   }
 
-  if (any_drained && forwarder_.release_drained_slab_metadata()) {
+  if (any_drained) {
     // Hold resize_lock_ so that the available <= capacity check below reads a
     // stable capacity: SetCacheLimit and StealFromOtherCache update available
     // and capacity in separate steps, holding only resize_lock_.
