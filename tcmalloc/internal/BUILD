@@ -1007,6 +1007,7 @@ cc_library(
         "//tcmalloc:experiment",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
+        "@do_not_use_for_gloop_visibility_only//gloop/base:percpu",
     ],
 )
 
