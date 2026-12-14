@@ -34,6 +34,7 @@
 #include "tcmalloc/huge_allocator.h"
 #include "tcmalloc/huge_cache.h"
 #include "tcmalloc/huge_page_filler.h"
+#include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/allocation_guard.h"
@@ -986,11 +987,16 @@ inline Length HugePageAwareAllocator<Forwarder>::ReleaseAtLeastNPages(
           IsSampledOrColdMemory(tag_)
               ? forwarder_.filler_skip_subrelease_cold_long_interval()
               : forwarder_.filler_skip_subrelease_long_interval();
+      const PartialAllocShortSkipSubrelease partial_short_skip_subrelease =
+          IsSampledOrColdMemory(tag_)
+              ? PartialAllocShortSkipSubrelease::kDisabled
+              : forwarder_.partial_alloc_short_skip_subrelease();
       released += filler_.ReleasePages(
           desired,
           SkipSubreleaseIntervals{.short_interval = short_interval,
                                   .long_interval = long_interval},
           forwarder_.release_partial_alloc_pages(),
+          partial_short_skip_subrelease,
           /*hit_limit=*/false, min_free_pages_to_break(/*hit_limit=*/false),
           forwarder_.subrelease_order_by_allocation_time());
       DrainFreedTrackers();
@@ -1211,6 +1217,7 @@ HugePageAwareAllocator<Forwarder>::ReleaseAtLeastNPagesBreakingHugepages(
   released += filler_.ReleasePages(
       n - released, SkipSubreleaseIntervals{},
       ReleasePartialAllocPages::kDisabled,
+      PartialAllocShortSkipSubrelease::kDisabled,
       /*hit_limit=*/true, min_free_pages_to_break(/*hit_limit=*/true),
       forwarder_.subrelease_order_by_allocation_time());
   DrainFreedTrackers();

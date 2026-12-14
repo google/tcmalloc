@@ -630,13 +630,6 @@ class HugePageFiller {
   // *is* hugepage-backed!)
   [[nodiscard]] double hugepage_frac() const;
 
-  // Returns the amount of memory to release if all remaining options of
-  // releasing memory involve subreleasing pages. Provided intervals are used
-  // for making skip subrelease decisions.
-  [[nodiscard]] Length GetDesiredSubreleasePages(
-      Length desired, Length total_released, SkipSubreleaseIntervals intervals)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
-
   // Tries to release desired pages by iteratively releasing from the emptiest
   // possible hugepage and releasing its free memory to the system. If
   // release_partial_alloc_pages is enabled, it also releases all the free
@@ -645,11 +638,12 @@ class HugePageFiller {
   // Returns the number of pages actually released. The releasing target can be
   // reduced by skip subrelease which is disabled if all intervals are zero.
   static constexpr double kPartialAllocPagesRelease = 0.1;
-  Length ReleasePages(Length desired, SkipSubreleaseIntervals intervals,
-                      ReleasePartialAllocPages release_partial_alloc_pages,
-                      bool hit_limit,
-                      MinFreePagesToBreak min_free_pages_to_break,
-                      SubreleaseOrderByAllocationTime order_by_allocation_time)
+  Length ReleasePages(
+      Length desired, SkipSubreleaseIntervals intervals,
+      ReleasePartialAllocPages release_partial_alloc_pages,
+      PartialAllocShortSkipSubrelease partial_short_skip_subrelease,
+      bool hit_limit, MinFreePagesToBreak min_free_pages_to_break,
+      SubreleaseOrderByAllocationTime order_by_allocation_time)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
   // Number of candidate hugepages selected in each iteration for releasing
   // their free memory.
@@ -921,6 +915,17 @@ class HugePageFiller {
   Length ReleaseFreeFromTracker(TrackerType* absl_nonnull pt)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
 
+  enum class ReleaseCandidatePass {
+    kPartialOnly,
+    kAll,
+  };
+
+  [[nodiscard]] bool IsRegularAllocTracker(const TrackerType& pt) const {
+    return !pt.released() &&
+           (pt.unbroken() ||
+            subrelease_unbacked_mode_ == SubreleaseUnbackedMode::kDisabled);
+  }
+
   // Release desired pages from the page trackers in candidates.  Returns the
   // number of pages released.  hit_limit is true when the release was
   // triggered by reaching the tcmalloc limit.  Drops and reacquires
@@ -929,8 +934,8 @@ class HugePageFiller {
   Length ReleaseCandidates(
       absl::Span<TrackerType* absl_nonnull> candidates, Length target,
       bool hit_limit, MinFreePagesToBreak min_free_pages,
-      SubreleaseOrderByAllocationTime order_by_allocation_time)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
+      SubreleaseOrderByAllocationTime order_by_allocation_time,
+      ReleaseCandidatePass pass) ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
 
   HugeLength size_;
 
@@ -942,6 +947,18 @@ class HugePageFiller {
   Length unmapping_unaccounted_;
 
   // Functionality related to time series tracking.
+  // Total cumulative release targets (including initial `total_released`),
+  // maintaining: total_released <= regular_desired <= partial_desired <=
+  // desired.
+  struct SubreleaseTargets {
+    Length partial_desired;
+    Length regular_desired;
+  };
+  [[nodiscard]] SubreleaseTargets ComputeSubreleaseTargets(
+      Length desired, Length total_released, SkipSubreleaseIntervals intervals,
+      ReleasePartialAllocPages release_partial_alloc_pages,
+      PartialAllocShortSkipSubrelease partial_short_skip_subrelease)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
   void UpdateFillerStatsTracker(int64_t now);
   using StatsTrackerType = SubreleaseStatsTracker<600>;
   StatsTrackerType fillerstats_tracker_;
@@ -1425,7 +1442,8 @@ template <class TrackerType>
 inline Length HugePageFiller<TrackerType>::ReleaseCandidates(
     absl::Span<TrackerType*> candidates, Length target, bool hit_limit,
     MinFreePagesToBreak min_free_pages,
-    SubreleaseOrderByAllocationTime order_by_allocation_time) {
+    SubreleaseOrderByAllocationTime order_by_allocation_time,
+    ReleaseCandidatePass pass) {
   absl::c_sort(candidates, CompareForSubrelease{order_by_allocation_time});
 
   // Pin every candidate before the first release drops pageheap_lock: a
@@ -1454,6 +1472,8 @@ inline Length HugePageFiller<TrackerType>::ReleaseCandidates(
                                                   : min_free_pages.sparse);
     if (total_released >= target || best->fully_freed() ||
         best->BeingCollapsed() || best->BeingReleased() ||
+        (pass == ReleaseCandidatePass::kPartialOnly &&
+         IsRegularAllocTracker(*best)) ||
         best->free_pages() <= best->released_pages() ||
         best->free_pages() - best->released_pages() < required_free_pages) {
       best->UnpinForRelease();
@@ -1494,8 +1514,11 @@ inline Length HugePageFiller<TrackerType>::FreePagesInPartialAllocs() const {
 }
 
 template <class TrackerType>
-inline Length HugePageFiller<TrackerType>::GetDesiredSubreleasePages(
-    Length desired, Length total_released, SkipSubreleaseIntervals intervals) {
+inline typename HugePageFiller<TrackerType>::SubreleaseTargets
+HugePageFiller<TrackerType>::ComputeSubreleaseTargets(
+    Length desired, Length total_released, SkipSubreleaseIntervals intervals,
+    ReleasePartialAllocPages release_partial_alloc_pages,
+    PartialAllocShortSkipSubrelease partial_short_skip_subrelease) {
   // Don't subrelease pages if it would push you under either the latest peak or
   // the sum of short-term demand fluctuation peak and long-term demand trend.
   // This is a bit subtle: We want the current *mapped* pages not to be below
@@ -1503,55 +1526,65 @@ inline Length HugePageFiller<TrackerType>::GetDesiredSubreleasePages(
   // memory right now but demand is below the requirement, we still want to
   // subrelease.
   TC_ASSERT_LT(total_released, desired);
-  if (!intervals.SkipSubreleaseEnabled()) {
-    return desired;
-  }
+  TC_ASSERT(intervals.SkipSubreleaseEnabled());
   UpdateFillerStatsTracker(clock_.now());
-  Length required_pages;
   // As mentioned above, there are two ways to calculate the demand
   // requirement. We give priority to using the peak if peak_interval is set.
-  if (intervals.IsPeakIntervalSet()) {
-    required_pages =
-        fillerstats_tracker_.GetRecentPeak(intervals.peak_interval);
-  } else {
-    required_pages = fillerstats_tracker_.GetRecentDemand(
-        intervals.short_interval, intervals.long_interval);
-  }
+  const Length required_regular =
+      intervals.IsPeakIntervalSet()
+          ? fillerstats_tracker_.GetRecentPeak(intervals.peak_interval)
+          : fillerstats_tracker_.GetRecentDemand(intervals.short_interval,
+                                                 intervals.long_interval);
 
-  Length current_pages = used_pages() + free_pages();
-
-  if (required_pages != Length(0)) {
-    Length new_desired;
-    if (required_pages >= current_pages) {
-      new_desired = total_released;
-    } else {
-      new_desired = total_released + (current_pages - required_pages);
-    }
-
-    if (new_desired >= desired) {
+  const Length current_pages = used_pages() + free_pages();
+  const auto desired_for_required = [&](Length required) {
+    if (required == Length(0)) {
       return desired;
     }
-    // Remaining target amount to release after applying skip subrelease. Note:
-    // the remaining target should always be smaller or equal to the number of
-    // free pages according to the mechanism (recent peak is always larger or
-    // equal to current used_pages), however, we still calculate allowed release
-    // using the minimum of the two to avoid relying on that assumption.
-    Length releasable_pages =
-        std::min(free_pages(), (new_desired - total_released));
-    // Reports the amount of memory that we didn't release due to this
-    // mechanism, but never more than skipped free pages. In other words,
-    // skipped_pages is zero if all free pages are allowed to be released by
-    // this mechanism. Note, only free pages in the smaller of the two
-    // (current_pages and required_pages) are skipped, the rest are allowed to
-    // be subreleased.
-    Length skipped_pages =
-        std::min((free_pages() - releasable_pages), (desired - new_desired));
-    fillerstats_tracker_.ReportSkippedSubreleasePages(
-        skipped_pages, std::min(current_pages, required_pages));
-    return new_desired;
+    if (required >= current_pages) {
+      return total_released;
+    }
+    return std::min(desired, total_released + (current_pages - required));
+  };
+
+  const Length regular_desired = desired_for_required(required_regular);
+  if (regular_desired == desired) {
+    return {.partial_desired = desired, .regular_desired = desired};
   }
 
-  return desired;
+  const Length partial_free = FreePagesInPartialAllocs();
+  Length partial_desired = regular_desired;
+  if (partial_free > Length(0) &&
+      partial_short_skip_subrelease ==
+          PartialAllocShortSkipSubrelease::kEnabled &&
+      release_partial_alloc_pages == ReleasePartialAllocPages::kEnabled &&
+      !intervals.IsPeakIntervalSet() &&
+      intervals.short_interval > absl::ZeroDuration() &&
+      intervals.long_interval > absl::ZeroDuration()) {
+    const Length required_partial = fillerstats_tracker_.PeekDemandPeak(
+        std::min(intervals.short_interval, intervals.long_interval));
+    partial_desired =
+        std::max(regular_desired, desired_for_required(required_partial));
+  }
+
+  TC_ASSERT_LE(regular_desired, partial_desired);
+  TC_ASSERT_LE(partial_desired, desired);
+
+  // Report pages held back by skip subrelease (capped at skipped free pages)
+  // against the retained backed footprint (current_pages - releasable_pages) so
+  // a future rebound above that level confirms the skipped pages were needed.
+  const Length partial_releasable =
+      std::min(partial_free, partial_desired - total_released);
+  const Length releasable_pages =
+      std::min(free_pages(),
+               std::max(regular_desired - total_released, partial_releasable));
+  const Length skipped_pages =
+      std::min(free_pages(), desired - total_released) - releasable_pages;
+  fillerstats_tracker_.ReportSkippedSubreleasePages(
+      skipped_pages, current_pages - releasable_pages);
+
+  return {.partial_desired = partial_desired,
+          .regular_desired = regular_desired};
 }
 
 // Tries to release desired pages by iteratively releasing from the emptiest
@@ -1560,8 +1593,9 @@ inline Length HugePageFiller<TrackerType>::GetDesiredSubreleasePages(
 template <class TrackerType>
 inline Length HugePageFiller<TrackerType>::ReleasePages(
     Length desired, SkipSubreleaseIntervals intervals,
-    ReleasePartialAllocPages release_partial_alloc_pages, bool hit_limit,
-    MinFreePagesToBreak min_free_pages_to_break,
+    ReleasePartialAllocPages release_partial_alloc_pages,
+    PartialAllocShortSkipSubrelease partial_short_skip_subrelease,
+    bool hit_limit, MinFreePagesToBreak min_free_pages_to_break,
     SubreleaseOrderByAllocationTime order_by_allocation_time) {
   Length total_released;
 
@@ -1603,9 +1637,13 @@ inline Length HugePageFiller<TrackerType>::ReleasePages(
   //
   // Additionally, if we hit the limit, we should not be applying skip
   // subrelease.  OOM may be imminent.
+  SubreleaseTargets targets = {.partial_desired = desired,
+                               .regular_desired = desired};
   if (intervals.SkipSubreleaseEnabled() && !hit_limit) {
-    desired = GetDesiredSubreleasePages(desired, total_released, intervals);
-    if (desired <= total_released) {
+    targets = ComputeSubreleaseTargets(desired, total_released, intervals,
+                                       release_partial_alloc_pages,
+                                       partial_short_skip_subrelease);
+    if (targets.partial_desired <= total_released) {
       return total_released;
     }
   }
@@ -1616,7 +1654,7 @@ inline Length HugePageFiller<TrackerType>::ReleasePages(
   using CandidateArray =
       std::array<TrackerType*, kCandidatesForReleasingMemory>;
 
-  while (total_released < desired) {
+  while (total_released < targets.partial_desired) {
     CandidateArray candidates;
     // We can skip the first kChunks lists as they are known
     // to be 100% full. (Those lists are likely to be long.)
@@ -1634,9 +1672,9 @@ inline Length HugePageFiller<TrackerType>::ReleasePages(
 
     Length released = ReleaseCandidates(
         absl::MakeSpan(candidates.data(), n_candidates),
-        desired - total_released, hit_limit,
+        targets.partial_desired - total_released, hit_limit,
         MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)},
-        order_by_allocation_time);
+        order_by_allocation_time, ReleaseCandidatePass::kPartialOnly);
     subrelease_stats_.num_partial_alloc_pages_subreleased += released;
     if (released == Length(0)) {
       break;
@@ -1653,7 +1691,7 @@ inline Length HugePageFiller<TrackerType>::ReleasePages(
                 .dense = std::max(min_free_pages_to_break.dense, Length(1)),
                 .sparse = std::max(min_free_pages_to_break.sparse, Length(1)),
             };
-  while (total_released < desired) {
+  while (total_released < targets.regular_desired) {
     CandidateArray candidates;
     // TODO(b/199203282): revisit the order in which allocs are searched for
     // release candidates.
@@ -1674,10 +1712,10 @@ inline Length HugePageFiller<TrackerType>::ReleasePages(
                                     donated_alloc_, 0, break_floor.sparse,
                                     order_by_allocation_time);
 
-    Length released =
-        ReleaseCandidates(absl::MakeSpan(candidates.data(), n_candidates),
-                          desired - total_released, hit_limit, break_floor,
-                          order_by_allocation_time);
+    Length released = ReleaseCandidates(
+        absl::MakeSpan(candidates.data(), n_candidates),
+        targets.regular_desired - total_released, hit_limit, break_floor,
+        order_by_allocation_time, ReleaseCandidatePass::kAll);
     if (released == Length(0)) {
       break;
     }
@@ -2635,9 +2673,7 @@ inline void HugePageFiller<TrackerType>::AddToFillerList(TrackerType* pt) {
                                            : AccessDensityPrediction::kSparse;
   size_t i = ListFor(*pt);
 
-  if (!pt->released() &&
-      (pt->unbroken() ||
-       subrelease_unbacked_mode_ == SubreleaseUnbackedMode::kDisabled)) {
+  if (IsRegularAllocTracker(*pt)) {
     regular_alloc_.Add(pt, i, type);
   } else if (pt->free_pages() <= pt->released_pages()) {
     regular_alloc_released_.Add(pt, i, type);

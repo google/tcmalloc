@@ -304,7 +304,8 @@ TEST_F(HugePageTreatmentRealMemoryTest,
               nullptr);
     const Length released = filler_.ReleasePages(
         released_len, SkipSubreleaseIntervals{},
-        ReleasePartialAllocPages::kEnabled, /*hit_limit=*/false,
+        ReleasePartialAllocPages::kEnabled,
+        PartialAllocShortSkipSubrelease::kDisabled, /*hit_limit=*/false,
         MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)},
         SubreleaseOrderByAllocationTime::kDisabled);
     ASSERT_EQ(released, released_len);
