@@ -53,6 +53,7 @@
 #include "tcmalloc/mock_central_freelist.h"
 #include "tcmalloc/mock_cpu_cache.h"
 #include "tcmalloc/mock_transfer_cache.h"
+#include "tcmalloc/parameters.h"
 #include "tcmalloc/sizemap.h"
 #include "tcmalloc/testing/testutil.h"
 #include "tcmalloc/transfer_cache.h"
