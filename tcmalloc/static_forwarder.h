@@ -93,7 +93,6 @@ class StaticForwarder : private Parameters {
   using Parameters::per_cpu_caches_dynamic_slab_shrink_threshold;
   using Parameters::prefer_backed_filler_pages;
   using Parameters::preserve_donated_on_collapse;
-  using Parameters::release_drained_slab_metadata;
   using Parameters::release_max_filler_pages;
   using Parameters::release_partial_alloc_pages;
   using Parameters::release_stale_pages;

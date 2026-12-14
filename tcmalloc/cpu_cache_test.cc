@@ -1715,7 +1715,6 @@ TEST(CpuCacheTest, ResizeCpuSizeClassesSkipsUnpopulatedCpu) {
 
   CpuCache cache;
   cache.Init();
-  cache.forwarder().release_drained_slab_metadata_ = true;
   constexpr size_t kLimit = 64;
   cache.SetCacheLimit(kLimit);
   cache.Activate();
@@ -1933,12 +1932,8 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulate) {
 
   absl::BitGen rng;
 
-  for (bool enabled : {false, true}) {
-    SCOPED_TRACE(absl::StrFormat("Feature enabled: %d", enabled));
-
     CpuCache cache;
     cache.Init();
-    cache.forwarder().release_drained_slab_metadata_ = enabled;
     cache.Activate();
 
     const size_t size_class = absl::Uniform(rng, 1, 3);
@@ -2005,7 +2000,6 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulate) {
     EXPECT_EQ(cache.GetNumDrains(arbitrary_cpu), 0);
     EXPECT_EQ(cache.GetNumDrains(), num_cpus - 1);
 
-    if (enabled) {
       // The touched CPU cannot be unpopulated, and since it shares hugepage
       // with at least one of its neighbors, at least one of those (probably
       // both) must remain, too.
@@ -2016,15 +2010,6 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulate) {
 
       EXPECT_GT(cache.GetNumUnpopulates(), 0);
       EXPECT_LT(cache.GetNumUnpopulates(), num_cpus);
-    } else {
-      EXPECT_EQ(cache.GetNumUnpopulates(), 0);
-    }
-
-    // Flip the flag and run a new drain, to test the transition.
-    cache.forwarder().release_drained_slab_metadata_ = !enabled;
-    cache.TryDrainingCaches();
-    EXPECT_EQ(cache.GetNumDrains(), num_cpus);
-  }
 }
 
 // Every unpopulate names the released slab region while CpuCache holds all
@@ -2037,7 +2022,6 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulateRepeated) {
 
   CpuCache cache;
   cache.Init();
-  cache.forwarder().release_drained_slab_metadata_ = true;
   cache.Activate();
 
   const int num_cpus = NumCPUs();
@@ -2082,7 +2066,6 @@ TEST(CpuCacheTest, StressUnpopulateWithSetCacheLimit) {
 
   CpuCache cache;
   cache.Init();
-  cache.forwarder().release_drained_slab_metadata_ = true;
   // Step the limit down 4 KiB at a time, which a drained CPU covers from
   // available without draining, then jump back up.
   constexpr size_t kSteps = 16;
@@ -2141,7 +2124,6 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulateConcurrent) {
 
   CpuCache cache;
   cache.Init();
-  cache.forwarder().release_drained_slab_metadata_ = true;
   cache.Activate();
 
   const size_t cpus_per_hugepage =

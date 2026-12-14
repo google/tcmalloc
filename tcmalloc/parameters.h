@@ -339,10 +339,6 @@ class Parameters {
         std::memory_order_relaxed);
   }
 
-  [[nodiscard]] static bool release_drained_slab_metadata() {
-    return release_drained_slab_metadata_.load(std::memory_order_relaxed);
-  }
-
   [[nodiscard]] static bool fix_max_capacity_bug();
 
   [[nodiscard]] static HeapPartitioningMode heap_partitioning_mode();
@@ -412,7 +408,6 @@ class Parameters {
   friend void ::TCMalloc_Internal_SetMadviseSampledAllocations(
       tcmalloc::tcmalloc_internal::MadviseSampledAllocations v);
   friend void ::TCMalloc_Internal_SetEventTraceMemoryLimit(size_t v);
-  friend void ::TCMalloc_Internal_SetReleaseDrainedSlabMetadata(bool v);
   friend void ::TCMalloc_Internal_SetCapacityMultiSpanLambda(float v);
   friend void ::TCMalloc_Internal_SetCapacitySingleSpanLambda(float v);
   friend void ::TCMalloc_Internal_SetReobserveHugepageBacked(bool v);
@@ -451,7 +446,6 @@ class Parameters {
   static std::atomic<bool> release_max_filler_pages_;
   static std::atomic<size_t> min_free_bytes_to_break_dense_hugepage_;
   static std::atomic<size_t> min_free_bytes_to_break_sparse_hugepage_;
-  static std::atomic<bool> release_drained_slab_metadata_;
   static std::atomic<TrackBrokenHugepages> track_broken_hugepages_;
   static std::atomic<PreserveDonatedOnCollapse> preserve_donated_on_collapse_;
   static std::atomic<PreferBackedPages> prefer_backed_filler_pages_;

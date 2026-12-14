@@ -217,11 +217,6 @@ void Parameters::InitializeFromExperiments() {
                                                    std::memory_order_relaxed);
   }
 
-  if (IsExperimentActive(
-          Experiment::TCMALLOC_RELEASE_DRAINED_METADATA_ABLATION)) {
-    release_drained_slab_metadata_.store(false, std::memory_order_relaxed);
-  }
-
   if (IsExperimentActive(Experiment::TCMALLOC_SONIC_PGHO_COLD_HINT_ABLATION)) {
     min_hot_access_hint_.store(static_cast<tcmalloc::hot_cold_t>(1),
                                std::memory_order_relaxed);
@@ -355,8 +350,6 @@ ABSL_CONST_INIT std::atomic<HugeRegionAdaptiveRelease>
 ABSL_CONST_INIT std::atomic<ReleaseStalePages> Parameters::release_stale_pages_(
     ReleaseStalePages::kEnabled);
 
-ABSL_CONST_INIT std::atomic<bool> Parameters::release_drained_slab_metadata_(
-    true);
 ABSL_CONST_INIT std::atomic<CapacityControlMode> Parameters::capacity_pi_(
     CapacityControlMode::kClassic);
 ABSL_CONST_INIT std::atomic<float> Parameters::capacity_multi_span_lambda_(
@@ -1030,17 +1023,6 @@ size_t TCMalloc_Internal_GetEventTraceMemoryLimit() {
 
 void TCMalloc_Internal_SetEventTraceMemoryLimit(size_t v) {
   Parameters::event_trace_memory_limit_.store(v, std::memory_order_relaxed);
-}
-
-bool TCMalloc_Internal_GetReleaseDrainedSlabMetadata() {
-  tc_globals.InitIfNecessary();
-  return Parameters::release_drained_slab_metadata();
-}
-
-void TCMalloc_Internal_SetReleaseDrainedSlabMetadata(bool v) {
-  tc_globals.InitIfNecessary();
-  Parameters::release_drained_slab_metadata_.store(v,
-                                                   std::memory_order_relaxed);
 }
 
 bool TCMalloc_Internal_GetFixMaxCapacityBug() {
