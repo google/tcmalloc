@@ -46,6 +46,8 @@ extern const SizeClasses kExperimentalPow2SizeClasses;
 extern const SizeClasses kFlexibleSizeClasses;
 extern const SizeClasses kFlexibleNoReuseSizeClasses;
 extern const SizeClasses kFlexibleNoReuseNo4056SizeClasses;
+extern const SizeClasses kAlignAwareSizeClasses;
+extern const SizeClasses kAlignAware2SizeClasses;
 
 enum class SizeClassConfiguration {
   kPow2Only = 2,
@@ -53,6 +55,8 @@ enum class SizeClassConfiguration {
   kFlexible = 9,
   kFlexibleNoReuse = 10,
   kFlexibleNoReuseNo4056 = 11,
+  kAlignAware = 12,
+  kAlignAware2 = 13,
 };
 
 // Size-class information + mapping
