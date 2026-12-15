@@ -193,6 +193,12 @@ void Parameters::InitializeFromExperiments() {
   }
 
   if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_ROUND_ENORMOUS_ALLOCS_TO_HUGEPAGE)) {
+    round_enormous_allocs_to_hugepage_.store(
+        RoundEnormousAllocsToHugepage::kEnabled, std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
           Experiment::
               TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K)) {
     min_free_bytes_to_break_dense_hugepage_.store(128 * 1024,
@@ -423,6 +429,9 @@ ABSL_CONST_INIT std::atomic<PreferReleasedOverDonated>
 ABSL_CONST_INIT std::atomic<SubreleaseOrderByAllocationTime>
     Parameters::subrelease_order_by_allocation_time_(
         SubreleaseOrderByAllocationTime::kDisabled);
+ABSL_CONST_INIT std::atomic<RoundEnormousAllocsToHugepage>
+    Parameters::round_enormous_allocs_to_hugepage_(
+        RoundEnormousAllocsToHugepage::kDisabled);
 ABSL_CONST_INIT std::atomic<MadviseRegionsNoHugepage>
     Parameters::madvise_cold_regions_nohugepage_(
         MadviseRegionsNoHugepage::kDisabled);
@@ -977,6 +986,20 @@ void TCMalloc_Internal_SetSubreleaseOrderByAllocationTime(bool v) {
       v ? tcmalloc::tcmalloc_internal::SubreleaseOrderByAllocationTime::kEnabled
         : tcmalloc::tcmalloc_internal::SubreleaseOrderByAllocationTime::
               kDisabled,
+      std::memory_order_relaxed);
+}
+
+bool TCMalloc_Internal_GetRoundEnormousAllocsToHugepage() {
+  tc_globals.InitIfNecessary();
+  return Parameters::round_enormous_allocs_to_hugepage() ==
+         tcmalloc::tcmalloc_internal::RoundEnormousAllocsToHugepage::kEnabled;
+}
+
+void TCMalloc_Internal_SetRoundEnormousAllocsToHugepage(bool v) {
+  tc_globals.InitIfNecessary();
+  Parameters::round_enormous_allocs_to_hugepage_.store(
+      v ? tcmalloc::tcmalloc_internal::RoundEnormousAllocsToHugepage::kEnabled
+        : tcmalloc::tcmalloc_internal::RoundEnormousAllocsToHugepage::kDisabled,
       std::memory_order_relaxed);
 }
 

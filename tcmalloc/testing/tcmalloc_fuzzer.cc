@@ -29,9 +29,12 @@
 #include "fuzztest/init_fuzztest.h"
 #include "absl/numeric/bits.h"
 #include "tcmalloc/common.h"
+#include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/logging.h"
+#include "tcmalloc/parameters.h"
 #include "tcmalloc/tcmalloc.h"
+#include "tcmalloc/testing/testutil.h"
 
 namespace tcmalloc::tcmalloc_internal {
 namespace {
@@ -918,6 +921,76 @@ FUZZ_TEST(TCMalloc, NewArrayAlignedDeleteArrayAligned)
     .WithDomains(fuzztest::InRange(size_t{0}, kFuzzingMaxSize),
                  fuzztest::InRange(size_t{0}, GetPageSizeLog2()),
                  fuzztest::Arbitrary<uint8_t>());
+
+void RoundEnormousAllocsToHugepage(size_t offset, bool alloc_enabled,
+                                   bool free_enabled, bool size_returning,
+                                   double delete_size_scale) {
+  constexpr size_t kRegionBytes = HugeRegion::size().in_bytes();
+  const size_t size = kRegionBytes + offset;
+  ScopedRoundEnormousAllocsToHugepage guard(alloc_enabled);
+
+  const size_t expected_size = nallocx(size, 0);
+  ASSERT_GE(expected_size, size);
+  if (alloc_enabled && offset > 0) {
+    ASSERT_EQ(expected_size % kHugePageSize, 0);
+  }
+
+  if (size_returning) {
+    const sized_ptr_t res = TCMallocInternalSizeReturningNew(size);
+    ASSERT_TRUE(res.p != nullptr);
+    ASSERT_EQ(res.n, expected_size);
+    ASSERT_EQ(TCMallocInternalMallocSize(res.p), res.n);
+    Parameters::set_round_enormous_allocs_to_hugepage(free_enabled);
+    TCMallocInternalDeleteSized(res.p,
+                                PickDeleteSize(size, res.n, delete_size_scale));
+  } else {
+    void* ptr = TCMallocInternalNew(size);
+    ASSERT_TRUE(ptr != nullptr);
+    ASSERT_EQ(TCMallocInternalMallocSize(ptr), expected_size);
+    Parameters::set_round_enormous_allocs_to_hugepage(free_enabled);
+    TCMallocInternalDeleteSized(ptr, size);
+  }
+}
+
+FUZZ_TEST(TCMalloc, RoundEnormousAllocsToHugepage)
+    .WithDomains(fuzztest::InRange(size_t{0}, 2 * kHugePageSize + kPageSize),
+                 fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<bool>(),
+                 fuzztest::Arbitrary<bool>(), fuzztest::InRange(0.0, 1.0));
+
+void RoundEnormousAllocsNearSizeMax(size_t size, size_t alignment_log2,
+                                    bool enabled) {
+  ScopedRoundEnormousAllocsToHugepage guard(enabled);
+  const auto align = static_cast<std::align_val_t>(
+      size_t{1} << static_cast<int>(alignment_log2));
+  const int flags = alignment_log2 == 0
+                        ? 0
+                        : MALLOCX_LG_ALIGN(static_cast<int>(alignment_log2));
+
+  // Estimated sizes must never wrap below `size`; when rounding to pages would
+  // overflow `size_t`, the request size is returned unchanged so failure
+  // happens on the allocation itself.
+  const size_t nallocx_size = nallocx(size, flags);
+  const size_t estimated_size =
+      TCMalloc_Internal_GetEstimatedAllocatedSize(size);
+  ASSERT_GE(nallocx_size, size);
+  ASSERT_GE(estimated_size, size);
+  if (size > std::numeric_limits<size_t>::max() - kPageSize + 1) {
+    ASSERT_EQ(nallocx_size, size);
+    ASSERT_EQ(estimated_size, size);
+  }
+
+  ASSERT_EQ(TCMallocInternalMalloc(size), nullptr);
+  ASSERT_EQ(TCMallocInternalNewNothrow(size, std::nothrow), nullptr);
+  ASSERT_EQ(TCMallocInternalNewAlignedNothrow(size, align, std::nothrow),
+            nullptr);
+}
+
+FUZZ_TEST(TCMalloc, RoundEnormousAllocsNearSizeMax)
+    .WithDomains(fuzztest::InRange(std::numeric_limits<size_t>::max() -
+                                       2 * kHugePageSize,
+                                   std::numeric_limits<size_t>::max()),
+                 fuzztest::InRange(size_t{0}, GetPageSizeLog2()),
+                 fuzztest::Arbitrary<bool>());
 
 }  // namespace
 }  // namespace tcmalloc::tcmalloc_internal

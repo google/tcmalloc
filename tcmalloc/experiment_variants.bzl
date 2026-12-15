@@ -83,6 +83,12 @@ experiment_variants = [
         "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_PRESERVE_DONATED_ON_COLLAPSE"},
     },
     {
+        "name": "tcmalloc_round_enormous_allocs_to_hugepage",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_ROUND_ENORMOUS_ALLOCS_TO_HUGEPAGE"},
+    },
+    {
         "name": "tcmalloc_span_bitmap_ablation",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],

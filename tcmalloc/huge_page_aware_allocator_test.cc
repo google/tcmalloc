@@ -3525,6 +3525,73 @@ TEST_P(HugePageAwareAllocatorTest, SubreleaseOrderByAllocationTime) {
   }
 }
 
+TEST_P(HugePageAwareAllocatorTest, RoundEnormousAllocsToHugepage) {
+  constexpr Length kRegionPages = HugeRegion::size().in_pages();
+  constexpr Length kOneOverRegion = kRegionPages + Length(1);
+  constexpr Length kRoundedOverRegion =
+      (HugeRegion::size() + NHugePages(1)).in_pages();
+  constexpr Length kMaxRounded = HugeLength::max().in_pages();
+  constexpr SpanAllocInfo kSpanInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+
+  auto donated_huge_pages = [&]() {
+    PageHeapSpinLockHolder l;
+    return allocator_->DonatedHugePages();
+  };
+
+  // Disabled: enormous allocations keep their exact page count and donate the
+  // trailing partial hugepage.
+  allocator_->forwarder().round_enormous_allocs_to_hugepage.set(
+      RoundEnormousAllocsToHugepage::kDisabled);
+  EXPECT_EQ(allocator_->AllocatedPages(kRegionPages), kRegionPages);
+  EXPECT_EQ(allocator_->AllocatedPages(kOneOverRegion), kOneOverRegion);
+  EXPECT_EQ(allocator_->AllocatedPages(kMaxRounded - Length(1)),
+            kMaxRounded - Length(1));
+  EXPECT_EQ(allocator_->AllocatedPages(Length::max()), Length::max());
+
+  AllocationState unrounded = New(kOneOverRegion, kSpanInfo);
+  EXPECT_EQ(unrounded.r.n, kOneOverRegion);
+  EXPECT_TRUE(unrounded.donated);
+  EXPECT_EQ(donated_huge_pages(), NHugePages(1));
+  Delete(unrounded, /*objects_per_span=*/1);
+  EXPECT_EQ(donated_huge_pages(), NHugePages(0));
+
+  // Enabled: requests > HugeRegion::size() round up to whole hugepages (unless
+  // rounding would overflow HugeLength::max()), avoiding donated tails.
+  allocator_->forwarder().round_enormous_allocs_to_hugepage.set(
+      RoundEnormousAllocsToHugepage::kEnabled);
+  EXPECT_EQ(allocator_->AllocatedPages(kRegionPages), kRegionPages);
+  EXPECT_EQ(allocator_->AllocatedPages(kOneOverRegion), kRoundedOverRegion);
+  EXPECT_EQ(allocator_->AllocatedPages(kRoundedOverRegion), kRoundedOverRegion);
+  EXPECT_EQ(allocator_->AllocatedPages(kMaxRounded - Length(1)), kMaxRounded);
+  EXPECT_EQ(allocator_->AllocatedPages(kMaxRounded), kMaxRounded);
+  EXPECT_EQ(allocator_->AllocatedPages(kMaxRounded + Length(1)),
+            kMaxRounded + Length(1));
+  EXPECT_EQ(allocator_->AllocatedPages(Length::max()), Length::max());
+
+  AllocationState rounded = New(kOneOverRegion, kSpanInfo);
+  EXPECT_EQ(rounded.r.n, kRoundedOverRegion);
+  EXPECT_FALSE(rounded.donated);
+  EXPECT_EQ(donated_huge_pages(), NHugePages(0));
+  Delete(rounded, /*objects_per_span=*/1);
+
+  // NewAligned also rounds enormous requests so overaligned allocations do not
+  // donate a partial tail hugepage.
+  AllocationState aligned =
+      allocator_->NewAligned(kOneOverRegion, Length(2), kSpanInfo);
+  ASSERT_TRUE(aligned);
+  EXPECT_EQ(aligned.r.n, kRoundedOverRegion);
+  EXPECT_FALSE(aligned.donated);
+  EXPECT_EQ(donated_huge_pages(), NHugePages(0));
+  {
+    PageHeapSpinLockHolder l;
+    allocator_->Delete(aligned, kSpanInfo);
+  }
+  EXPECT_EQ(donated_huge_pages(), NHugePages(0));
+}
+
 TEST(HugePageAwareAllocatorDeathTest, DoubleFreeReportsError) {
   FakeHugePageAwareAllocator allocator({.tag = MemoryTag::kNormal});
   constexpr SpanAllocInfo kSpanInfo = {

@@ -93,6 +93,11 @@ class PageAllocatorImpl {
                                            MemoryTag tag)
       ABSL_LOCKS_EXCLUDED(pageheap_lock);
 
+  // Returns the number of pages that a request of `n` pages will actually
+  // allocate, accounting for any page-heap rounding policy.  Does not take a
+  // MemoryTag because all partitions share the same rounding policy.
+  [[nodiscard]] Length AllocatedPages(Length n) const;
+
   // Delete the span "[p, p+n-1]".
   // REQUIRES: span was returned by earlier call to New() with the same value of
   //           "tag" and has not yet been deleted.
@@ -358,6 +363,13 @@ PageAllocatorImpl<Forwarder>::NewAligned(Length n, Length align,
   AllocationState res = impl(tag)->NewAligned(n, align, span_alloc_info);
   InvokeNewHook(res, res ? res.r.n : n, align, span_alloc_info, tag);
   return res;
+}
+
+template <typename Forwarder>
+inline Length PageAllocatorImpl<Forwarder>::AllocatedPages(Length n) const {
+  // Rounding is shared across all partitions, so querying normal_impl_[0]
+  // covers every MemoryTag rather than dispatching per partition.
+  return normal_impl_[0]->AllocatedPages(n);
 }
 
 template <typename Forwarder>

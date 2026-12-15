@@ -136,6 +136,7 @@ cc_test(
     ],
     visibility = ["//visibility:private"],
     deps = [
+        ":testutil",
         "//tcmalloc:common_8k_pages",
         "//tcmalloc:tcmalloc_internal_methods_only",  # buildcleaner: keep
         "//tcmalloc/internal:config",

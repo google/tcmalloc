@@ -397,6 +397,17 @@ extern "C" size_t MallocExtension_Internal_ReleaseMemoryToSystem(
                           /*reason=*/PageReleaseReason::kReleaseMemoryToSystem);
 }
 
+// Returns the page-allocator allocated byte size for a large allocation, or
+// `size` unchanged if rounding to pages would overflow `size_t` (leaving
+// failure to the allocation itself rather than wrapping to 0).
+static inline size_t LargeAllocationSize(size_t size) {
+  const Length pages = std::max<Length>(BytesToLengthCeil(size), Length(1));
+  if (ABSL_PREDICT_FALSE(pages > kMaxValidPages)) {
+    return size;
+  }
+  return tc_globals.page_allocator().AllocatedPages(pages).in_bytes();
+}
+
 // nallocx slow path.
 // Moved to a separate function because size_class_with_alignment is not inlined
 // which would cause nallocx to become non-leaf function with stack frame and
@@ -412,7 +423,7 @@ static ABSL_ATTRIBUTE_NOINLINE size_t nallocx_slow(size_t size, int flags) {
     TC_ASSERT_NE(size_class, 0);
     return tc_globals.sizemap().class_to_size(size_class);
   } else {
-    return std::max<Length>(BytesToLengthCeil(size), Length(1)).in_bytes();
+    return LargeAllocationSize(size);
   }
 }
 
@@ -431,7 +442,7 @@ extern "C" size_t nallocx(size_t size, int flags) noexcept {
     TC_ASSERT_NE(size_class, 0);
     return tc_globals.sizemap().class_to_size(size_class);
   } else {
-    return BytesToLengthCeil(size).in_bytes();
+    return LargeAllocationSize(size);
   }
 }
 
@@ -1459,7 +1470,7 @@ extern "C" size_t TCMalloc_Internal_GetEstimatedAllocatedSize(size_t size) {
     TC_ASSERT_NE(size_class, 0);
     return tc_globals.sizemap().class_to_size(size_class);
   } else {
-    return tcmalloc::tcmalloc_internal::BytesToLengthCeil(size).in_bytes();
+    return tcmalloc::tcmalloc_internal::LargeAllocationSize(size);
   }
 }
 
@@ -1573,7 +1584,6 @@ void TCMalloc_Internal_SetMadvise(
 //-------------------------------------------------------------------
 
 using tcmalloc::tcmalloc_internal::AddOverflow;
-using tcmalloc::tcmalloc_internal::BytesToLengthCeil;
 using tcmalloc::tcmalloc_internal::CorrectAlignment;
 using tcmalloc::tcmalloc_internal::CorrectSize;
 using tcmalloc::tcmalloc_internal::do_free;
@@ -1739,7 +1749,8 @@ static inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* do_realloc(void* old_ptr,
     if (is_small) {
       changes_correct_size = new_size_class != old_size_class;
     } else {
-      size_t actual_new_size = BytesToLengthCeil(new_size).in_bytes();
+      size_t actual_new_size =
+          tcmalloc::tcmalloc_internal::LargeAllocationSize(new_size);
       changes_correct_size = old_size_class != 0 || actual_new_size != old_size;
     }
   }

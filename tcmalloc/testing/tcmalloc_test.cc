@@ -72,6 +72,7 @@
 #include "tcmalloc/alloc_at_least.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/huge_pages.h"
+#include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/declarations.h"
 #include "tcmalloc/internal/is_aligned_to.h"
@@ -1932,6 +1933,118 @@ TEST(TCMallocTest, ReallocOveralignedToSmallSizeClass) {
   EXPECT_EQ(static_cast<unsigned char*>(p)[0], 0xAB);
   EXPECT_EQ(static_cast<unsigned char*>(p)[page_size - 1], 0xAB);
   free_sized(p, page_size);
+}
+
+TEST(TCMallocTest, RoundEnormousAllocsToHugepage) {
+  if (kSanitizerPresent) {
+    GTEST_SKIP() << "Sanitizer replaces TCMalloc.";
+  }
+
+  ScopedGuardedSamplingInterval gs(-1);
+  ScopedRoundEnormousAllocsToHugepage round_enormous_allocs(false);
+
+  constexpr size_t kRegionBytes = HugeRegion::size().in_bytes();
+  constexpr size_t kJustOverRegion = kRegionBytes + 1;
+  constexpr size_t kOnePageOverRegion = kRegionBytes + kPageSize;
+  constexpr size_t kOneHugePageOverRegion = kRegionBytes + kHugePageSize;
+
+  // Disabled: sizes above 1 GiB round only to kPageSize and donate their tail.
+  EXPECT_EQ(nallocx(kRegionBytes, 0), kRegionBytes);
+  EXPECT_EQ(nallocx(kJustOverRegion, 0), kOnePageOverRegion);
+  EXPECT_EQ(nallocx(kOnePageOverRegion, 0), kOnePageOverRegion);
+  EXPECT_EQ(MallocExtension::GetEstimatedAllocatedSize(kJustOverRegion),
+            kOnePageOverRegion);
+
+  {
+    ScopedNeverSample never;
+    void* p = ::operator new(kOnePageOverRegion);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(MallocExtension::GetAllocatedSize(p), kOnePageOverRegion);
+    auto tail_status =
+        GetPageAllocationStatus(static_cast<char*>(p) + kRegionBytes);
+    ASSERT_TRUE(tail_status.has_value());
+    EXPECT_EQ(tail_status->suballocator, PageSuballocator::kFillerDonated);
+
+    // Flipping the parameter on while an unrounded >1 GiB allocation is live
+    // must keep sized delete valid.
+    Parameters::set_round_enormous_allocs_to_hugepage(true);
+    ::operator delete(p, kOnePageOverRegion);
+  }
+
+  // Enabled: 1 GiB itself is unchanged; anything >1 GiB rounds to 2 MiB.
+  Parameters::set_round_enormous_allocs_to_hugepage(true);
+  EXPECT_EQ(nallocx(kRegionBytes, 0), kRegionBytes);
+  EXPECT_EQ(nallocx(kJustOverRegion, 0), kOneHugePageOverRegion);
+  EXPECT_EQ(nallocx(kOnePageOverRegion, 0), kOneHugePageOverRegion);
+  EXPECT_EQ(nallocx(kOneHugePageOverRegion, 0), kOneHugePageOverRegion);
+  EXPECT_EQ(nallocx(kJustOverRegion, MALLOCX_LG_ALIGN(kPageShift)),
+            kOneHugePageOverRegion);
+  EXPECT_EQ(MallocExtension::GetEstimatedAllocatedSize(kJustOverRegion),
+            kOneHugePageOverRegion);
+
+  // Sizes near SIZE_MAX must not wrap to 0 when rounded.
+  constexpr size_t kMaxSizeT = std::numeric_limits<size_t>::max();
+  constexpr size_t kNearMax = kMaxSizeT - kHugePageSize + 1;
+  EXPECT_GE(nallocx(kNearMax, 0), kNearMax);
+  EXPECT_GE(MallocExtension::GetEstimatedAllocatedSize(kNearMax), kNearMax);
+  for (size_t overflow_size : {kMaxSizeT - kPageSize + 2, kMaxSizeT}) {
+    EXPECT_EQ(nallocx(overflow_size, 0), overflow_size);
+    EXPECT_EQ(MallocExtension::GetEstimatedAllocatedSize(overflow_size),
+              overflow_size);
+  }
+  EXPECT_EQ(malloc(kMaxSizeT - 10), nullptr);
+
+  // Unsampled >1 GiB allocation: no donated tail, in-place realloc within the
+  // rounded hugepage, and sized delete remains valid after flipping back off.
+  {
+    ScopedNeverSample never;
+    void* p = malloc(kJustOverRegion);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(MallocExtension::GetAllocatedSize(p), kOneHugePageOverRegion);
+    auto tail_status =
+        GetPageAllocationStatus(static_cast<char*>(p) + kRegionBytes);
+    ASSERT_TRUE(tail_status.has_value());
+    EXPECT_EQ(tail_status->suballocator, PageSuballocator::kRawHugepages);
+
+    // Expanding within the rounded 2 MiB tail must stay in place without copy.
+    void* reallocated = realloc(p, kOnePageOverRegion);
+    EXPECT_EQ(reallocated, p);
+
+    // Overaligned >1 GiB allocations also round to whole hugepages.
+    constexpr std::align_val_t kTwoPages{kPageSize * 2};
+    void* aligned = ::operator new(kOnePageOverRegion, kTwoPages);
+    ASSERT_NE(aligned, nullptr);
+    EXPECT_EQ(MallocExtension::GetAllocatedSize(aligned),
+              kOneHugePageOverRegion);
+    auto aligned_tail =
+        GetPageAllocationStatus(static_cast<char*>(aligned) + kRegionBytes);
+    ASSERT_TRUE(aligned_tail.has_value());
+    EXPECT_EQ(aligned_tail->suballocator, PageSuballocator::kRawHugepages);
+
+    // Flipping off while the rounded allocations are live must not trigger a
+    // mismatched sized delete.
+    Parameters::set_round_enormous_allocs_to_hugepage(false);
+    free_sized(reallocated, kOnePageOverRegion);
+    ::operator delete(aligned, kOnePageOverRegion, kTwoPages);
+  }
+
+  // Sampled >1 GiB allocation (both plain new and size-returning new) across a
+  // mid-lifetime flip from enabled -> disabled.
+  Parameters::set_round_enormous_allocs_to_hugepage(true);
+  {
+    ScopedProfileSamplingInterval always_sample(1);
+    void* p = ::operator new(kJustOverRegion);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(MallocExtension::GetAllocatedSize(p), kOneHugePageOverRegion);
+
+    sized_ptr_t sr = __size_returning_new(kJustOverRegion);
+    ASSERT_NE(sr.p, nullptr);
+    EXPECT_EQ(sr.n, kOneHugePageOverRegion);
+
+    Parameters::set_round_enormous_allocs_to_hugepage(false);
+    ::operator delete(p, kJustOverRegion);
+    ::operator delete(sr.p, sr.n);
+  }
 }
 
 }  // namespace

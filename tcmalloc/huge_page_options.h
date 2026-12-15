@@ -135,6 +135,26 @@ inline void AbslStringify(Sink& sink, SubreleaseOrderByAllocationTime v) {
   }
 }
 
+// Controls whether allocations larger than HugeRegion::size() (1 GiB) are
+// rounded up to a hugepage boundary so they never donate a tail hugepage to
+// HugePageFiller.
+enum class RoundEnormousAllocsToHugepage : bool {
+  kDisabled = false,
+  kEnabled = true,
+};
+
+template <typename Sink>
+inline void AbslStringify(Sink& sink, RoundEnormousAllocsToHugepage v) {
+  switch (v) {
+    case RoundEnormousAllocsToHugepage::kDisabled:
+      sink.Append("false");
+      return;
+    case RoundEnormousAllocsToHugepage::kEnabled:
+      sink.Append("true");
+      return;
+  }
+}
+
 enum class HugeRegionUsageOption : bool {
   // This is a default behavior. We use slack to determine when to use
   // HugeRegion. When slack is greater than 64MB (to ignore small binaries), and

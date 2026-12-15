@@ -674,6 +674,18 @@ struct SetSubreleaseOrderByAllocationTime {
   }
 };
 
+struct SetRoundEnormousAllocsToHugepage {
+  bool value;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink,
+                            const SetRoundEnormousAllocsToHugepage& s) {
+    absl::Format(&sink, "SetRoundEnormousAllocsToHugepage{.value=%v}", s.value);
+  }
+};
+
 struct Instruction;
 
 template <typename Sink>
@@ -699,7 +711,7 @@ using ParamOp = std::variant<
     SetCollapseReleasedHugepages, SetMadvNoHugepageHugeRegions,
     SetReobserveHugepageBacked, UpdateBitmaps, SetUsageLimitPressure,
     SetMinFreePagesToBreakDenseHugepage, SetMinFreePagesToBreakSparseHugepage,
-    SetSubreleaseOrderByAllocationTime>;
+    SetSubreleaseOrderByAllocationTime, SetRoundEnormousAllocsToHugepage>;
 
 template <typename Sink>
 void AbslStringify(Sink& sink, const ParamOp& p) {
@@ -1056,8 +1068,11 @@ void Instruction::Perform(State& state) const {
   std::visit([&](const auto& i) { i.Perform(state); }, instr);
 }
 
+constexpr size_t kMaxAllocPages =
+    HugeRegion::size().in_pages().raw_num() + 4 * kPagesPerHugePage.raw_num();
+
 void Alloc::Perform(State& state) const {
-  Length len(std::clamp<size_t>(length, 1, 4 * kPagesPerHugePage.raw_num()));
+  Length len(std::clamp<size_t>(length, 1, kMaxAllocPages));
   size_t num_obj = std::max<size_t>(num_objects, 1);
   size_t object_size = len.in_bytes() / num_obj;
   const Length align(
@@ -1105,7 +1120,7 @@ void Alloc::Perform(State& state) const {
   if (!s) {
     return;
   }
-  TC_CHECK_GE(s.r.n, len);
+  TC_CHECK_EQ(s.r.n, state.allocator.AllocatedPages(len));
   TC_CHECK(GetMemoryTag(s.r.p.start_addr()) == state.tag);
   if (align > Length(1)) {
     // NewAligned requires a power-of-two alignment; honor the largest one the
@@ -1417,6 +1432,12 @@ void SetSubreleaseOrderByAllocationTime::Perform(State& state) const {
             : SubreleaseOrderByAllocationTime::kDisabled);
 }
 
+void SetRoundEnormousAllocsToHugepage::Perform(State& state) const {
+  state.allocator.forwarder().round_enormous_allocs_to_hugepage.set(
+      value ? RoundEnormousAllocsToHugepage::kEnabled
+            : RoundEnormousAllocsToHugepage::kDisabled);
+}
+
 void UpdateBitmaps::Perform(State& state) const {
   if (hugepage_backed_set) {
     state.is_hugepage_backed = hugepage_backed_val;
@@ -1606,7 +1627,10 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
                 SetMinFreePagesToBreakSparseHugepage{.pages = pages}};
           },
           fuzztest::InRange<uint16_t>(
-              1, static_cast<uint16_t>(kPagesPerHugePage.raw_num()))));
+              1, static_cast<uint16_t>(kPagesPerHugePage.raw_num()))),
+      fuzztest::Map(
+          [](SetRoundEnormousAllocsToHugepage s) { return ChangeParam{s}; },
+          fuzztest::Arbitrary<SetRoundEnormousAllocsToHugepage>()));
 
   if (depth <= 0) {
     return fuzztest::OneOf(
@@ -1627,10 +1651,28 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
                        fuzztest::VectorOf(GetInstructionDomain(depth - 1))));
 }
 
+auto GetAllocDomain() {
+  constexpr size_t kRegionPages = HugeRegion::size().in_pages().raw_num();
+  return fuzztest::Map(
+      [](size_t length, size_t num_objects, size_t alignment, bool use_aligned,
+         bool dense) {
+        return Alloc{.length = length,
+                     .num_objects = num_objects,
+                     .alignment = alignment,
+                     .use_aligned = use_aligned,
+                     .dense = dense};
+      },
+      fuzztest::OneOf(
+          fuzztest::InRange<size_t>(1, kPagesPerHugePage.raw_num()),
+          fuzztest::InRange<size_t>(1, 4 * kPagesPerHugePage.raw_num()),
+          fuzztest::InRange<size_t>(kRegionPages, kMaxAllocPages)),
+      fuzztest::Arbitrary<size_t>(), fuzztest::Arbitrary<size_t>(),
+      fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<bool>());
+}
+
 fuzztest::Domain<Instruction> GetInstructionDomain(int depth) {
   return fuzztest::OneOf(
-      fuzztest::Map([](Alloc a) { return Instruction{a}; },
-                    fuzztest::Arbitrary<Alloc>()),
+      fuzztest::Map([](Alloc a) { return Instruction{a}; }, GetAllocDomain()),
       fuzztest::Map([](Dealloc d) { return Instruction{d}; },
                     fuzztest::Arbitrary<Dealloc>()),
       fuzztest::Map([](ReleasePages r) { return Instruction{r}; },
@@ -2241,6 +2283,8 @@ TEST(HugePageAwareAllocatorTest, PrinterTest) {
             "SetMinFreePagesToBreakSparseHugepage{.pages=16}");
   EXPECT_EQ(absl::StrCat(SetSubreleaseOrderByAllocationTime{.value = true}),
             "SetSubreleaseOrderByAllocationTime{.value=true}");
+  EXPECT_EQ(absl::StrCat(SetRoundEnormousAllocsToHugepage{.value = true}),
+            "SetRoundEnormousAllocsToHugepage{.value=true}");
 }
 
 // Regression tests for the three lock-drop interleavings while collapsing a
@@ -2368,6 +2412,49 @@ TEST(HugePageAwareAllocatorTest, MultiBatchRegionRelease) {
               HugeRegionUsageOption::kUseForAllLargeAllocs},
       instructions);
   EXPECT_EQ(stats.soft_limit_exceeded, NHugePages(2).in_pages());
+}
+
+TEST(HugePageAwareAllocatorTest, RoundEnormousAllocs) {
+  constexpr size_t kRegionPages = HugeRegion::size().in_pages().raw_num();
+  RunHPAA(
+      FuzzHugePageAwareAllocatorOptions{
+          .tag = MemoryTag::kNormal,
+          .use_huge_region_more_often = HugeRegionUsageOption::kDefault},
+      {Instruction{
+           ChangeParam{SetRoundEnormousAllocsToHugepage{.value = true}}},
+       // Exactly HugeRegion::size() is not rounded; strictly larger requests
+       // round up for both unaligned and aligned allocations.
+       Instruction{Alloc{.length = kRegionPages,
+                         .num_objects = 1,
+                         .alignment = 1,
+                         .use_aligned = false,
+                         .dense = false}},
+       Instruction{Alloc{.length = kRegionPages + 1,
+                         .num_objects = 1,
+                         .alignment = 1,
+                         .use_aligned = false,
+                         .dense = false}},
+       Instruction{Alloc{.length = kRegionPages + 17,
+                         .num_objects = 1,
+                         .alignment = 4,
+                         .use_aligned = true,
+                         .dense = false}},
+       // Toggling the option off while rounded spans are live must keep
+       // accounting consistent across subsequent unrounded donations and frees.
+       Instruction{
+           ChangeParam{SetRoundEnormousAllocsToHugepage{.value = false}}},
+       Instruction{Alloc{.length = kRegionPages + 1,
+                         .num_objects = 1,
+                         .alignment = 1,
+                         .use_aligned = false,
+                         .dense = false}},
+       Instruction{GatherStatsPbtxt{}},
+       Instruction{PrintStats{.everything = true}},
+       Instruction{GatherSpanStats{}}, Instruction{Dealloc{.index = 0}},
+       Instruction{Dealloc{.index = 0}}, Instruction{Dealloc{.index = 0}},
+       Instruction{Dealloc{.index = 0}},
+       Instruction{ReleasePagesBreakingHugepages{
+           .desired = kMaxAllocPages, .soft_limit_exceeded = true}}});
 }
 
 }  // namespace

@@ -673,6 +673,11 @@ void DumpStats(Printer& out, int level) {
                        SubreleaseOrderByAllocationTime::kEnabled
                    ? 1
                    : 0);
+    out.printf("PARAMETER tcmalloc_round_enormous_allocs_to_hugepage %d\n",
+               Parameters::round_enormous_allocs_to_hugepage() ==
+                       RoundEnormousAllocsToHugepage::kEnabled
+                   ? 1
+                   : 0);
     out.printf("PARAMETER tcmalloc_madvise_sampled_allocations %d\n",
                Parameters::madvise_sampled_allocations() ==
                    MadviseSampledAllocations::kEnabled);
@@ -967,6 +972,9 @@ void DumpStatsInPbtxt(Printer& out, int level) {
   region.PrintBool("tcmalloc_subrelease_order_by_allocation_time",
                    Parameters::subrelease_order_by_allocation_time() ==
                        SubreleaseOrderByAllocationTime::kEnabled);
+  region.PrintBool("tcmalloc_round_enormous_allocs_to_hugepage",
+                   Parameters::round_enormous_allocs_to_hugepage() ==
+                       RoundEnormousAllocsToHugepage::kEnabled);
   region.PrintI64("profile_sampling_interval",
                   Parameters::profile_sampling_interval());
   region.PrintRaw("percpu_vcpu_type",

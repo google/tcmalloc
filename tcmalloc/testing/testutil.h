@@ -202,6 +202,9 @@ using ScopedReobserveHugepageBacked =
 using ScopedFillerPreferReleasedOverDonated =
     ScopedParameter<TCMalloc_Internal_GetFillerPreferReleasedOverDonated,
                     TCMalloc_Internal_SetFillerPreferReleasedOverDonated>;
+using ScopedRoundEnormousAllocsToHugepage =
+    ScopedParameter<TCMalloc_Internal_GetRoundEnormousAllocsToHugepage,
+                    TCMalloc_Internal_SetRoundEnormousAllocsToHugepage>;
 
 inline void UnregisterRseq() {
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ

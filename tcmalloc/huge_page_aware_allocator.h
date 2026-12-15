@@ -34,6 +34,7 @@
 #include "tcmalloc/huge_allocator.h"
 #include "tcmalloc/huge_cache.h"
 #include "tcmalloc/huge_page_filler.h"
+#include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/allocation_guard.h"
@@ -93,9 +94,10 @@ class HugePageAwareAllocator final : public PageAllocatorInterface {
 
   static void operator delete(void*) { __builtin_trap(); }
 
-  // Allocate a run of "n" pages.  Returns zero if out of memory.
-  // Caller should not pass "n == 0" -- instead, n should have
-  // been rounded up already.
+  // Allocate a run of at least "n" pages.  The actual allocated page count is
+  // returned in `AllocationState::r.n` and must be preserved for `Delete`.
+  // Returns zero if out of memory.  Caller should not pass "n == 0" -- instead,
+  // n should have been rounded up already.
   [[nodiscard]] AllocationState New(Length n, SpanAllocInfo span_alloc_info)
       ABSL_LOCKS_EXCLUDED(pageheap_lock) override;
 
@@ -104,6 +106,10 @@ class HugePageAwareAllocator final : public PageAllocatorInterface {
   [[nodiscard]] AllocationState NewAligned(Length n, Length align,
                                            SpanAllocInfo span_alloc_info)
       ABSL_LOCKS_EXCLUDED(pageheap_lock) override;
+
+  // Returns the number of pages that a request of `n` pages will actually
+  // allocate.
+  [[nodiscard]] Length AllocatedPages(Length n) const;
 
   // Delete the span "[p, p+n-1]".
   // REQUIRES: span was returned by earlier call to New() and
@@ -668,6 +674,21 @@ HugePageAwareAllocator<Forwarder>::AllocRawHugepages(
 
 // public
 template <class Forwarder>
+inline Length HugePageAwareAllocator<Forwarder>::AllocatedPages(
+    Length n) const {
+  if (ABSL_PREDICT_FALSE(n > HugeRegion::size().in_pages() &&
+                         forwarder_.round_enormous_allocs_to_hugepage() ==
+                             RoundEnormousAllocsToHugepage::kEnabled)) {
+    const HugeLength hl = HLFromPages(n);
+    if (ABSL_PREDICT_TRUE(!hl.overflows())) {
+      return hl.in_pages();
+    }
+  }
+  return n;
+}
+
+// public
+template <class Forwarder>
 inline PageAllocatorInterface::AllocationState
 HugePageAwareAllocator<Forwarder>::New(Length n,
                                        SpanAllocInfo span_alloc_info) {
@@ -707,7 +728,7 @@ HugePageAwareAllocator<Forwarder>::LockAndAlloc(Length n,
 
   // In the worst case, we just fall back to directly allocating a run
   // of hugepages.
-  return AllocEnormous(n, span_alloc_info, from_released);
+  return AllocEnormous(AllocatedPages(n), span_alloc_info, from_released);
 }
 
 // public
@@ -725,7 +746,7 @@ HugePageAwareAllocator<Forwarder>::NewAligned(Length n, Length align,
   AllocationState f;
   {
     PageHeapSpinLockHolder l;
-    f = AllocRawHugepages(n, span_alloc_info, &from_released);
+    f = AllocRawHugepages(AllocatedPages(n), span_alloc_info, &from_released);
   }
   if (f) {
     Range r = f.r;

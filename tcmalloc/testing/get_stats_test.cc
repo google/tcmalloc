@@ -186,6 +186,9 @@ TEST_F(GetStatsTest, Pbtxt) {
                        "tcmalloc_filler_prefer_released_over_donated: ",
                        Parameters::filler_prefer_released_over_donated())));
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
+                       "tcmalloc_round_enormous_allocs_to_hugepage: ",
+                       Parameters::round_enormous_allocs_to_hugepage())));
+  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
                        "tcmalloc_min_free_bytes_to_break_dense_hugepage: ",
                        Parameters::min_free_bytes_to_break_dense_hugepage())));
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
@@ -272,6 +275,7 @@ TEST_F(GetStatsTest, Parameters) {
       Parameters::subrelease_order_by_allocation_time() ==
       tcmalloc_internal::SubreleaseOrderByAllocationTime::kEnabled;
   Parameters::set_subrelease_order_by_allocation_time(false);
+  ScopedRoundEnormousAllocsToHugepage round_enormous_allocs_to_hugepage(false);
   const size_t old_min_free_bytes_to_break_dense_hugepage =
       Parameters::min_free_bytes_to_break_dense_hugepage();
   Parameters::set_min_free_bytes_to_break_dense_hugepage(0);
@@ -375,6 +379,9 @@ TEST_F(GetStatsTest, Parameters) {
             R"(PARAMETER tcmalloc_subrelease_order_by_allocation_time 0)"));
     EXPECT_THAT(
         buf,
+        HasSubstr(R"(PARAMETER tcmalloc_round_enormous_allocs_to_hugepage 0)"));
+    EXPECT_THAT(
+        buf,
         HasSubstr(
             R"(PARAMETER tcmalloc_min_free_bytes_to_break_dense_hugepage 0)"));
     EXPECT_THAT(
@@ -406,6 +413,9 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_subrelease_order_by_allocation_time: false)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_round_enormous_allocs_to_hugepage: false)"));
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_min_free_bytes_to_break_dense_hugepage: 0)"));
@@ -474,6 +484,7 @@ TEST_F(GetStatsTest, Parameters) {
   Parameters::set_prefer_backed_filler_pages(true);
   Parameters::set_filler_prefer_released_over_donated(true);
   Parameters::set_subrelease_order_by_allocation_time(true);
+  Parameters::set_round_enormous_allocs_to_hugepage(true);
   Parameters::set_min_free_bytes_to_break_dense_hugepage(131072);
   Parameters::set_min_free_bytes_to_break_sparse_hugepage(65536);
   Parameters::set_reobserve_hugepage_backed(ReobserveHugepageBacked::kEnabled);
@@ -541,6 +552,9 @@ TEST_F(GetStatsTest, Parameters) {
             R"(PARAMETER tcmalloc_subrelease_order_by_allocation_time 1)"));
     EXPECT_THAT(
         buf,
+        HasSubstr(R"(PARAMETER tcmalloc_round_enormous_allocs_to_hugepage 1)"));
+    EXPECT_THAT(
+        buf,
         HasSubstr(
             R"(PARAMETER tcmalloc_min_free_bytes_to_break_dense_hugepage 131072)"));
     EXPECT_THAT(
@@ -593,6 +607,9 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_subrelease_order_by_allocation_time: true)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_round_enormous_allocs_to_hugepage: true)"));
     EXPECT_THAT(
         pbtxt,
         HasSubstr(

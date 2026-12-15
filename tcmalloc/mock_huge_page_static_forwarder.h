@@ -29,7 +29,6 @@
 #include "absl/base/internal/spinlock.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/hash/hash.h"
 #include "absl/numeric/bits.h"
 #include "absl/strings/string_view.h"
@@ -129,6 +128,9 @@ class FakeHugePageStaticForwarder : private Parameters {
       Parameters::preserve_donated_on_collapse()};
   FakeParameter<CollapseReleasedHugePages> collapse_released_hugepages{
       Parameters::collapse_released_hugepages()};
+  FakeParameter<RoundEnormousAllocsToHugepage>
+      round_enormous_allocs_to_hugepage{
+          Parameters::round_enormous_allocs_to_hugepage()};
   // NOLINTEND(readability-identifier-naming,google3-readability-class-member-naming)
 
   [[nodiscard]] bool release_succeeds() const { return release_succeeds_; }
@@ -189,10 +191,17 @@ class FakeHugePageStaticForwarder : private Parameters {
   [[nodiscard]] AddressRange AllocatePages(size_t bytes, size_t align,
                                            MemoryTag tag) {
     TC_CHECK(absl::has_single_bit(align), "align=%v", align);
+    constexpr uintptr_t kMaxAddress = uintptr_t{1} << kTagShift;
     uintptr_t allocation, aligned_allocation, new_allocation;
     do {
       allocation = fake_allocation_.load(std::memory_order_relaxed);
+      if (align > kMaxAddress || allocation > kMaxAddress - align) {
+        return AddressRange{nullptr, 0};
+      }
       aligned_allocation = (allocation + align - 1u) & ~(align - 1u);
+      if (bytes > kMaxAddress - aligned_allocation) {
+        return AddressRange{nullptr, 0};
+      }
       new_allocation = aligned_allocation + bytes;
     } while (!fake_allocation_.compare_exchange_weak(
         allocation, new_allocation, std::memory_order_relaxed));
@@ -204,22 +213,69 @@ class FakeHugePageStaticForwarder : private Parameters {
   }
 
   void MarkPagesResident(Range r) {
+    if (r.n == Length(0)) {
+      return;
+    }
     absl::base_internal::SpinLockHolder h(live_spans_lock_);
-    for (PageId p = r.p, end = r.p + r.n; p != end; ++p) {
-      non_resident_pages_.erase(p);
+    const PageId start = r.p;
+    const PageId end = r.p + r.n;
+    auto it = non_resident_ranges_.lower_bound(start);
+    if (it != non_resident_ranges_.begin()) {
+      auto prev = it;
+      --prev;
+      const PageId prev_end = prev->first + prev->second;
+      if (prev_end > start) {
+        prev->second = start - prev->first;
+        if (prev_end > end) {
+          non_resident_ranges_.emplace_hint(it, end, prev_end - end);
+          return;
+        }
+      }
+    }
+    while (it != non_resident_ranges_.end() && it->first < end) {
+      const PageId it_end = it->first + it->second;
+      if (it_end <= end) {
+        it = non_resident_ranges_.erase(it);
+      } else {
+        auto next = non_resident_ranges_.erase(it);
+        non_resident_ranges_.emplace_hint(next, end, it_end - end);
+        break;
+      }
     }
   }
 
   void MarkPagesNonResident(Range r) {
-    absl::base_internal::SpinLockHolder h(live_spans_lock_);
-    for (PageId p = r.p, end = r.p + r.n; p != end; ++p) {
-      non_resident_pages_.insert(p);
+    if (r.n == Length(0)) {
+      return;
     }
+    absl::base_internal::SpinLockHolder h(live_spans_lock_);
+    PageId start = r.p;
+    PageId end = r.p + r.n;
+    auto it = non_resident_ranges_.lower_bound(start);
+    if (it != non_resident_ranges_.begin()) {
+      auto prev = it;
+      --prev;
+      if (prev->first + prev->second >= start) {
+        start = prev->first;
+        end = std::max(end, prev->first + prev->second);
+        it = non_resident_ranges_.erase(prev);
+      }
+    }
+    while (it != non_resident_ranges_.end() && it->first <= end) {
+      end = std::max(end, it->first + it->second);
+      it = non_resident_ranges_.erase(it);
+    }
+    non_resident_ranges_.emplace_hint(it, start, end - start);
   }
 
   [[nodiscard]] bool IsPageResident(PageId p) const {
     absl::base_internal::SpinLockHolder h(live_spans_lock_);
-    return !non_resident_pages_.contains(p);
+    auto it = non_resident_ranges_.upper_bound(p);
+    if (it == non_resident_ranges_.begin()) {
+      return true;
+    }
+    --it;
+    return p >= it->first + it->second;
   }
 
   template <typename Fn>
@@ -348,9 +404,10 @@ class FakeHugePageStaticForwarder : private Parameters {
   std::map<PageId, Length, std::less<PageId>,
            AllocAdaptor<std::pair<const PageId, Length>>>
       live_spans_ ABSL_GUARDED_BY(live_spans_lock_);
-  absl::flat_hash_set<PageId, absl::Hash<PageId>, std::equal_to<PageId>,
-                      AllocAdaptor<PageId>>
-      non_resident_pages_ ABSL_GUARDED_BY(live_spans_lock_);
+  // Coalesced disjoint ranges of non-resident pages, keyed by first page.
+  std::map<PageId, Length, std::less<PageId>,
+           AllocAdaptor<std::pair<const PageId, Length>>>
+      non_resident_ranges_ ABSL_GUARDED_BY(live_spans_lock_);
   bool last_may_have_grown_{false};
 };
 

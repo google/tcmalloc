@@ -210,6 +210,15 @@ class Parameters {
     TCMalloc_Internal_SetSubreleaseOrderByAllocationTime(value);
   }
 
+  [[nodiscard]] static RoundEnormousAllocsToHugepage
+  round_enormous_allocs_to_hugepage() {
+    return round_enormous_allocs_to_hugepage_.load(std::memory_order_relaxed);
+  }
+
+  static void set_round_enormous_allocs_to_hugepage(bool value) {
+    TCMalloc_Internal_SetRoundEnormousAllocsToHugepage(value);
+  }
+
   [[nodiscard]] static MadviseRegionsNoHugepage
   madvise_cold_regions_nohugepage() {
     return madvise_cold_regions_nohugepage_.load(std::memory_order_relaxed);
@@ -404,6 +413,7 @@ class Parameters {
   friend void ::TCMalloc_Internal_SetPreferBackedFillerPages(bool v);
   friend void ::TCMalloc_Internal_SetFillerPreferReleasedOverDonated(bool v);
   friend void ::TCMalloc_Internal_SetSubreleaseOrderByAllocationTime(bool v);
+  friend void ::TCMalloc_Internal_SetRoundEnormousAllocsToHugepage(bool v);
   friend void ::TCMalloc_Internal_SetMadviseColdRegionsNoHugepage(bool v);
   friend void ::TCMalloc_Internal_SetMadviseSampledAllocations(
       tcmalloc::tcmalloc_internal::MadviseSampledAllocations v);
@@ -453,6 +463,8 @@ class Parameters {
       filler_prefer_released_over_donated_;
   static std::atomic<SubreleaseOrderByAllocationTime>
       subrelease_order_by_allocation_time_;
+  static std::atomic<RoundEnormousAllocsToHugepage>
+      round_enormous_allocs_to_hugepage_;
   static std::atomic<MadviseRegionsNoHugepage> madvise_cold_regions_nohugepage_;
   static std::atomic<ReobserveHugepageBacked> reobserve_hugepage_backed_;
   static std::atomic<CapacityControlMode> capacity_pi_;

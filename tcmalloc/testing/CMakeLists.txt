@@ -117,6 +117,7 @@ tcmalloc_cc_test(
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
     "tcmalloc::tcmalloc_internal_methods_only"
+    "tcmalloc::testing_testutil"
 )
 
 tcmalloc_cc_test(
