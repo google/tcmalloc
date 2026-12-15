@@ -241,7 +241,7 @@ class HugePageAwareAllocatorTest
     const PageId p = span.r.p;
     const PageId end = p + span.r.n;
     const size_t id = next_id_++;
-    total_ += n;
+    total_ += span.r.n;
     CheckStats();
     // Ensure all live allocations get distinct
     // ranges, without touching the memory itself

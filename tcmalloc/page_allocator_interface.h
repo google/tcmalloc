@@ -44,14 +44,16 @@ class PageAllocatorInterface {
     Range r;
     bool donated;
 
-    [[nodiscard]] operator bool() const {
+    [[nodiscard]] explicit operator bool() const {
       return ABSL_PREDICT_TRUE(r.p != PageId{0});
     }
   };
 
-  // Allocate a run of "n" pages. These pages would be allocated to a total of
-  // 'objects_per_span' objects. Returns zero if out of memory.  Caller should
-  // not pass "n == 0" -- instead, n should have been rounded up already.
+  // Allocate a run of at least "n" pages.  The actual allocated page count is
+  // returned in `AllocationState::r.n` and must be preserved for `Delete`.
+  // These pages would be allocated to a total of 'objects_per_span' objects.
+  // Returns zero if out of memory.  Caller should not pass "n == 0" -- instead,
+  // n should have been rounded up already.
   [[nodiscard]] virtual AllocationState New(Length n,
                                             SpanAllocInfo span_alloc_info)
       ABSL_LOCKS_EXCLUDED(pageheap_lock) = 0;

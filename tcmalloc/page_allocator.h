@@ -74,9 +74,10 @@ class PageAllocatorImpl {
  public:
   GOOGLE_MALLOC_SECTION PageAllocatorImpl();
   ~PageAllocatorImpl() = default;
-  // Allocate a run of "n" pages.  Returns zero if out of memory.
-  // Caller should not pass "n == 0" -- instead, n should have
-  // been rounded up already.
+  // Allocate a run of at least "n" pages.  The actual allocated page count is
+  // returned in `AllocationState::r.n` and must be preserved for `Delete`.
+  // Returns zero if out of memory.  Caller should not pass "n == 0" -- instead,
+  // n should have been rounded up already.
   //
   // Any address in the returned range is guaranteed to satisfy
   // GetMemoryTag(addr) == "tag".
@@ -345,7 +346,7 @@ PageAllocatorImpl<Forwarder>::New(Length n, SpanAllocInfo span_alloc_info,
                                   MemoryTag tag) {
   AllocationState res = impl(tag)->New(n, span_alloc_info);
   // Unaligned page heap allocations are aligned to a 1-page boundary.
-  InvokeNewHook(res, n, Length(1), span_alloc_info, tag);
+  InvokeNewHook(res, res ? res.r.n : n, Length(1), span_alloc_info, tag);
   return res;
 }
 
@@ -355,7 +356,7 @@ PageAllocatorImpl<Forwarder>::NewAligned(Length n, Length align,
                                          SpanAllocInfo span_alloc_info,
                                          MemoryTag tag) {
   AllocationState res = impl(tag)->NewAligned(n, align, span_alloc_info);
-  InvokeNewHook(res, n, align, span_alloc_info, tag);
+  InvokeNewHook(res, res ? res.r.n : n, align, span_alloc_info, tag);
   return res;
 }
 

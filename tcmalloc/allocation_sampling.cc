@@ -293,7 +293,7 @@ void MaybeUnsampleAllocation(Static& state, DynamicPolicy policy,
   if (!meta.sampled()) {
     if (ABSL_PREDICT_TRUE(size.has_value())) {
       const size_t maximum_size = meta.size().in_bytes();
-      const size_t minimum_size = maximum_size - (kPageSize - 1u);
+      const size_t minimum_size = MinLargeAllocationSize(meta.size());
 
       // *size should fall in [minimum_size, maximum_size], but a size of 0
       // bytes is rounded up to 1 page if overaligned, we must allow 0 bytes if

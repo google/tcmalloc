@@ -23,6 +23,7 @@
 #include "absl/base/nullability.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/internal/config.h"
+#include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/percpu.h"
 #include "tcmalloc/malloc_extension.h"
 #include "tcmalloc/pagemap.h"
@@ -84,6 +85,13 @@ ABSL_CONST_INIT ABSL_ATTRIBUTE_WEAK thread_local Sampler tcmalloc_sampler
                                               size_t requested_size,
                                               size_t weight, size_t size_class,
                                               Range r, bool donated);
+
+// Returns the minimum requested byte size that could have produced an
+// unsampled large allocation of `span_pages` pages.
+[[nodiscard]] inline size_t MinLargeAllocationSize(Length span_pages) {
+  TC_ASSERT_GE(span_pages, Length(1));
+  return span_pages.in_bytes() - (kPageSize - 1u);
+}
 
 void MaybeUnsampleAllocation(Static& state, DynamicPolicy policy,
                              void* absl_nonnull ptr, std::optional<size_t> size,

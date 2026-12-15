@@ -31,7 +31,8 @@ enum class PageReleaseReason : uint8_t;
 // Hook invoked after Span allocation attempts in PageAllocator::New and
 // PageAllocator::NewAligned.
 // - start_page_index is 0 if allocation returned nullptr.
-// - n is the requested size in pages.
+// - n is the allocated size in pages (or the requested size if allocation
+//   returned nullptr).
 // - align is the requested alignment in pages (1 for standard unaligned New,
 //   or e.g. kPagesPerHugePage for NewAligned).
 // - objects_per_span and density are from SpanAllocInfo.

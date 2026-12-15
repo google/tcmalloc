@@ -686,10 +686,11 @@ ABSL_ATTRIBUTE_NOINLINE sized_ptr_t do_malloc_pages(size_t size, ssize_t weight,
           num_pages, align, {1, AccessDensityPrediction::kSparse}, tag);
   if (!alloc_res) return {nullptr, 0};
 
+  TC_ASSERT_GE(alloc_res.r.n, num_pages);
   // Set capacity to the exact size for a page allocation.  This needs to be
   // revisited if we introduce gwp-asan sampling / guarded allocations to
   // do_malloc_pages().
-  sized_ptr_t res{alloc_res.r.start_addr(), num_pages.in_bytes()};
+  sized_ptr_t res{alloc_res.r.start_addr(), alloc_res.r.in_bytes()};
   TC_ASSERT(!ColdFeatureActive() ||
             tag == GetMemoryTag(alloc_res.r.start_addr()));
 
@@ -698,8 +699,10 @@ ABSL_ATTRIBUTE_NOINLINE sized_ptr_t do_malloc_pages(size_t size, ssize_t weight,
         SampleifyAllocation(tc_globals, policy, size, weight,
                             /*size_class=*/0, alloc_res.r, alloc_res.donated);
     TC_CHECK_EQ(res.p, ptr.p);
+    TC_CHECK_EQ(res.n, ptr.n);
   } else {
-    tc_globals.pagemap().SetLarge(alloc_res.r.p, num_pages, alloc_res.donated);
+    tc_globals.pagemap().SetLarge(alloc_res.r.p, alloc_res.r.n,
+                                  alloc_res.donated);
   }
 
   return res;
@@ -1133,7 +1136,7 @@ bool CorrectSize(const void* ptr, const size_t provided_size, Policy policy) {
           tc_globals.guardedpage_allocator().GetRequestedSize(ptr);
     } else {
       maximum_size = meta.size().in_bytes();
-      minimum_size = maximum_size - kPageSize + 1;
+      minimum_size = MinLargeAllocationSize(meta.size());
       if (ABSL_PREDICT_FALSE(static_cast<size_t>(policy.align()) > kPageSize) &&
           maximum_size == kPageSize) {
         // If the allocation has extreme alignment requirements, we will

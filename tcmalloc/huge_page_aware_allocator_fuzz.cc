@@ -1105,7 +1105,7 @@ void Alloc::Perform(State& state) const {
   if (!s) {
     return;
   }
-  TC_CHECK_EQ(s.r.n, len);
+  TC_CHECK_GE(s.r.n, len);
   TC_CHECK(GetMemoryTag(s.r.p.start_addr()) == state.tag);
   if (align > Length(1)) {
     // NewAligned requires a power-of-two alignment; honor the largest one the
