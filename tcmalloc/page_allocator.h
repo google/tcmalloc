@@ -17,6 +17,7 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -488,12 +489,17 @@ inline void PageAllocatorImpl<Forwarder>::PrintInPbtxt(
 template <typename Forwarder>
 inline void PageAllocatorImpl<Forwarder>::set_limit(size_t limit,
                                                     LimitKind limit_kind) {
+  TC_ASSERT_LT(limit_kind, kNumLimits);
   PageHeapSpinLockHolder h;
-  limits_[limit_kind] = limit;
-  if (limits_[kHard] < limits_[kSoft]) {
-    // Soft limit can not be higher than hard limit.
-    limits_[kSoft] = limits_[kHard];
+  // Soft limit can not be higher than hard limit.
+  if (limit_kind == kSoft) {
+    limit = std::min(limit, limits_[kHard]);
   }
+  if (limits_[limit_kind] == limit) {
+    return;
+  }
+  limits_[limit_kind] = limit;
+  limits_[kSoft] = std::min(limits_[kSoft], limits_[kHard]);
   // Attempt to shed memory to get below the new limit.
   ShrinkToUsageLimit(Length(0), /*may_have_grown=*/true);
 }
