@@ -220,8 +220,7 @@ void Parameters::InitializeFromExperiments() {
   if (IsExperimentActive(Experiment::TCMALLOC_SONIC_PGHO_COLD_HINT_ABLATION)) {
     min_hot_access_hint_.store(static_cast<tcmalloc::hot_cold_t>(1),
                                std::memory_order_relaxed);
-  } else if (IsExperimentActive(Experiment::TCMALLOC_PGHO_EXPERIMENT)
-  ) {
+  } else if (IsExperimentActive(Experiment::TCMALLOC_PGHO_EXPERIMENT)) {
     min_hot_access_hint_.store(static_cast<tcmalloc::hot_cold_t>(2),
                                std::memory_order_relaxed);
   }
