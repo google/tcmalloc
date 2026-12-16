@@ -252,6 +252,12 @@ test_variants = [
         "tags": ["noubsan"],
     },
     {
+        "name": "tcmalloc_non_flexible_size_classes",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"TCMALLOC_NON_FLEXIBLE_SIZE_CLASSES": "1"},
+    },
+    {
         "name": "defer_per_cpu_caches",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],

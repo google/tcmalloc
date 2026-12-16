@@ -318,6 +318,15 @@ function(tcmalloc_cc_test_variants)
     DEPS ${TCMALLOC_DEPS} tcmalloc::tcmalloc_no_write_prefetch tcmalloc::common_no_write_prefetch
     ENV ${TCMALLOC_ENV}
   )
+  tcmalloc_cc_test(NAME ${TCMALLOC_NAME}_tcmalloc_non_flexible_size_classes
+    ${EXTRA_ARGS}
+    SRCS ${TCMALLOC_SRCS}
+    HDRS ${TCMALLOC_HDRS}
+    COPTS ${TCMALLOC_COPTS}
+    LINKOPTS ${TCMALLOC_LINKOPTS}
+    DEPS ${TCMALLOC_DEPS} tcmalloc::tcmalloc tcmalloc::common_8k_pages
+    ENV ${TCMALLOC_ENV} "TCMALLOC_NON_FLEXIBLE_SIZE_CLASSES=1"
+  )
   tcmalloc_cc_test(NAME ${TCMALLOC_NAME}_defer_per_cpu_caches
     ${EXTRA_ARGS}
     SRCS ${TCMALLOC_SRCS}
@@ -637,6 +646,13 @@ function(tcmalloc_cc_binary_variants)
     COPTS ${TCMALLOC_COPTS} -DTCMALLOC_INTERNAL_8K_PAGES -DTCMALLOC_INTERNAL_WRITE_PREFETCH=0
     LINKOPTS ${TCMALLOC_LINKOPTS}
     DEPS ${TCMALLOC_DEPS} tcmalloc::tcmalloc_no_write_prefetch tcmalloc::common_no_write_prefetch
+  )
+  tcmalloc_cc_binary(NAME ${TCMALLOC_NAME}_tcmalloc_non_flexible_size_classes
+    SRCS ${TCMALLOC_SRCS}
+    HDRS ${TCMALLOC_HDRS}
+    COPTS ${TCMALLOC_COPTS}
+    LINKOPTS ${TCMALLOC_LINKOPTS}
+    DEPS ${TCMALLOC_DEPS} tcmalloc::tcmalloc tcmalloc::common_8k_pages
   )
   tcmalloc_cc_binary(NAME ${TCMALLOC_NAME}_defer_per_cpu_caches
     SRCS ${TCMALLOC_SRCS}
