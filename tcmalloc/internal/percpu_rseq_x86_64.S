@@ -98,6 +98,7 @@
   .type  label##_trampoline, @function;                           \
 label##_trampoline:                                               \
   CFI(.cfi_startproc);                                            \
+  _CET_ENDBR;                                                     \
   jmp .L##label##_abort;                                          \
   CFI(.cfi_endproc);                                              \
   .size label##_trampoline, . - label##_trampoline;
@@ -260,6 +261,7 @@ ENCODE_SIZE(tcmalloc_internal_tls_fetch_pic)
   .type  TcmallocSlab_Internal_PushBatch, @function
 TcmallocSlab_Internal_PushBatch:
   CFI(.cfi_startproc)
+  _CET_ENDBR
   START_RSEQ(TcmallocSlab_Internal_PushBatch);
   FETCH_SLABS(%r8);
   btrq $TCMALLOC_CACHED_SLABS_BIT, %r8;
@@ -327,6 +329,7 @@ DEFINE_UPSTREAM_CS(TcmallocSlab_Internal_PushBatch)
   .type  TcmallocSlab_Internal_PopBatch, @function
 TcmallocSlab_Internal_PopBatch:
   CFI(.cfi_startproc)
+  _CET_ENDBR
   START_RSEQ(TcmallocSlab_Internal_PopBatch);
   FETCH_SLABS(%r8);
   xorq %rax, %rax;
