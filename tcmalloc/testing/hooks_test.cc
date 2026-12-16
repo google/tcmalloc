@@ -629,6 +629,76 @@ TEST(TCMallocTest, MarkThreadBusy) {
   log_hooks = false;
 }
 
+TEST(HooksTest, SingleAndMultiHookInvocationAndTransition) {
+  if (kSanitizerPresent) {
+    GTEST_SKIP() << "Sanitizers intercept malloc/new";
+  }
+
+  static thread_local int new_count1 = 0;
+  static thread_local int new_count2 = 0;
+  static thread_local int del_count1 = 0;
+  static thread_local int del_count2 = 0;
+
+  const auto new_hook1 = [](const MallocHook::NewInfo&) { ++new_count1; };
+  const auto new_hook2 = [](const MallocHook::NewInfo&) { ++new_count2; };
+  const auto del_hook1 = [](const MallocHook::DeleteInfo&) { ++del_count1; };
+  const auto del_hook2 = [](const MallocHook::DeleteInfo&) { ++del_count2; };
+
+  constexpr int kIters = 1000;
+  auto run_alloc_free = []() {
+    for (int i = 0; i < kIters; ++i) {
+      void* p = ::operator new(64);
+      benchmark::DoNotOptimize(p);
+      ::operator delete(p, 64);
+    }
+  };
+
+  // Warm up unhooked fast path (bit 63 cached).
+  run_alloc_free();
+
+  // Single hook (exercises bit-62 hooked slab cache + HookList single-hook
+  // fast path).
+  new_count1 = new_count2 = del_count1 = del_count2 = 0;
+  ASSERT_TRUE(MallocHook::AddNewHook(new_hook1));
+  ASSERT_TRUE(MallocHook::AddDeleteHook(del_hook1));
+  run_alloc_free();
+  EXPECT_GE(new_count1, kIters);
+  EXPECT_GE(del_count1, kIters);
+  EXPECT_EQ(new_count2, 0);
+  EXPECT_EQ(del_count2, 0);
+
+  // Two hooks (exercises HookList::InvokeSlowMulti).
+  new_count1 = new_count2 = del_count1 = del_count2 = 0;
+  ASSERT_TRUE(MallocHook::AddNewHook(new_hook2));
+  ASSERT_TRUE(MallocHook::AddDeleteHook(del_hook2));
+  run_alloc_free();
+  EXPECT_GE(new_count1, kIters);
+  EXPECT_GE(new_count2, kIters);
+  EXPECT_GE(del_count1, kIters);
+  EXPECT_GE(del_count2, kIters);
+
+  // Remove slot 0 while slot 1 remains active (priv_end == 2, priv_data[0] ==
+  // nullptr).
+  ASSERT_TRUE(MallocHook::RemoveNewHook(new_hook1));
+  ASSERT_TRUE(MallocHook::RemoveDeleteHook(del_hook1));
+  new_count1 = new_count2 = del_count1 = del_count2 = 0;
+  run_alloc_free();
+  EXPECT_EQ(new_count1, 0);
+  EXPECT_EQ(del_count1, 0);
+  EXPECT_GE(new_count2, kIters);
+  EXPECT_GE(del_count2, kIters);
+
+  // Remove remaining hooks and verify clean transition back to unhooked path.
+  ASSERT_TRUE(MallocHook::RemoveNewHook(new_hook2));
+  ASSERT_TRUE(MallocHook::RemoveDeleteHook(del_hook2));
+  new_count1 = new_count2 = del_count1 = del_count2 = 0;
+  run_alloc_free();
+  EXPECT_EQ(new_count1, 0);
+  EXPECT_EQ(new_count2, 0);
+  EXPECT_EQ(del_count1, 0);
+  EXPECT_EQ(del_count2, 0);
+}
+
 TEST(HooksTest, AllocationInHookFails) {
 #ifdef NDEBUG
   GTEST_SKIP() << "Skipping debug death test in opt build.";

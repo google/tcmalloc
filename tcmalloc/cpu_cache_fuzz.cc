@@ -355,7 +355,10 @@ class State {
     fake_cpu_.reset();
     fake_cpu_.emplace(current_cpu_);
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ
-    TC_CHECK_EQ(subtle::percpu::tcmalloc_slabs & TCMALLOC_CACHED_SLABS_MASK, 0);
+    TC_CHECK_EQ(
+        subtle::percpu::tcmalloc_slabs &
+            (TCMALLOC_CACHED_SLABS_MASK | TCMALLOC_HOOKS_CACHED_SLABS_MASK),
+        0);
 #endif
   }
 

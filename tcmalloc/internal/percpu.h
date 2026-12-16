@@ -32,6 +32,12 @@
 // The bit denotes that tcmalloc_rseq.slabs contains valid slabs offset.
 #define TCMALLOC_CACHED_SLABS_BIT 63
 #define TCMALLOC_CACHED_SLABS_MASK (1ul << TCMALLOC_CACHED_SLABS_BIT)
+// Tag bit used when malloc hooks are active: keeps fast-path Push/Pop off bit
+// 63 while allowing PushHooked/PopHooked to reuse the cached slab address.
+// Kernel updates to __rseq_abi.cpu_id_start (< 2^30) clear both bits 63 and 62.
+#define TCMALLOC_HOOKS_CACHED_SLABS_BIT 62
+#define TCMALLOC_HOOKS_CACHED_SLABS_MASK \
+  (1ul << TCMALLOC_HOOKS_CACHED_SLABS_BIT)
 
 // TCMALLOC_INTERNAL_PERCPU_HWASAN is derived from compiler predefined macros
 // rather than ABSL_HAVE_HWADDRESS_SANITIZER, since this header must evaluate
