@@ -284,6 +284,10 @@ static absl::string_view SizeClassConfigurationString(
       return "SIZE_CLASS_FLEXIBLE_NO_REUSE";
     case SizeClassConfiguration::kFlexibleNoReuseNo4056:
       return "SIZE_CLASS_FLEXIBLE_NO_REUSE_NO_40_56";
+    case SizeClassConfiguration::kAlignAware:
+      return "SIZE_CLASS_ALIGN_AWARE";
+    case SizeClassConfiguration::kAlignAware2:
+      return "SIZE_CLASS_ALIGN_AWARE_2";
   }
 
   ASSUME(false);
