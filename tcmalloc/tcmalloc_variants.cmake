@@ -352,7 +352,7 @@ function(tcmalloc_cc_test_variants)
     COPTS ${TCMALLOC_COPTS}
     LINKOPTS ${TCMALLOC_LINKOPTS}
     DEPS ${TCMALLOC_DEPS} tcmalloc::tcmalloc tcmalloc::common_8k_pages
-    ENV ${TCMALLOC_ENV} "BORG_EXPERIMENTS=TCMALLOC_SONIC_FILLER_PREFER_RELEASED_OVER_DONATED"
+    ENV ${TCMALLOC_ENV} "BORG_DISABLE_EXPERIMENTS=TCMALLOC_SONIC_FILLER_PREFER_RELEASED_OVER_DONATED"
   )
   tcmalloc_cc_test(NAME ${TCMALLOC_NAME}_tcmalloc_fix_max_capacity_bug_ablation
     ${EXTRA_ARGS}
