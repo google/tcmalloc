@@ -509,8 +509,13 @@ inline void CentralFreeList<Forwarder>::Init(
       objects_per_span_ <= 2 * SpanPriority::kNumLists;
 
   TC_ASSERT_LE(absl::bit_width(objects_per_span_), kSpanUtilBucketCapacity);
+  // Cold size classes are backed by MADV_NOHUGEPAGE (4 KiB) pages, where
+  // returning any span already allows subrelease without draining a 2 MiB
+  // hugepage, so keep pure span-utilization prioritization.
   cfl_hugepage_occupancy_prioritization_ =
-      cfl_hugepage_occupancy_prioritization;
+      IsColdSizeClass(size_class)
+          ? CflHugepageOccupancyPrioritization::kDisabled
+          : cfl_hugepage_occupancy_prioritization;
 }
 
 template <class Forwarder>

@@ -27,7 +27,8 @@ namespace tcmalloc::tcmalloc_internal::central_freelist_internal {
 static constexpr size_t kFewObjectsAllocMaxLimit = 16;
 
 // Whether CentralFreeList also prioritizes spans by the occupancy of the
-// hugepage they reside on.
+// hugepage they reside on. Ignored for cold size classes, which are backed by
+// MADV_NOHUGEPAGE pages.
 enum class CflHugepageOccupancyPrioritization : bool {
   kDisabled = false,
   kEnabled = true

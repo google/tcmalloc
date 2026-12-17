@@ -393,11 +393,12 @@ PriorityOrder ComparePriority(TypeParam& e, size_t a, size_t b,
 }
 
 // A span gains priority as more of its objects are allocated.  Without hugepage
-// occupancy prioritization, spans with few objects strictly gain priority with
-// each allocated object up to kNumLists, and other spans do so at each power of
-// two up to 2^(kNumLists - 1).  With hugepage occupancy prioritization,
-// utilization buckets are folded into fewer span tiers, so priority is
-// non-decreasing across those boundaries and strictly increases at least once.
+// occupancy prioritization (or for cold size classes, which ignore it), spans
+// with few objects strictly gain priority with each allocated object up to
+// kNumLists, and other spans do so at each power of two up to
+// 2^(kNumLists - 1).  With hugepage occupancy prioritization, utilization
+// buckets are folded into fewer span tiers, so priority is non-decreasing
+// across those boundaries and strictly increases at least once.
 TEST_P(CentralFreeListTest, FullerSpanIsPreferred) {
 #if ABSL_HAVE_HWADDRESS_SANITIZER
   GTEST_SKIP()
@@ -406,43 +407,57 @@ TEST_P(CentralFreeListTest, FullerSpanIsPreferred) {
 
   const CflHugepageOccupancyPrioritization prioritization =
       std::get<1>(GetParam());
-  TypeParam e(std::get<0>(GetParam()).size, std::get<0>(GetParam()).bytes,
-              std::get<0>(GetParam()).num_to_move, prioritization);
-  const bool few_objects = e.objects_per_span() <= 2 * SpanPriority::kNumLists;
-  const size_t max_allocated = few_objects
-                                   ? SpanPriority::kNumLists
-                                   : size_t{1} << (SpanPriority::kNumLists - 1);
-  const bool strict_every_step =
-      prioritization == CflHugepageOccupancyPrioritization::kDisabled;
-  bool saw_strict_increase = false;
-
-  // Step through each utilization bucket boundary, linearly for few-object
-  // spans and by powers of two otherwise. At each boundary, compare `allocated`
-  // against `allocated - 1` to verify that InsertRange and Populate agree.
-  // Priority must strictly increase at each step, or remain non-decreasing when
-  // buckets are folded into span tiers.
-  for (size_t allocated = 2;
-       allocated < e.objects_per_span() && allocated <= max_allocated;
-       allocated = few_objects ? allocated + 1 : 2 * allocated) {
-    const PriorityOrder insert_order =
-        ComparePriority(e, allocated, allocated - 1, InsertSpan);
-    const PriorityOrder populate_order =
-        ComparePriority(e, allocated, allocated - 1, PopulateSpan);
-    EXPECT_EQ(populate_order, insert_order)
-        << allocated << " allocated objects";
-    if (strict_every_step) {
-      EXPECT_EQ(insert_order, PriorityOrder::kHigher)
-          << allocated << " allocated objects";
-    } else {
-      EXPECT_NE(insert_order, PriorityOrder::kLower)
-          << allocated << " allocated objects";
-    }
-    if (insert_order == PriorityOrder::kHigher) {
-      saw_strict_increase = true;
-    }
+  std::vector<size_t> size_classes = {TypeParam::kSizeClass};
+  if (kHasColdClasses &&
+      prioritization == CflHugepageOccupancyPrioritization::kEnabled) {
+    size_classes.push_back(kColdClassesStart);
   }
-  if (e.objects_per_span() >= 3) {
-    EXPECT_TRUE(saw_strict_increase);
+  for (size_t size_class : size_classes) {
+    SCOPED_TRACE(absl::StrCat("size_class=", size_class));
+    TypeParam e(std::get<0>(GetParam()).size, std::get<0>(GetParam()).bytes,
+                std::get<0>(GetParam()).num_to_move, prioritization, kPageSize,
+                size_class);
+    const bool few_objects =
+        e.objects_per_span() <= 2 * SpanPriority::kNumLists;
+    const size_t max_allocated =
+        few_objects ? SpanPriority::kNumLists
+                    : size_t{1} << (SpanPriority::kNumLists - 1);
+    const bool strict_every_step =
+        prioritization == CflHugepageOccupancyPrioritization::kDisabled ||
+        IsColdSizeClass(size_class);
+    if (strict_every_step) {
+      EXPECT_CALL(e.forwarder(), HugepageUsedPages).Times(0);
+    }
+    bool saw_strict_increase = false;
+
+    // Step through each utilization bucket boundary, linearly for few-object
+    // spans and by powers of two otherwise. At each boundary, compare
+    // `allocated` against `allocated - 1` to verify that InsertRange and
+    // Populate agree. Priority must strictly increase at each step, or remain
+    // non-decreasing when buckets are folded into span tiers.
+    for (size_t allocated = 2;
+         allocated < e.objects_per_span() && allocated <= max_allocated;
+         allocated = few_objects ? allocated + 1 : 2 * allocated) {
+      const PriorityOrder insert_order =
+          ComparePriority(e, allocated, allocated - 1, InsertSpan);
+      const PriorityOrder populate_order =
+          ComparePriority(e, allocated, allocated - 1, PopulateSpan);
+      EXPECT_EQ(populate_order, insert_order)
+          << allocated << " allocated objects";
+      if (strict_every_step) {
+        EXPECT_EQ(insert_order, PriorityOrder::kHigher)
+            << allocated << " allocated objects";
+      } else {
+        EXPECT_NE(insert_order, PriorityOrder::kLower)
+            << allocated << " allocated objects";
+      }
+      if (insert_order == PriorityOrder::kHigher) {
+        saw_strict_increase = true;
+      }
+    }
+    if (e.objects_per_span() >= 3) {
+      EXPECT_TRUE(saw_strict_increase);
+    }
   }
 }
 
@@ -717,7 +732,6 @@ TEST_P(CentralFreeListTest, HookTracing) {
   EXPECT_TRUE(e.forwarder().insert_range_hooks_.Remove(insert_hook));
   EXPECT_TRUE(e.forwarder().remove_range_hooks_.Remove(remove_hook));
 }
-
 
 TEST_P(CentralFreeListTest, SpanAllocationTracker) {
 #if ABSL_HAVE_HWADDRESS_SANITIZER
