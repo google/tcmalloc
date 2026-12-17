@@ -217,6 +217,9 @@ class RawMockStaticForwarder : public FakeStaticForwarder {
           return FakeStaticForwarder::MapObjectsToSpans(batch, spans,
                                                         expected_size_class);
         });
+    ON_CALL(*this, HugepageUsedPages).WillByDefault([this](PageId p) {
+      return FakeStaticForwarder::HugepageUsedPages(p);
+    });
     ON_CALL(*this, AllocateSpan)
         .WillByDefault([this](int size_class, size_t objects_per_span,
                               Length pages_per_span) {
@@ -238,6 +241,7 @@ class RawMockStaticForwarder : public FakeStaticForwarder {
                size_t page_size));
   MOCK_METHOD(void, MapObjectsToSpans,
               (absl::Span<void*> batch, Span** spans, int expected_size_class));
+  MOCK_METHOD(Length, HugepageUsedPages, (PageId p));
   MOCK_METHOD(Span*, AllocateSpan,
               (int size_class, size_t objects_per_span, Length pages_per_span));
   MOCK_METHOD(void, DeallocateSpans,
@@ -270,10 +274,10 @@ class FakeCentralFreeListEnvironment {
       size_t class_size, Bytes span_bytes, size_t num_objects_to_move,
       central_freelist_internal::CflHugepageOccupancyPrioritization
           cfl_hugepage_occupancy_prioritization,
-      size_t page_size = kPageSize)
+      size_t page_size = kPageSize, size_t size_class = kSizeClass)
       : batch_size_(num_objects_to_move) {
     forwarder().Init(class_size, span_bytes, num_objects_to_move, page_size);
-    cache_.Init(kSizeClass, cfl_hugepage_occupancy_prioritization);
+    cache_.Init(size_class, cfl_hugepage_occupancy_prioritization);
   }
 
   ~FakeCentralFreeListEnvironment() { EXPECT_EQ(cache_.length(), 0); }
