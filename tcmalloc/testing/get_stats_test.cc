@@ -43,6 +43,7 @@
 namespace tcmalloc {
 namespace {
 
+using tcmalloc_internal::EnableUnfilteredCollapse;
 using tcmalloc_internal::MadviseSampledAllocations;
 using tcmalloc_internal::Parameters;
 using tcmalloc_internal::ReobserveHugepageBacked;
@@ -195,7 +196,12 @@ TEST_F(GetStatsTest, Pbtxt) {
                        "tcmalloc_min_free_bytes_to_break_sparse_hugepage: ",
                        Parameters::min_free_bytes_to_break_sparse_hugepage())));
 
-  EXPECT_THAT(buf, HasSubstr("tcmalloc_enable_unfiltered_collapse: false"));
+  EXPECT_THAT(buf,
+              HasSubstr(absl::StrCat("tcmalloc_enable_unfiltered_collapse: ",
+                                     Parameters::enable_unfiltered_collapse() ==
+                                             EnableUnfilteredCollapse::kEnabled
+                                         ? "true"
+                                         : "false")));
   if (MallocExtension::PerCpuCachesActive()) {
     EXPECT_THAT(buf, ContainsRegex("cpu_caches_touched: [0-9]+"));
     EXPECT_THAT(buf, ContainsRegex("max_cpu_cache_touched: [0-9]+"));
@@ -276,6 +282,7 @@ TEST_F(GetStatsTest, Parameters) {
       tcmalloc_internal::SubreleaseOrderByAllocationTime::kEnabled;
   Parameters::set_subrelease_order_by_allocation_time(false);
   ScopedRoundEnormousAllocsToHugepage round_enormous_allocs_to_hugepage(false);
+  ScopedEnableUnfilteredCollapse enable_unfiltered_collapse(false);
   const size_t old_min_free_bytes_to_break_dense_hugepage =
       Parameters::min_free_bytes_to_break_dense_hugepage();
   Parameters::set_min_free_bytes_to_break_dense_hugepage(0);
@@ -416,6 +423,8 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_round_enormous_allocs_to_hugepage: false)"));
+    EXPECT_THAT(pbtxt,
+                HasSubstr(R"(tcmalloc_enable_unfiltered_collapse: false)"));
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_min_free_bytes_to_break_dense_hugepage: 0)"));
@@ -485,6 +494,8 @@ TEST_F(GetStatsTest, Parameters) {
   Parameters::set_filler_prefer_released_over_donated(true);
   Parameters::set_subrelease_order_by_allocation_time(true);
   Parameters::set_round_enormous_allocs_to_hugepage(true);
+  Parameters::set_enable_unfiltered_collapse(
+      EnableUnfilteredCollapse::kEnabled);
   Parameters::set_min_free_bytes_to_break_dense_hugepage(131072);
   Parameters::set_min_free_bytes_to_break_sparse_hugepage(65536);
   Parameters::set_reobserve_hugepage_backed(ReobserveHugepageBacked::kEnabled);
@@ -554,6 +565,8 @@ TEST_F(GetStatsTest, Parameters) {
         buf,
         HasSubstr(R"(PARAMETER tcmalloc_round_enormous_allocs_to_hugepage 1)"));
     EXPECT_THAT(
+        buf, HasSubstr(R"(PARAMETER tcmalloc_enable_unfiltered_collapse 1)"));
+    EXPECT_THAT(
         buf,
         HasSubstr(
             R"(PARAMETER tcmalloc_min_free_bytes_to_break_dense_hugepage 131072)"));
@@ -610,6 +623,8 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_round_enormous_allocs_to_hugepage: true)"));
+    EXPECT_THAT(pbtxt,
+                HasSubstr(R"(tcmalloc_enable_unfiltered_collapse: true)"));
     EXPECT_THAT(
         pbtxt,
         HasSubstr(

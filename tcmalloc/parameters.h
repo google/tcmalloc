@@ -138,6 +138,11 @@ class Parameters {
     return enable_unfiltered_collapse_.load(std::memory_order_relaxed);
   }
 
+  static void set_enable_unfiltered_collapse(EnableUnfilteredCollapse value) {
+    const bool enabled = value == EnableUnfilteredCollapse::kEnabled;
+    TCMalloc_Internal_SetEnableUnfilteredCollapse(enabled);
+  }
+
   [[nodiscard]] static PreserveDonatedOnCollapse
   preserve_donated_on_collapse() {
     return preserve_donated_on_collapse_.load(std::memory_order_relaxed);

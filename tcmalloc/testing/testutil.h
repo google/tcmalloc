@@ -205,6 +205,9 @@ using ScopedFillerPreferReleasedOverDonated =
 using ScopedRoundEnormousAllocsToHugepage =
     ScopedParameter<TCMalloc_Internal_GetRoundEnormousAllocsToHugepage,
                     TCMalloc_Internal_SetRoundEnormousAllocsToHugepage>;
+using ScopedEnableUnfilteredCollapse =
+    ScopedParameter<TCMalloc_Internal_GetEnableUnfilteredCollapse,
+                    TCMalloc_Internal_SetEnableUnfilteredCollapse>;
 
 inline void UnregisterRseq() {
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ

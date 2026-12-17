@@ -163,6 +163,12 @@ void Parameters::InitializeFromExperiments() {
   }
 
   if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_ENABLE_UNFILTERED_COLLAPSE)) {
+    enable_unfiltered_collapse_.store(EnableUnfilteredCollapse::kEnabled,
+                                      std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
           Experiment::TCMALLOC_SONIC_PRESERVE_DONATED_ON_COLLAPSE)) {
     preserve_donated_on_collapse_.store(PreserveDonatedOnCollapse::kEnabled,
                                         std::memory_order_relaxed);
@@ -843,11 +849,13 @@ void TCMalloc_Internal_SetBackSizeThresholdBytes(int32_t v) {
 }
 
 bool TCMalloc_Internal_GetEnableUnfilteredCollapse() {
+  tc_globals.InitIfNecessary();
   return Parameters::enable_unfiltered_collapse() ==
          EnableUnfilteredCollapse::kEnabled;
 }
 
 void TCMalloc_Internal_SetEnableUnfilteredCollapse(bool v) {
+  tc_globals.InitIfNecessary();
   Parameters::enable_unfiltered_collapse_.store(
       v ? EnableUnfilteredCollapse::kEnabled
         : EnableUnfilteredCollapse::kDisabled,
