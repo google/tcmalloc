@@ -22,6 +22,7 @@
 #include <new>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -174,6 +175,44 @@ TEST(MallocExtension, Properties) {
         properties.at("tcmalloc.metadata_arena_unallocated_bytes").value +
             properties.at("tcmalloc.metadata_arena_unavailable_bytes").value);
   }
+}
+
+TEST(MallocExtension, PeakMemoryUsageMatchesNumericProperty) {
+  if (kSanitizerPresent) {
+    GTEST_SKIP() << "Running under sanitizers";
+  }
+
+  // Disable profile sampling so subsequent allocations raise peak backed bytes
+  // without proportionally increasing sampled application bytes.
+  ScopedParameter<MallocExtension::GetProfileSamplingInterval,
+                  MallocExtension::SetProfileSamplingInterval>
+      disable_sampling(0);
+
+  constexpr size_t kChunkSize = 256 << 10;
+  constexpr size_t kNumChunks = 128;
+  std::vector<void*> allocs;
+  allocs.reserve(kNumChunks);
+  for (size_t i = 0; i < kNumChunks; ++i) {
+    void* volatile ptr = ::operator new(kChunkSize);
+    allocs.push_back(static_cast<void*>(ptr));
+  }
+
+  const std::optional<size_t> before =
+      MallocExtension::GetNumericProperty("generic.peak_memory_usage");
+  const auto properties = MallocExtension::GetProperties();
+  const std::optional<size_t> after =
+      MallocExtension::GetNumericProperty("generic.peak_memory_usage");
+
+  for (void* ptr : allocs) {
+    sized_delete(ptr, kChunkSize);
+  }
+
+  ASSERT_NE(before, std::nullopt);
+  ASSERT_NE(after, std::nullopt);
+  ASSERT_THAT(properties,
+              testing::Contains(testing::Key("generic.peak_memory_usage")));
+  EXPECT_GE(properties.at("generic.peak_memory_usage").value, *before);
+  EXPECT_LE(properties.at("generic.peak_memory_usage").value, *after);
 }
 
 // Test that when we resize the slab repeatedly, the metadata metric is
