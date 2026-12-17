@@ -428,8 +428,8 @@ class CentralFreeList {
   // batches.
   //
   // Index in this array corresponds to absl::bit_width(same_span), yielding
-  // 8 buckets total because same_span has range [0, 127] (assuming
-  // kMaxObjectsToMove is 128).
+  // 9 buckets total because same_span has range [0, 255] (assuming
+  // kMaxObjectsToMove is 256).
   //
   // TODO(b/527641380): Delete this after wrapping up optimizations.
   StatsCounter num_same_spans_[kSameSpanBucketCapacity];

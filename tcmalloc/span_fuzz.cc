@@ -128,7 +128,7 @@ struct State {
 };
 
 struct Alloc {
-  uint8_t count;
+  uint16_t count;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const Alloc& a) {
@@ -168,7 +168,7 @@ struct Shuffle {
 
 // Pushes objects into the Span using the ObjIdx interface.
 struct Dealloc {
-  uint8_t count;
+  uint16_t count;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const Dealloc& d) {
