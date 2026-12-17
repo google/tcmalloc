@@ -31,6 +31,7 @@
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/internal/atomic_stats_counter.h"
 #include "tcmalloc/internal/logging.h"
@@ -745,7 +746,8 @@ TEST(ShardedTransferCacheManagerTest, ShardsOnDemand) {
 
 class SingleInitFreeList : public MinimalFakeCentralFreeList {
  public:
-  void Init(size_t size_class) {
+  void Init(size_t size_class,
+            central_freelist_internal::CflHugepageOccupancyPrioritization) {
     TC_CHECK(!initialized_);
     initialized_ = true;
     size_class_ = size_class;

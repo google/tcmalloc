@@ -21,6 +21,7 @@
 #include "absl/base/internal/spinlock.h"
 #include "absl/types/span.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/static_forwarder.h"
 #include "tcmalloc/static_vars.h"  // IWYU pragma: keep
 
@@ -45,7 +46,8 @@ class FakeCentralFreeListBase {
   FakeCentralFreeListBase(const FakeCentralFreeListBase&) = delete;
   FakeCentralFreeListBase& operator=(const FakeCentralFreeListBase&) = delete;
 
-  static constexpr void Init(size_t) {}
+  static constexpr void Init(
+      size_t, central_freelist_internal::CflHugepageOccupancyPrioritization) {}
 };
 
 // CentralFreeList implementation that backs onto the system's malloc.

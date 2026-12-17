@@ -31,6 +31,7 @@
 #include "absl/types/span.h"
 #include "tcmalloc/arena.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/experiment.h"
 #include "tcmalloc/experiment_config.h"
@@ -69,7 +70,11 @@ class ProdCpuLayout {
 // Forwards calls to the unsharded TransferCache.
 class BackingTransferCache {
  public:
-  void Init(int size_class) { size_class_ = size_class; }
+  void Init(int size_class,
+            central_freelist_internal::CflHugepageOccupancyPrioritization
+                cfl_hugepage_occupancy_prioritization) {
+    size_class_ = size_class;
+  }
   void InsertRange(absl::Span<void*> batch) const;
   [[nodiscard]] int RemoveRange(absl::Span<void*> batch) const;
   [[nodiscard]] int size_class() const { return size_class_; }
@@ -569,7 +574,9 @@ class ABSL_CACHELINE_ALIGNED TransferCacheManagerBase {
   void Init() {
     for (int i = 0; i < kNumClasses; ++i) {
       new (&cache_[i].freelist) FreeList();
-      cache_[i].freelist.Init(i);
+      cache_[i].freelist.Init(
+          i, central_freelist_internal::CflHugepageOccupancyPrioritization::
+                 kDisabled);
     }
   }
 

@@ -35,6 +35,7 @@
 #include "absl/types/span.h"
 #include "benchmark/benchmark.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/internal/bytes.h"
 #include "tcmalloc/internal/config.h"
@@ -193,7 +194,8 @@ class BenchmarkEnv {
                size_t num_objects_to_move) {
     cache_.forwarder().Init(class_size, span_bytes, num_objects_to_move,
                             kPageSize);
-    cache_.Init(kSizeClass);
+    cache_.Init(kSizeClass, central_freelist_internal::
+                                CflHugepageOccupancyPrioritization::kDisabled);
   }
 
   CentralFreeList& central_freelist() { return cache_; }

@@ -20,6 +20,7 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <type_traits>
 
@@ -196,7 +197,8 @@ class RangeTracker {
       : bits_{}, longest_free_(N), nused_(0), nallocs_(0) {}
 
   [[nodiscard]] size_t size() const;
-  // Number of bits marked
+  // Number of bits marked.  Safe to read concurrently with a single writer;
+  // the returned value may be stale.
   [[nodiscard]] size_t used() const;
   // Longest contiguous range of clear bits.
   [[nodiscard]] size_t longest_free() const;
@@ -277,7 +279,10 @@ class RangeTracker {
   using Count = typename UnsignedTypeFittingSize::type;
 
   Count longest_free_;
-  Count nused_;
+  // Atomic so used() can be read concurrently without holding the external lock
+  // that serializes mutations.  Writers update via relaxed load+store rather
+  // than fetch_add/fetch_sub to avoid atomic RMW overhead.
+  std::atomic<Count> nused_;
   Count nallocs_;
 };
 
@@ -288,7 +293,7 @@ inline size_t RangeTracker<N>::size() const {
 
 template <size_t N>
 inline size_t RangeTracker<N>::used() const {
-  return nused_;
+  return nused_.load(std::memory_order_relaxed);
 }
 
 template <size_t N>
@@ -350,7 +355,8 @@ inline size_t RangeTracker<N>::FindAndMark(size_t n) {
     }
 
     longest_free_ = longest_len;
-    nused_ += n;
+    nused_.store(nused_.load(std::memory_order_relaxed) + n,
+                 std::memory_order_relaxed);
     nallocs_++;
     return best_index;
   }
@@ -370,7 +376,8 @@ inline void RangeTracker<N>::Mark(size_t index, size_t n) {
     TC_ASSERT_GE(bits_.FindSet(index), index + n);
     bits_.SetRange(index, n);
   }
-  nused_ += n;
+  nused_.store(nused_.load(std::memory_order_relaxed) + n,
+               std::memory_order_relaxed);
   nallocs_++;
 
   if constexpr (kMode == LongestFreeMode::kEager) {
@@ -394,8 +401,9 @@ inline void RangeTracker<N>::Unmark(size_t index, size_t n) {
     TC_ASSERT(bits_.FindClear(index) >= index + n);
     bits_.ClearRange(index, n);
   }
-  TC_ASSERT_GE(nused_, n);
-  nused_ -= n;
+  const Count prev_used = nused_.load(std::memory_order_relaxed);
+  TC_ASSERT_GE(prev_used, n);
+  nused_.store(prev_used - n, std::memory_order_relaxed);
   nallocs_--;
 
   if constexpr (kMode == LongestFreeMode::kEager) {
@@ -411,8 +419,9 @@ inline void RangeTracker<N>::Unmark(size_t index, size_t n) {
 
 template <size_t N>
 inline size_t RangeTracker<N>::ComputeLongestFree() const {
-  if (nused_ == 0) return N;
-  if (nused_ == N) return 0;
+  const size_t nused = used();
+  if (nused == 0) return N;
+  if (nused == N) return 0;
   size_t longest_len = 0;
   size_t scan_index = 0;
   size_t scan_len;
@@ -450,7 +459,7 @@ template <size_t N>
 inline void RangeTracker<N>::Clear() {
   bits_.Clear();
   nallocs_ = 0;
-  nused_ = 0;
+  nused_.store(0, std::memory_order_relaxed);
   longest_free_ = N;
 }
 
