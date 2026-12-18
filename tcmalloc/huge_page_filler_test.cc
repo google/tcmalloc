@@ -1162,6 +1162,11 @@ TEST_F(FillerTest, ReleaseStaleFree) {
   EXPECT_THAT(buffer,
               testing::HasSubstr("HugePageFiller: In the previous treatment "
                                  "interval, subreleased 128 stale pages."));
+  EXPECT_THAT(
+      buffer,
+      testing::HasSubstr(
+          "HugePageFiller: 0 of sparsely-accessed released free native pages "
+          "are stale."));
 
   // 4. Without advancing the clock, no trackers are eligible; per-pass stale
   // subrelease stats should reset to 0 on an empty pass.
@@ -7413,8 +7418,8 @@ TEST_F(FillerTest, ResidencyTelemetry) {
   EXPECT_THAT(buffer_text, testing::HasSubstr(R"(
 HugePageFiller: # of sparsely-accessed released hps with a <= # of swapped < b
 HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     0 <  3<=     0 <  4<=     0 <  5<=     0
-HugePageFiller: <  6<=     0 <  7<=     0 <  8<=     0 < 40<=     0 < 72<=     0 <104<=     0
-HugePageFiller: <136<=     0 <168<=     0 <200<=     0 <232<=     1 <264<=     0 <296<=     0
+HugePageFiller: <  6<=     0 <  7<=     0 <  8<=     0 < 40<=     0 < 72<=     0 <104<=     1
+HugePageFiller: <136<=     0 <168<=     0 <200<=     0 <232<=     0 <264<=     0 <296<=     0
 HugePageFiller: <328<=     0 <360<=     0 <392<=     0 <424<=     0 <456<=     0 <488<=     0
 HugePageFiller: <504<=     0 <505<=     0 <506<=     0 <507<=     0 <508<=     0 <509<=     0
 HugePageFiller: <510<=     0 <511<=     0
@@ -7442,8 +7447,8 @@ HugePageFiller: <510<=     0 <511<=     0
 
   EXPECT_THAT(buffer_text, testing::HasSubstr(R"(
 HugePageFiller: # of sparsely-accessed released hps with a <= # of free AND swapped < b
-HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     0 <  3<=     0 <  4<=     0 <  5<=     0
-HugePageFiller: <  6<=     0 <  7<=     0 <  8<=     0 < 40<=     0 < 72<=     0 <104<=     1
+HugePageFiller: <  0<=     1 <  1<=     0 <  2<=     0 <  3<=     0 <  4<=     0 <  5<=     0
+HugePageFiller: <  6<=     0 <  7<=     0 <  8<=     0 < 40<=     0 < 72<=     0 <104<=     0
 HugePageFiller: <136<=     0 <168<=     0 <200<=     0 <232<=     0 <264<=     0 <296<=     0
 HugePageFiller: <328<=     0 <360<=     0 <392<=     0 <424<=     0 <456<=     0 <488<=     0
 HugePageFiller: <504<=     0 <505<=     0 <506<=     0 <507<=     0 <508<=     0 <509<=     0
@@ -7473,7 +7478,7 @@ HugePageFiller: Of the hugepage backed pages of type sparsely-accessed regular, 
 )"));
 
   EXPECT_THAT(buffer_text, testing::HasSubstr(R"(
-HugePageFiller: 126 of sparsely-accessed released free native pages are swapped.
+HugePageFiller: 0 of sparsely-accessed released free native pages are swapped.
 )"));
   EXPECT_THAT(buffer_text, testing::HasSubstr(R"(
 HugePageFiller: 130 of sparsely-accessed released used native pages are swapped.
@@ -7499,13 +7504,13 @@ HugePageFiller: 130 of sparsely-accessed released used native pages are unbacked
   EXPECT_THAT(
       buffer_pbtxt,
       testing::HasSubstr(
-          "swapped_histogram { lower_bound: 232 upper_bound: 263 value: 1}"));
+          "swapped_histogram { lower_bound: 104 upper_bound: 135 value: 1}"));
   EXPECT_THAT(buffer_pbtxt,
               testing::HasSubstr("free_unbacked_histogram { lower_bound: 104 "
                                  "upper_bound: 135 value: 1}"));
   EXPECT_THAT(buffer_pbtxt,
-              testing::HasSubstr("free_swapped_histogram { lower_bound: 104 "
-                                 "upper_bound: 135 value: 1}"));
+              testing::HasSubstr("free_swapped_histogram { lower_bound: 0 "
+                                 "upper_bound: 0 value: 1}"));
   EXPECT_THAT(buffer_pbtxt,
               testing::HasSubstr(
                   "stale_histogram { lower_bound: 2 upper_bound: 2 value: 1}"));
@@ -7521,7 +7526,7 @@ HugePageFiller: 130 of sparsely-accessed released used native pages are unbacked
               testing::HasSubstr("num_free_pages_hugepage_backed: 126"));
   EXPECT_THAT(buffer_pbtxt,
               testing::HasSubstr("num_used_pages_hugepage_backed: 130"));
-  EXPECT_THAT(buffer_pbtxt, testing::HasSubstr("num_pages_free_swapped: 126"));
+  EXPECT_THAT(buffer_pbtxt, testing::HasSubstr("num_pages_free_swapped: 0"));
   EXPECT_THAT(buffer_pbtxt, testing::HasSubstr("num_pages_used_swapped: 130"));
   EXPECT_THAT(buffer_pbtxt, testing::HasSubstr("num_pages_free_unbacked: 126"));
   EXPECT_THAT(buffer_pbtxt, testing::HasSubstr("num_pages_used_unbacked: 130"));

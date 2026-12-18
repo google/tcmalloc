@@ -674,6 +674,10 @@ inline Length PageTracker::ReleaseFree(MemoryModifyFunction& unback) {
         // released_count_ to match released_by_page_.
         released_by_page_.SetRange(free_index, length.raw_num());
         released_count_ += length.raw_num();
+        hugepage_residency_state_.swapped.ClearRange(free_index,
+                                                     length.raw_num());
+        hugepage_residency_state_.stale.ClearRange(free_index,
+                                                   length.raw_num());
         hugepage_residency_state_.maybe_hugepage_backed = false;
         hugepage_residency_state_.released_since_selected = true;
         count += length;
