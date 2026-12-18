@@ -91,9 +91,13 @@ class HookList final : HookListBase {
 
  private:
   template <typename... Args>
+  ABSL_ATTRIBUTE_NO_SANITIZE_ADDRESS ABSL_ATTRIBUTE_NOINLINE void InvokeSlow(
+      Args&&... args) const;
+
+  template <typename... Args>
   ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NO_SANITIZE_ADDRESS
       ABSL_ATTRIBUTE_NOINLINE void
-      InvokeSlow(Args&&... args) const;
+      InvokeSlowMulti(Args&&... args) const;
 
   // One more than the index of the last valid element in priv_data.  During
   // 'Remove' this may be past the last valid element in priv_data, but
@@ -171,6 +175,22 @@ int HookList<T>::Traverse(T* output_array, int n) const {
 template <typename T>
 template <typename... Args>
 void HookList<T>::InvokeSlow(Args&&... args) const {
+  int hooks_end = priv_end.load(std::memory_order_acquire);
+  if (ABSL_PREDICT_TRUE(hooks_end == 1)) {
+    if (T fn = priv_data[0].load(std::memory_order_acquire); fn != T()) {
+      (*fn)(args...);
+      // Keep this frame on the stack for hooks that unwind with a fixed skip
+      // count (e.g., MallocHookRecorder).
+      ABSL_BLOCK_TAIL_CALL_OPTIMIZATION();
+    }
+    return;
+  }
+  InvokeSlowMulti(std::forward<Args>(args)...);
+}
+
+template <typename T>
+template <typename... Args>
+void HookList<T>::InvokeSlowMulti(Args&&... args) const {
   T hooks[kHookListMaxValues];
   int num_hooks = Traverse(hooks, kHookListMaxValues);
   for (int i = 0; i < num_hooks; ++i) {

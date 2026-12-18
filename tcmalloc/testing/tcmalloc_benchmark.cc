@@ -171,6 +171,38 @@ static void BM_new_hooked_sized_delete(benchmark::State& state) {
 }
 BENCHMARK(BM_new_hooked_sized_delete)->Range(1, 1 << 20);
 
+static void BM_hooked_new_and_delete(benchmark::State& state) {
+  const int arg = state.range(0);
+
+  auto new_hook = [](const MallocHook::NewInfo& info) {
+    benchmark::DoNotOptimize(info.ptr);
+  };
+  auto delete_hook = [](const MallocHook::DeleteInfo& info) {
+    benchmark::DoNotOptimize(info.ptr);
+  };
+  if (state.thread_index() == 0) {
+    CHECK(MallocHook::AddNewHook(new_hook));
+    CHECK(MallocHook::AddDeleteHook(delete_hook));
+  }
+
+  for (auto s : state) {
+    void* ptr = ::operator new(arg);
+    ::operator delete(ptr, arg);
+  }
+
+  if (state.thread_index() == 0) {
+    CHECK(MallocHook::RemoveNewHook(new_hook));
+    CHECK(MallocHook::RemoveDeleteHook(delete_hook));
+  }
+}
+BENCHMARK(BM_hooked_new_and_delete)
+    ->Arg(8)
+    ->Arg(64)
+    ->Arg(512)
+    ->Arg(4096)
+    ->Threads(1)
+    ->Threads(4);
+
 static void BM_size_returning_new_delete(benchmark::State& state) {
   const int arg = state.range(0);
 

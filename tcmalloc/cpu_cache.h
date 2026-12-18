@@ -1180,7 +1180,7 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE bool CpuCache<Forwarder>::DeallocateFast(
 template <class Forwarder>
 void CpuCache<Forwarder>::MaybeForceSlowPath() {
   if (ABSL_PREDICT_FALSE(forwarder_.HaveHooks())) {
-    freelist_.UncacheCpuSlab();
+    freelist_.DemoteCpuSlabForHooks();
   }
 }
 
@@ -1543,6 +1543,12 @@ inline void CpuCache<Forwarder>::ReleaseToBackingCache(
 
 template <class Forwarder>
 void* CpuCache<Forwarder>::AllocateSlow(size_t size_class, size_t size) {
+  if (ABSL_PREDICT_TRUE(forwarder_.HaveHooks())) {
+    if (void* ret = freelist_.PopHooked(size_class, size);
+        ABSL_PREDICT_TRUE(ret != nullptr)) {
+      return ret;
+    }
+  }
   void* ret = AllocateSlowNoHooks(size_class, size);
   MaybeForceSlowPath();
   return ret;
@@ -3217,6 +3223,11 @@ inline size_t CpuCache<Forwarder>::StealCapacityForSizeClassWithinCpu(
 
 template <class Forwarder>
 void CpuCache<Forwarder>::DeallocateSlow(void* ptr, size_t size_class) {
+  if (ABSL_PREDICT_TRUE(forwarder_.HaveHooks())) {
+    if (ABSL_PREDICT_TRUE(freelist_.PushHooked(size_class, ptr))) {
+      return;
+    }
+  }
   DeallocateSlowNoHooks(ptr, size_class);
   MaybeForceSlowPath();
 }

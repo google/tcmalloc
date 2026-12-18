@@ -199,10 +199,18 @@ class TcmallocSlab {
   // false (assuming that <overflow_handler> returns negative value).
   [[nodiscard]] bool Push(size_t size_class, void* item);
 
+  // Like Push, but tests TCMALLOC_HOOKS_CACHED_SLABS_BIT instead of
+  // TCMALLOC_CACHED_SLABS_BIT. Used on the malloc-hook path.
+  [[nodiscard]] bool PushHooked(size_t size_class, void* item);
+
   // Remove an item (LIFO) from the current CPU's slab. If the slab is empty,
   // invokes <underflow_handler> and returns its result.
   // `size` is the requested allocation size, used only as a prefetch hint.
   [[nodiscard]] void* Pop(size_t size_class, size_t size);
+
+  // Like Pop, but tests TCMALLOC_HOOKS_CACHED_SLABS_BIT instead of
+  // TCMALLOC_CACHED_SLABS_BIT. Used on the malloc-hook path.
+  [[nodiscard]] void* PopHooked(size_t size_class, size_t size);
 
   // Add up to <len> items to the current cpu slab from the array located at
   // <batch>. Returns the number of items that were added (possibly 0). All
@@ -227,6 +235,11 @@ class TcmallocSlab {
   // Uncaches the slab offset for the current thread, so that the next Push/Pop
   // operation will return false.
   void UncacheCpuSlab();
+
+  // Atomically demotes a cached slab offset from TCMALLOC_CACHED_SLABS_BIT to
+  // TCMALLOC_HOOKS_CACHED_SLABS_BIT so fast-path Push/Pop enter the hook path
+  // while PushHooked/PopHooked reuse the cached slab without re-caching.
+  void DemoteCpuSlabForHooks();
 
   // Synchronization protocol between local and remote operations.
   // This class supports a set of cpu local operations (Push/Pop/
@@ -454,6 +467,11 @@ class TcmallocSlab {
   void InitCpuImpl(void* slabs, Shift shift, int cpu,
                    absl::FunctionRef<size_t(size_t)> capacity);
 
+  template <int CachedSlabsBit>
+  [[nodiscard]] bool PushImpl(size_t size_class, void* item);
+  template <int CachedSlabsBit>
+  [[nodiscard]] void* PopImpl(size_t size_class, size_t size);
+
   [[nodiscard]] ABSL_ATTRIBUTE_NOINLINE std::pair<int, bool> CacheCpuSlabSlow();
 
   // We store both a pointer to the array of slabs and the shift value together
@@ -640,17 +658,17 @@ inline size_t TcmallocSlab<NumClasses>::Capacity(int cpu,
 // of the sampler. The sampler is already accessed first on the path to Pop(),
 // and calculating the address of other thread local variables relative to it is
 // faster than doing independent TLS references for Arm.
-#define TCMALLOC_RSEQ_INPUTS                                                 \
+#define TCMALLOC_RSEQ_INPUTS_FOR_BIT(bit)                                    \
   [sampler_addr] "r"(subtle::percpu::GetThreadSamplerAddress()),             \
       [rseq_cs_addr] "m"(__rseq_abi.rseq_cs),                                \
       [rseq_sig] "n"(                                                        \
           TCMALLOC_PERCPU_RSEQ_SIGNATURE), /* Also pass common consts, there \
                                               is no cost to passing unused   \
                                               consts. */                     \
-      [cached_slabs_bit] "n"(TCMALLOC_CACHED_SLABS_BIT),                     \
+      [cached_slabs_bit] "n"(bit),                                           \
       [sampler_slabs_offset] "n"(TCMALLOC_SAMPLER_SLABS_OFFSET)
 #else
-#define TCMALLOC_RSEQ_INPUTS                                                 \
+#define TCMALLOC_RSEQ_INPUTS_FOR_BIT(bit)                                    \
   TCMALLOC_RSEQ_CS_INPUT,                                                    \
       [rseq_slabs_addr] "m"(*reinterpret_cast<volatile char*>(               \
           reinterpret_cast<uintptr_t>(&__rseq_abi) +                         \
@@ -659,8 +677,10 @@ inline size_t TcmallocSlab<NumClasses>::Capacity(int cpu,
           TCMALLOC_PERCPU_RSEQ_SIGNATURE), /* Also pass common consts, there \
                                               is no cost to passing unused   \
                                               consts. */                     \
-      [cached_slabs_bit] "n"(TCMALLOC_CACHED_SLABS_BIT)
+      [cached_slabs_bit] "n"(bit)
 #endif
+#define TCMALLOC_RSEQ_INPUTS \
+  TCMALLOC_RSEQ_INPUTS_FOR_BIT(TCMALLOC_CACHED_SLABS_BIT)
 // Store v to p (*p = v) if the current thread wasn't rescheduled
 // (still has the slab pointer cached). Otherwise returns false.
 template <typename T>
@@ -727,6 +747,7 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void PrefetchSlabMemory(uintptr_t ptr) {
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ && defined(__x86_64__)
 // Note: These helpers must be "static inline" to avoid ODR violations due to
 // different labels emitted in TCMALLOC_RSEQ_PROLOGUE.
+template <int CachedSlabsBit>
 [[nodiscard]] static inline ABSL_ATTRIBUTE_ALWAYS_INLINE bool
 TcmallocSlab_Internal_Push(size_t size_class, void* item) {
   uintptr_t scratch, current;
@@ -735,8 +756,8 @@ TcmallocSlab_Internal_Push(size_t size_class, void* item) {
       TCMALLOC_RSEQ_PROLOGUE(TcmallocSlab_Internal_Push)
       // scratch = tcmalloc_slabs;
       "movq %[rseq_slabs_addr], %[scratch]\n"
-      // if (scratch & TCMALLOC_CACHED_SLABS_MASK>) goto overflow_label;
-      // scratch &= ~TCMALLOC_CACHED_SLABS_MASK;
+      // if ((scratch & (1ul << CachedSlabsBit)) == 0) goto overflow_label;
+      // scratch &= ~(1ul << CachedSlabsBit);
       "btrq $%c[cached_slabs_bit], %[scratch]\n"
       "jnc %l[overflow_label]\n"
       // tmp = [slabs->current, slabs->remaining_capacity];
@@ -759,7 +780,8 @@ TcmallocSlab_Internal_Push(size_t size_class, void* item) {
       // Commit
       "5:\n"
       : [scratch] "=&r"(scratch), [current] "=&r"(current), [tmp] "=&r"(tmp)
-      : TCMALLOC_RSEQ_INPUTS, [size_class] "r"(size_class), [item] "r"(item)
+      : TCMALLOC_RSEQ_INPUTS_FOR_BIT(CachedSlabsBit),
+        [size_class] "r"(size_class), [item] "r"(item)
       : "cc", "memory"
       : overflow_label);
   // Current now points to the slot we just pushed to.
@@ -771,6 +793,7 @@ overflow_label:
 #endif  // defined(__x86_64__)
 
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ && defined(__aarch64__)
+template <int CachedSlabsBit>
 [[nodiscard]] static inline ABSL_ATTRIBUTE_ALWAYS_INLINE bool
 TcmallocSlab_Internal_Push(size_t size_class, void* item) {
   uintptr_t region_start, scratch, current;
@@ -778,9 +801,9 @@ TcmallocSlab_Internal_Push(size_t size_class, void* item) {
       TCMALLOC_RSEQ_PROLOGUE(TcmallocSlab_Internal_Push)
       // region_start = tcmalloc_slabs;
       "ldr %[region_start], [%[sampler_addr], #%c[sampler_slabs_offset]]\n"
-      // if (region_start & TCMALLOC_CACHED_SLABS_MASK) goto overflow_label;
+      // if ((region_start & (1ul << CachedSlabsBit)) == 0) goto overflow_label;
       // region_start is unmasked on aarch64, since Top Byte Ignore is enabled
-      // in user space by default
+      // in user space by default (covering bits 56..63, including 63 and 62).
       "tbz %[region_start], #%c[cached_slabs_bit], %l[overflow_label]\n"
       // scratch = slab_headers[size_class] (current index, remaining capacity)
       "ldr %w[scratch], [%[region_start], %[size_class], LSL #2]\n"
@@ -803,7 +826,8 @@ TcmallocSlab_Internal_Push(size_t size_class, void* item) {
       "add %[current], %[current], #1\n"
       : [scratch] "=&r"(scratch), [current] "=&r"(current),
         [region_start] "=&r"(region_start)
-      : TCMALLOC_RSEQ_INPUTS, [size_class] "r"(size_class), [item] "r"(item),
+      : TCMALLOC_RSEQ_INPUTS_FOR_BIT(CachedSlabsBit),
+        [size_class] "r"(size_class), [item] "r"(item),
         [kAdjustment] "r"(0xffff)
       : TCMALLOC_RSEQ_CLOBBER, "memory", "cc"
       : overflow_label);
@@ -818,7 +842,8 @@ overflow_label:
 #endif  // defined (__aarch64__)
 
 template <size_t NumClasses>
-inline ABSL_ATTRIBUTE_ALWAYS_INLINE bool TcmallocSlab<NumClasses>::Push(
+template <int CachedSlabsBit>
+inline ABSL_ATTRIBUTE_ALWAYS_INLINE bool TcmallocSlab<NumClasses>::PushImpl(
     size_t size_class, void* item) {
   TC_ASSERT_NE(size_class, 0);
   TC_ASSERT_NE(item, nullptr);
@@ -829,10 +854,22 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE bool TcmallocSlab<NumClasses>::Push(
   // annotation.
   TSANRelease(item);
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ
-  return TcmallocSlab_Internal_Push(size_class, item);
+  return TcmallocSlab_Internal_Push<CachedSlabsBit>(size_class, item);
 #else
   return false;
 #endif
+}
+
+template <size_t NumClasses>
+inline ABSL_ATTRIBUTE_ALWAYS_INLINE bool TcmallocSlab<NumClasses>::Push(
+    size_t size_class, void* item) {
+  return PushImpl<TCMALLOC_CACHED_SLABS_BIT>(size_class, item);
+}
+
+template <size_t NumClasses>
+inline ABSL_ATTRIBUTE_ALWAYS_INLINE bool TcmallocSlab<NumClasses>::PushHooked(
+    size_t size_class, void* item) {
+  return PushImpl<TCMALLOC_HOOKS_CACHED_SLABS_BIT>(size_class, item);
 }
 
 // PrefetchNextObject provides a common code path across architectures for
@@ -875,7 +912,8 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void PrefetchNextObject(
 
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ && defined(__x86_64__)
 template <size_t NumClasses>
-inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
+template <int CachedSlabsBit>
+inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::PopImpl(
     size_t size_class, size_t size) {
   TC_ASSERT_NE(size_class, 0);
   void* next;
@@ -885,8 +923,8 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
   asm goto(TCMALLOC_RSEQ_PROLOGUE(TcmallocSlab_Internal_Pop)
            // scratch = tcmalloc_slabs;
            "movq %[rseq_slabs_addr], %[scratch]\n"
-           // if (scratch & TCMALLOC_CACHED_SLABS_MASK) goto overflow_label;
-           // scratch &= ~TCMALLOC_CACHED_SLABS_MASK;
+           // if ((scratch & (1ul << CachedSlabsBit)) == 0) goto underflow_path;
+           // scratch &= ~(1ul << CachedSlabsBit);
            "btrq $%c[cached_slabs_bit], %[scratch]\n"
            "jnc %l[underflow_path]\n"
            // current = scratch->header[size_class].current;
@@ -902,8 +940,8 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
            "5:\n"
            : [result] "=&r"(result), [scratch] "=&r"(tcmalloc_slabs_addr),
              [current] "=&r"(current), [next] "=&r"(next)
-           : TCMALLOC_RSEQ_INPUTS, [begin_mark_mask] "n"(kBeginMark),
-             [size_class] "r"(size_class)
+           : TCMALLOC_RSEQ_INPUTS_FOR_BIT(CachedSlabsBit),
+             [begin_mark_mask] "n"(kBeginMark), [size_class] "r"(size_class)
            : "cc", "memory"
            : underflow_path);
   TC_ASSERT(next);
@@ -922,7 +960,8 @@ underflow_path:
 
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ && defined(__aarch64__)
 template <size_t NumClasses>
-inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
+template <int CachedSlabsBit>
+inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::PopImpl(
     size_t size_class, size_t size) {
   TC_ASSERT_NE(size_class, 0);
   void* result;
@@ -935,9 +974,9 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
       // region_start = tcmalloc_slabs;
 
       "ldr %[region_start], [%[sampler_addr], #%c[sampler_slabs_offset]]\n"
-      // if (region_start & TCMALLOC_CACHED_SLABS_MASK) goto overflow_label;
+      // if ((region_start & (1ul << CachedSlabsBit)) == 0) goto underflow_path;
       // region_start is unmasked on aarch64, since Top Byte Ignore is enabled
-      // in user space by default
+      // in user space by default (covering bits 56..63, including 63 and 62).
       "tbz %[region_start], #%c[cached_slabs_bit], %l[underflow_path]\n"
       // scratch = slab_headers[size_class] (current index, remaining capacity)
       "ldr %w[scratch], [%[region_start], %[size_class], LSL #2]\n"
@@ -961,7 +1000,7 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
         // Temps
         [region_start] "=&r"(region_start), [scratch] "=&r"(scratch)
       // Real inputs
-      : TCMALLOC_RSEQ_INPUTS,
+      : TCMALLOC_RSEQ_INPUTS_FOR_BIT(CachedSlabsBit),
         [begin_mark_bit] "n"(absl::countr_zero(kBeginMark)),
         [size_class] "r"(size_class), [kAdjustment] "r"(0xffff)
       : TCMALLOC_RSEQ_CLOBBER, "memory", "cc"
@@ -980,11 +1019,24 @@ underflow_path:
 
 #if !TCMALLOC_INTERNAL_PERCPU_USE_RSEQ
 template <size_t NumClasses>
-inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
+template <int CachedSlabsBit>
+inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::PopImpl(
     [[maybe_unused]] size_t size_class, [[maybe_unused]] size_t size) {
   return nullptr;
 }
 #endif
+
+template <size_t NumClasses>
+inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
+    size_t size_class, size_t size) {
+  return PopImpl<TCMALLOC_CACHED_SLABS_BIT>(size_class, size);
+}
+
+template <size_t NumClasses>
+inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::PopHooked(
+    size_t size_class, size_t size) {
+  return PopImpl<TCMALLOC_HOOKS_CACHED_SLABS_BIT>(size_class, size);
+}
 
 template <size_t NumClasses>
 inline size_t TcmallocSlab<NumClasses>::Grow(
@@ -1029,6 +1081,51 @@ template <size_t NumClasses>
 inline void TcmallocSlab<NumClasses>::UncacheCpuSlab() {
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ
   tcmalloc_slabs = 0;
+#endif
+}
+
+template <size_t NumClasses>
+inline void TcmallocSlab<NumClasses>::DemoteCpuSlabForHooks() {
+#if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ
+  // Guard before entering rseq CS: safe if rseq is not yet initialized, and
+  // avoids work when already uncached or already tagged with bit 62.
+  if (ABSL_PREDICT_FALSE((tcmalloc_slabs & TCMALLOC_CACHED_SLABS_MASK) == 0)) {
+    return;
+  }
+#if defined(__x86_64__)
+  uintptr_t scratch;
+  asm volatile(
+      TCMALLOC_RSEQ_PROLOGUE(TcmallocSlab_Internal_DemoteCpuSlabForHooks)
+          R"(
+      movq %[rseq_slabs_addr], %[scratch]
+      btrq $%c[cached_slabs_bit], %[scratch]
+      jnc 5f
+      btsq $%c[hooks_cached_slabs_bit], %[scratch]
+      movq %[scratch], %[rseq_slabs_addr]
+      5 :)"
+      : [scratch] "=&r"(scratch)
+      : TCMALLOC_RSEQ_INPUTS, [hooks_cached_slabs_bit] "n"(
+                                  TCMALLOC_HOOKS_CACHED_SLABS_BIT)
+      : "cc", "memory");
+#elif defined(__aarch64__)
+  uintptr_t scratch;
+  asm volatile(
+      TCMALLOC_RSEQ_PROLOGUE(TcmallocSlab_Internal_DemoteCpuSlabForHooks)
+          R"(
+      ldr %[scratch], [%[sampler_addr], #%c[sampler_slabs_offset]]
+      tbz %[scratch], #%c[cached_slabs_bit], 5f
+      and %[scratch], %[scratch], #%c[clear_cached_mask]
+      orr %[scratch], %[scratch], #%c[hooks_cached_mask]
+      str %[scratch], [%[sampler_addr], #%c[sampler_slabs_offset]]
+      5 :)"
+      : [scratch] "=&r"(scratch)
+      : TCMALLOC_RSEQ_INPUTS,
+        [clear_cached_mask] "n"(~TCMALLOC_CACHED_SLABS_MASK),
+        [hooks_cached_mask] "n"(TCMALLOC_HOOKS_CACHED_SLABS_MASK)
+      : TCMALLOC_RSEQ_CLOBBER, "cc", "memory");
+#else
+  tcmalloc_slabs = 0;
+#endif
 #endif
 }
 
@@ -1250,6 +1347,10 @@ std::pair<int, bool> TcmallocSlab<NumClasses>::CacheCpuSlabSlow() {
     auto slabs_and_shift = slabs_and_shift_.load(std::memory_order_relaxed);
     const auto [slabs, shift] = slabs_and_shift.Get();
     void* start = CpuMemoryStart(slabs, shift, vcpu);
+    TC_ASSERT_EQ(
+        reinterpret_cast<uintptr_t>(start) &
+            (TCMALLOC_CACHED_SLABS_MASK | TCMALLOC_HOOKS_CACHED_SLABS_MASK),
+        0);
     uintptr_t new_val =
         reinterpret_cast<uintptr_t>(start) | TCMALLOC_CACHED_SLABS_MASK;
     if (!StoreCurrentCpu(&tcmalloc_slabs, new_val)) {

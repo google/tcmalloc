@@ -183,6 +183,94 @@ TEST_F(TcmallocSlabTest, UnregisteringForgetsCachedSlab) {
   }
   ASSERT_TRUE(IsFast());
 }
+
+TEST_F(TcmallocSlabTest, HookedSlabCaching) {
+  if (MallocExtension::PerCpuCachesActive()) {
+    GTEST_SKIP() << "per-CPU TCMalloc is incompatible with unregistering rseq";
+  }
+  if (!IsFast()) {
+    GTEST_SKIP() << "Need fast percpu. Skipping.";
+  }
+
+  constexpr int kCpu = 0;
+  constexpr size_t kSizeClass = 1;
+  void* objects[kCapacity];
+
+  ScopedFakeCpuId fake_cpu_id(kCpu);
+  slab_.InitCpu(kCpu, [](size_t) { return kCapacity; });
+
+  // State 00 (uncached): both normal and hooked paths fail; demote is a no-op.
+  slab_.UncacheCpuSlab();
+  EXPECT_EQ(uintptr_t{tcmalloc_slabs}, 0);
+  slab_.DemoteCpuSlabForHooks();
+  EXPECT_EQ(uintptr_t{tcmalloc_slabs}, 0);
+  EXPECT_FALSE(slab_.Push(kSizeClass, &objects[0]));
+  EXPECT_FALSE(slab_.PushHooked(kSizeClass, &objects[0]));
+  EXPECT_EQ(slab_.Pop(kSizeClass, kObjectSize), nullptr);
+  EXPECT_EQ(slab_.PopHooked(kSizeClass, kObjectSize), nullptr);
+
+  // Cache -> state 10 (bit 63 set, bit 62 clear).
+  {
+    const auto [got_cpu, cached] = slab_.CacheCpuSlab();
+    ASSERT_TRUE(cached);
+    ASSERT_EQ(got_cpu, kCpu);
+  }
+  EXPECT_NE(tcmalloc_slabs & TCMALLOC_CACHED_SLABS_MASK, 0);
+  EXPECT_EQ(tcmalloc_slabs & TCMALLOC_HOOKS_CACHED_SLABS_MASK, 0);
+  ASSERT_EQ(slab_.Grow(kCpu, kSizeClass, kCapacity, []() { return kCapacity; }),
+            kCapacity);
+
+  // In state 10: Push/Pop succeed, PushHooked/PopHooked fail.
+  ASSERT_TRUE(slab_.Push(kSizeClass, &objects[0]));
+  EXPECT_FALSE(slab_.PushHooked(kSizeClass, &objects[1]));
+  EXPECT_EQ(slab_.PopHooked(kSizeClass, kObjectSize), nullptr);
+  EXPECT_EQ(slab_.Pop(kSizeClass, kObjectSize), &objects[0]);
+
+  // Demote -> state 01 (bit 63 clear, bit 62 set).
+  const uintptr_t expected_start = tcmalloc_slabs & ~TCMALLOC_CACHED_SLABS_MASK;
+  slab_.DemoteCpuSlabForHooks();
+  EXPECT_EQ(uintptr_t{tcmalloc_slabs},
+            expected_start | TCMALLOC_HOOKS_CACHED_SLABS_MASK);
+
+  // Demoting again in state 01 is idempotent.
+  slab_.DemoteCpuSlabForHooks();
+  EXPECT_EQ(uintptr_t{tcmalloc_slabs},
+            expected_start | TCMALLOC_HOOKS_CACHED_SLABS_MASK);
+
+  // In state 01: Push/Pop fail, PushHooked/PopHooked succeed up to capacity.
+  EXPECT_FALSE(slab_.Push(kSizeClass, &objects[0]));
+  for (size_t i = 0; i < kCapacity; ++i) {
+    ASSERT_TRUE(slab_.PushHooked(kSizeClass, &objects[i]));
+    ASSERT_EQ(slab_.Length(kCpu, kSizeClass), i + 1);
+  }
+  // Full slab: PushHooked fails cleanly without modifying state.
+  EXPECT_FALSE(slab_.PushHooked(kSizeClass, &objects[0]));
+  EXPECT_EQ(slab_.Pop(kSizeClass, kObjectSize), nullptr);
+  for (size_t i = kCapacity; i > 0; --i) {
+    EXPECT_EQ(slab_.PopHooked(kSizeClass, kObjectSize), &objects[i - 1]);
+    ASSERT_EQ(slab_.Length(kCpu, kSizeClass), i - 1);
+  }
+  // Empty slab: PopHooked returns nullptr cleanly.
+  EXPECT_EQ(slab_.PopHooked(kSizeClass, kObjectSize), nullptr);
+
+  // CacheCpuSlab upgrades state 01 -> state 10.
+  {
+    const auto [got_cpu, cached] = slab_.CacheCpuSlab();
+    ASSERT_TRUE(cached);
+    ASSERT_EQ(got_cpu, kCpu);
+  }
+  EXPECT_EQ(uintptr_t{tcmalloc_slabs},
+            expected_start | TCMALLOC_CACHED_SLABS_MASK);
+  ASSERT_TRUE(slab_.Push(kSizeClass, &objects[0]));
+  EXPECT_EQ(slab_.Pop(kSizeClass, kObjectSize), &objects[0]);
+
+  // UncacheCpuSlab clears bit 62 as well.
+  slab_.DemoteCpuSlabForHooks();
+  EXPECT_NE(tcmalloc_slabs & TCMALLOC_HOOKS_CACHED_SLABS_MASK, 0);
+  slab_.UncacheCpuSlab();
+  EXPECT_EQ(uintptr_t{tcmalloc_slabs}, 0);
+  EXPECT_FALSE(slab_.PushHooked(kSizeClass, &objects[0]));
+}
 #endif  // TCMALLOC_INTERNAL_PERCPU_USE_RSEQ
 
 TEST_F(TcmallocSlabTest, Metadata) {
