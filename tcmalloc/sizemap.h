@@ -90,7 +90,7 @@ class SizeMap {
       (kMaxSize - kLargeSize) / kLargeSizeAlignment + 1;
 
   // Batch size is the number of objects to move at once.
-  typedef unsigned char BatchSize;
+  typedef unsigned short BatchSize;
 
   // If TCMalloc is compiled without NUMA support, and with cold allocations
   // (cold classes), then the class_array_ will consist of 6 regions:
