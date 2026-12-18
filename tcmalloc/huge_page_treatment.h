@@ -761,7 +761,6 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
     // than returning it underneath us, and any Put during that lock drop
     // sets freed_since_selected() before HandleUnbackedHugePage.
     if (!state.swapped.IsZero()) {
-      // TODO: b/425749361 - Clear swapped bit for pages that were freed.
       Length released_length = page_filler_.HandleReleaseFree(&tracker);
       if (released_length > Length(0)) {
         treatment_stats_.treated_pages_subreleased += released_length;
