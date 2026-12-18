@@ -157,11 +157,6 @@ void Parameters::InitializeFromExperiments() {
   }
 #endif
 
-  if (IsExperimentActive(Experiment::TCMALLOC_SONIC_TRACK_BROKEN_HUGEPAGES)) {
-    track_broken_hugepages_.store(TrackBrokenHugepages::kEnabled,
-                                  std::memory_order_relaxed);
-  }
-
   if (IsExperimentActive(
           Experiment::TCMALLOC_SONIC_ENABLE_UNFILTERED_COLLAPSE)) {
     enable_unfiltered_collapse_.store(EnableUnfilteredCollapse::kEnabled,
@@ -416,7 +411,7 @@ ABSL_CONST_INIT std::atomic<size_t>
 ABSL_CONST_INIT std::atomic<size_t>
     Parameters::min_free_bytes_to_break_sparse_hugepage_(0);
 ABSL_CONST_INIT std::atomic<TrackBrokenHugepages>
-    Parameters::track_broken_hugepages_(TrackBrokenHugepages::kDisabled);
+    Parameters::track_broken_hugepages_(TrackBrokenHugepages::kEnabled);
 ABSL_CONST_INIT std::atomic<PreserveDonatedOnCollapse>
     Parameters::preserve_donated_on_collapse_(
         PreserveDonatedOnCollapse::kDisabled);
