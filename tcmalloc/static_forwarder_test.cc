@@ -263,6 +263,8 @@ TEST(StaticForwarderTest, Parameters) {
   EXPECT_EQ(ProdForwarder::hpaa_subrelease(), Parameters::hpaa_subrelease());
   EXPECT_EQ(ProdForwarder::huge_region_adaptive_release(),
             Parameters::huge_region_adaptive_release());
+  EXPECT_EQ(ProdForwarder::huge_region_demand_release(),
+            Parameters::huge_region_demand_release());
   EXPECT_EQ(ProdForwarder::madvise_cold_regions_nohugepage(),
             Parameters::madvise_cold_regions_nohugepage());
   EXPECT_EQ(ProdForwarder::per_cpu_caches_dynamic_slab_enabled(),

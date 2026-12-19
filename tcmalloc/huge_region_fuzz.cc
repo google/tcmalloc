@@ -531,12 +531,17 @@ struct ReleasePages {
   uint32_t length;
   bool use_adaptive;
   bool hit_limit;
+  bool demand_release = false;
+  uint16_t short_seconds = 0;
+  uint16_t long_seconds = 0;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const ReleasePages& r) {
     absl::Format(&sink,
-                 "ReleasePages{.length=%d, .use_adaptive=%v, .hit_limit=%v}",
-                 r.length, r.use_adaptive, r.hit_limit);
+                 "ReleasePages{.length=%d, .use_adaptive=%v, .hit_limit=%v, "
+                 ".demand_release=%v, .short_seconds=%d, .long_seconds=%d}",
+                 r.length, r.use_adaptive, r.hit_limit, r.demand_release,
+                 r.short_seconds, r.long_seconds);
   }
 
   void Perform(State& state) const;
@@ -789,18 +794,10 @@ void Put::Perform(State& state) const {
 void ReleasePages::Perform(State& state) const {
   const Length desired = Length(length % (1 << 20));
   const HugeLength before = state.set.free_backed();
-  Length to_release;
-  if (hit_limit) {
-    to_release = desired;
-  } else if (use_adaptive) {
-    to_release = state.lowater.in_pages();
-  } else {
-    // HugeRegionSet::kFractionToReleaseFromRegion.
-    to_release = Length(static_cast<size_t>(before.in_pages().raw_num() * 0.1));
-  }
-  // The set releases whole hugepages until it has covered its target or run
-  // out of free-but-backed hugepages.
-  const Length cap = std::min(to_release, before.in_pages());
+  const SkipSubreleaseIntervals intervals{
+      .short_interval = absl::Seconds(short_seconds % 650),
+      .long_interval = absl::Seconds(long_seconds % 650),
+  };
 
   state.in_release_pages = true;
   state.released_in_sweep = NHugePages(0);
@@ -808,14 +805,35 @@ void ReleasePages::Perform(State& state) const {
       desired,
       use_adaptive ? HugeRegionAdaptiveRelease::kEnabled
                    : HugeRegionAdaptiveRelease::kDisabled,
-      hit_limit);
+      hit_limit,
+      demand_release ? HugeRegionDemandRelease::kEnabled
+                     : HugeRegionDemandRelease::kDisabled,
+      intervals);
   state.in_release_pages = false;
   state.released_in_sweep = NHugePages(0);
   if (!state.unback.unback_success_) {
     EXPECT_EQ(released, Length(0));
-  } else {
+  } else if (hit_limit || !use_adaptive || !demand_release) {
+    Length to_release;
+    if (hit_limit) {
+      to_release = desired;
+    } else if (use_adaptive) {
+      to_release = state.lowater.in_pages();
+    } else {
+      // HugeRegionSet::kFractionToReleaseFromRegion.
+      to_release =
+          Length(static_cast<size_t>(before.in_pages().raw_num() * 0.1));
+    }
+    // The set releases whole hugepages until it has covered its target or run
+    // out of free-but-backed hugepages.
+    const Length cap = std::min(to_release, before.in_pages());
     EXPECT_GE(released, cap);
     EXPECT_LE(released, HLFromPages(cap).in_pages());
+  } else {
+    EXPECT_LE(released, before.in_pages());
+    if (!intervals.SkipSubreleaseEnabled()) {
+      EXPECT_EQ(released, before.in_pages());
+    }
   }
   EXPECT_EQ(released % kPagesPerHugePage, Length(0));
   EXPECT_EQ(state.set.free_backed(), before - HLFromPages(released));
@@ -888,6 +906,18 @@ TEST(HugeRegionTest, RegionSetSmoke) {
                 .length = 1 << 20, .use_adaptive = false, .hit_limit = false},
             ReleasePages{
                 .length = 1 << 20, .use_adaptive = true, .hit_limit = false},
+            ReleasePages{.length = 1 << 20,
+                         .use_adaptive = true,
+                         .hit_limit = false,
+                         .demand_release = true,
+                         .short_seconds = 10,
+                         .long_seconds = 120},
+            ReleasePages{.length = 1 << 20,
+                         .use_adaptive = true,
+                         .hit_limit = false,
+                         .demand_release = true,
+                         .short_seconds = 0,
+                         .long_seconds = 0},
             PrintInPbtxt{},
         },
         use_huge_region_more_often);

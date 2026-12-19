@@ -29,6 +29,7 @@
 #include "absl/time/time.h"
 #include "tcmalloc/huge_cache.h"
 #include "tcmalloc/huge_page_options.h"
+#include "tcmalloc/huge_page_subrelease.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/clock.h"
 #include "tcmalloc/internal/config.h"
@@ -236,13 +237,17 @@ class HugeRegionSet {
 
   // Releases unused but backed hugepages from the set.
   // - If hit_limit is true, we release up to desired pages.
-  // - If hit_limit is false and use_adaptive is true, we release up to the
-  //   low water mark of free backed pages.
-  // - If hit_limit is false and use_adaptive is false, we release a fraction
-  //   of the free backed pages.
+  // - Otherwise, if use_adaptive is enabled:
+  //   - If demand_release is enabled, we release free backed hugepages
+  //     exceeding the recent demand requirement over `intervals` (or all free
+  //     backed hugepages when `intervals` are zero).
+  //   - Otherwise, we release up to the low water mark of free backed pages.
+  // - Otherwise, we release a fraction of the free backed pages.
   [[nodiscard]] Length ReleasePages(Length desired,
                                     HugeRegionAdaptiveRelease use_adaptive,
-                                    bool hit_limit);
+                                    bool hit_limit,
+                                    HugeRegionDemandRelease demand_release,
+                                    SkipSubreleaseIntervals intervals);
 
   void Print(Printer& out) const;
   void PrintInPbtxt(PbtxtRegion& hpaa) const;
@@ -269,6 +274,10 @@ class HugeRegionSet {
   static constexpr double kFractionToReleaseFromRegion = 0.1;
   static constexpr absl::Duration kTimeseriesWindow = absl::Minutes(10);
   static constexpr size_t kTimeseriesEpochs = 600;
+  // Coarse window size for demand-based release so 1s-epoch bursts cannot pin
+  // MaxMinOverTime at a transient peak (matches HugePageFiller's ~37.5s scale
+  // while dividing kTimeseriesWindow evenly).
+  static constexpr absl::Duration kDemandBucketLength = absl::Seconds(30);
 
   [[nodiscard]] static HugeLength RegionBacked(const Region& r) {
     return Region::size() - HLFromPages(r.unmapped_pages());
@@ -277,6 +286,54 @@ class HugeRegionSet {
   [[nodiscard]] HugeLength in_use_huge_pages() const {
     TC_ASSERT_GE(backed_huge_pages_, free_backed_count_);
     return backed_huge_pages_ - free_backed_count_;
+  }
+
+  // Computes how many free-and-backed hugepages exceed recent usage demand over
+  // `intervals` (matching HugePageFiller's short-term fluctuation + long-term
+  // trend model). Advances usage_tracker_ to the current clock epoch first so
+  // expired peaks roll off even when no Get/Put traffic has arrived.
+  [[nodiscard]] HugeLength DemandBasedReleaseTarget(
+      SkipSubreleaseIntervals intervals) {
+    if (free_backed_count_ == NHugePages(0)) {
+      return NHugePages(0);
+    }
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+    usage_tracker_.Report(in_use_huge_pages());
+#else
+    usage_tracker_.Report(in_use_huge_pages(), clock_.now());
+#endif
+    if (!intervals.SkipSubreleaseEnabled()) {
+      return free_backed_count_;
+    }
+
+    HugeLength required;
+    if (intervals.IsPeakIntervalSet()) {
+      const absl::Duration peak_interval =
+          std::max(std::min(intervals.peak_interval, kTimeseriesWindow),
+                   absl::ZeroDuration());
+      required = usage_tracker_.MaxOverTime(peak_interval);
+    } else {
+      absl::Duration short_interval = intervals.short_interval;
+      absl::Duration long_interval = intervals.long_interval;
+      if (short_interval > absl::ZeroDuration() &&
+          long_interval > absl::ZeroDuration()) {
+        short_interval = std::min(short_interval, long_interval);
+      }
+      short_interval = std::max(std::min(short_interval, kTimeseriesWindow),
+                                absl::ZeroDuration());
+      long_interval = std::max(std::min(long_interval, kTimeseriesWindow),
+                               absl::ZeroDuration());
+      const HugeLength short_fluctuation =
+          usage_tracker_.MaxDiffOverTime(short_interval, kDemandBucketLength);
+      const HugeLength long_trend =
+          usage_tracker_.MaxMinOverTime(long_interval, kDemandBucketLength);
+      const HugeLength peak = usage_tracker_.MaxOverTime(kTimeseriesWindow);
+      required = std::min(peak, short_fluctuation + long_trend);
+    }
+    if (backed_huge_pages_ <= required) {
+      return NHugePages(0);
+    }
+    return std::min(backed_huge_pages_ - required, free_backed_count_);
   }
 
   struct ActivityDelta {
@@ -806,12 +863,17 @@ inline void HugeRegionSet<Region>::Contribute(Region* region) {
 
 template <typename Region>
 inline Length HugeRegionSet<Region>::ReleasePages(
-    Length desired, HugeRegionAdaptiveRelease use_adaptive, bool hit_limit) {
+    Length desired, HugeRegionAdaptiveRelease use_adaptive, bool hit_limit,
+    HugeRegionDemandRelease demand_release, SkipSubreleaseIntervals intervals) {
   Length to_release;
   if (hit_limit) {
     to_release = desired;
   } else if (use_adaptive == HugeRegionAdaptiveRelease::kEnabled) {
-    to_release = lowater_free_backed_.in_pages();
+    if (demand_release == HugeRegionDemandRelease::kEnabled) {
+      to_release = DemandBasedReleaseTarget(intervals).in_pages();
+    } else {
+      to_release = lowater_free_backed_.in_pages();
+    }
   } else {
     to_release =
         Length(static_cast<size_t>(free_backed_count_.in_pages().raw_num() *

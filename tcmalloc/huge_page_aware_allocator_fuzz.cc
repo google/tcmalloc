@@ -466,6 +466,17 @@ struct SetHugeRegionAdaptiveRelease {
   }
 };
 
+struct SetHugeRegionDemandRelease {
+  bool value;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const SetHugeRegionDemandRelease& s) {
+    absl::Format(&sink, "SetHugeRegionDemandRelease{.value=%v}", s.value);
+  }
+};
+
 struct SetAllocateSucceeds {
   bool value;
 
@@ -704,14 +715,15 @@ using ParamOp = std::variant<
     SetFillerSkipSubreleaseColdLongInterval, SetReleasePartialAllocPages,
     SetHpaaSubrelease, SetSubreleaseUnbackedHugepages, SetTrackBrokenHugepages,
     SetPreserveDonatedOnCollapse, SetReleaseSucceeds, SetCollapseSucceeds,
-    SetHugeRegionAdaptiveRelease, SetAllocateSucceeds, SetBackAllocations,
-    SetBackSizeThresholdBytes, ReentrantSubprogram, SetEnableUnfilteredCollapse,
-    SetReleaseMaxFillerPages, SetPreferBackedFillerPages,
-    SetFillerPreferReleasedOverDonated, SetEnableReleaseStalePages,
-    SetCollapseReleasedHugepages, SetMadvNoHugepageHugeRegions,
-    SetReobserveHugepageBacked, UpdateBitmaps, SetUsageLimitPressure,
-    SetMinFreePagesToBreakDenseHugepage, SetMinFreePagesToBreakSparseHugepage,
-    SetSubreleaseOrderByAllocationTime, SetRoundEnormousAllocsToHugepage>;
+    SetHugeRegionAdaptiveRelease, SetHugeRegionDemandRelease,
+    SetAllocateSucceeds, SetBackAllocations, SetBackSizeThresholdBytes,
+    ReentrantSubprogram, SetEnableUnfilteredCollapse, SetReleaseMaxFillerPages,
+    SetPreferBackedFillerPages, SetFillerPreferReleasedOverDonated,
+    SetEnableReleaseStalePages, SetCollapseReleasedHugepages,
+    SetMadvNoHugepageHugeRegions, SetReobserveHugepageBacked, UpdateBitmaps,
+    SetUsageLimitPressure, SetMinFreePagesToBreakDenseHugepage,
+    SetMinFreePagesToBreakSparseHugepage, SetSubreleaseOrderByAllocationTime,
+    SetRoundEnormousAllocsToHugepage>;
 
 template <typename Sink>
 void AbslStringify(Sink& sink, const ParamOp& p) {
@@ -1352,6 +1364,12 @@ void SetHugeRegionAdaptiveRelease::Perform(State& state) const {
             : HugeRegionAdaptiveRelease::kDisabled);
 }
 
+void SetHugeRegionDemandRelease::Perform(State& state) const {
+  state.allocator.forwarder().huge_region_demand_release.set(
+      value ? HugeRegionDemandRelease::kEnabled
+            : HugeRegionDemandRelease::kDisabled);
+}
+
 void SetAllocateSucceeds::Perform(State& state) const {
   state.allocator.forwarder().allocate_succeeds_ = value;
 }
@@ -1575,6 +1593,8 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
       fuzztest::Map(
           [](SetHugeRegionAdaptiveRelease s) { return ChangeParam{s}; },
           fuzztest::Arbitrary<SetHugeRegionAdaptiveRelease>()),
+      fuzztest::Map([](SetHugeRegionDemandRelease s) { return ChangeParam{s}; },
+                    fuzztest::Arbitrary<SetHugeRegionDemandRelease>()),
       fuzztest::Map([](SetAllocateSucceeds s) { return ChangeParam{s}; },
                     fuzztest::Arbitrary<SetAllocateSucceeds>()),
       fuzztest::Map([](SetBackAllocations s) { return ChangeParam{s}; },

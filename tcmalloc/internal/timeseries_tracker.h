@@ -85,6 +85,9 @@ class TimeSeriesTracker {
   // reported values.
   void UpdateTimeBase() { UpdateClock(); }
 
+  // Returns the epoch index of the most recent clock update.
+  [[nodiscard]] size_t last_epoch() const { return last_epoch_; }
+
  private:
   // Returns true if the tracker moved to a different epoch.
   bool UpdateClock(int64_t now);

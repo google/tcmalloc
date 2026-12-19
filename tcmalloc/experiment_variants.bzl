@@ -47,6 +47,12 @@ experiment_variants = [
         "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_FIX_MAX_CAPACITY_BUG_ABLATION"},
     },
     {
+        "name": "tcmalloc_huge_region_demand_release",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_HUGE_REGION_DEMAND_RELEASE"},
+    },
+    {
         "name": "tcmalloc_min_free_bytes_to_break_hugepage_dense_128k",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],

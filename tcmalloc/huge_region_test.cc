@@ -1389,7 +1389,9 @@ class HugeRegionSetTest
   [[nodiscard]] Length ReleaseAll(Length desired,
                                   HugeRegionAdaptiveRelease adaptive) {
     PageHeapSpinLockHolder l;
-    return set_.ReleasePages(desired, adaptive, /*hit_limit=*/true);
+    return set_.ReleasePages(desired, adaptive, /*hit_limit=*/true,
+                             HugeRegionDemandRelease::kDisabled,
+                             SkipSubreleaseIntervals{});
   }
 
   // MaybePut may unback (unless UseHugeRegionMoreOften), so it too runs with
@@ -1449,7 +1451,8 @@ TEST_P(HugeRegionSetTest, Release) {
             UseHugeRegionMoreOften() ? Region::size() : NHugePages(0));
   Length released =
       set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kDisabled,
-                        /*hit_limit=*/true);
+                        /*hit_limit=*/true, HugeRegionDemandRelease::kDisabled,
+                        SkipSubreleaseIntervals{});
   stats = set_.stats();
   EXPECT_EQ(released.in_bytes(),
             UseHugeRegionMoreOften() ? stats.system_bytes : 0);
@@ -1483,7 +1486,8 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptive) {
   // Adaptive release limit is 0, so ReleasePages should release nothing.
   Length released =
       set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/false);
+                        /*hit_limit=*/false, HugeRegionDemandRelease::kDisabled,
+                        SkipSubreleaseIntervals{});
   EXPECT_EQ(released.in_pages(), Length(0));
 
   // Adaptive release limit is now reset to free_backed_count (which is
@@ -1507,7 +1511,8 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptive) {
   // mark) when use_adaptive is enabled.
   released =
       set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/false);
+                        /*hit_limit=*/false, HugeRegionDemandRelease::kDisabled,
+                        SkipSubreleaseIntervals{});
   const Length expected_released =
       NHugePages(allocs.size() - to_alloc).in_pages();
 
@@ -1542,7 +1547,8 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptiveWithLimit) {
   // Low water mark is 0, so ReleasePages should release nothing.
   Length released =
       set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/false);
+                        /*hit_limit=*/false, HugeRegionDemandRelease::kDisabled,
+                        SkipSubreleaseIntervals{});
   EXPECT_EQ(released.in_pages(), Length(0));
 
   // Adaptive release limit is now reset to free_backed_count (which is
@@ -1571,8 +1577,10 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptiveWithLimit) {
   Length limit = kPagesPerHugePage;
   ASSERT_LT(limit, expected_released);
 
-  released = set_.ReleasePages(limit, HugeRegionAdaptiveRelease::kEnabled,
-                               /*hit_limit=*/false);
+  released =
+      set_.ReleasePages(limit, HugeRegionAdaptiveRelease::kEnabled,
+                        /*hit_limit=*/false, HugeRegionDemandRelease::kDisabled,
+                        SkipSubreleaseIntervals{});
 
   EXPECT_EQ(released, expected_released);
 }
@@ -1605,7 +1613,8 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptiveWithHitLimit) {
   // But with hit_limit = true, it should release everything.
   Length released =
       set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/true);
+                        /*hit_limit=*/true, HugeRegionDemandRelease::kDisabled,
+                        SkipSubreleaseIntervals{});
   EXPECT_EQ(released, r1->size().in_pages());
 
   // Verify everything is unmapped.
@@ -1660,7 +1669,8 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptiveOrder) {
   // * `hit_limit` ensures we try to release the full desired quantity.
   Length released =
       set_.ReleasePages(kSize, HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/true);
+                        /*hit_limit=*/true, HugeRegionDemandRelease::kDisabled,
+                        SkipSubreleaseIntervals{});
   EXPECT_EQ(released, kSize);
 
   // r2 lost 1 hugepage of free_backed, while r1's free_backed is untouched.
@@ -1841,7 +1851,8 @@ TEST_P(HugeRegionSetTest, TimeSeriesMinMaxWindow) {
   EXPECT_FALSE(from_released);
   EXPECT_EQ(
       set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/true),
+                        /*hit_limit=*/true, HugeRegionDemandRelease::kDisabled,
+                        SkipSubreleaseIntervals{}),
       NHugePages(2).in_pages());
   ASSERT_TRUE(set_.MaybePut(Range(p3, NHugePages(2).in_pages())));
 
@@ -1897,10 +1908,11 @@ TEST_P(HugeRegionSetTest, HitRateAndActivityTimeseries) {
   ASSERT_TRUE(set_.MaybeGet(NHugePages(2).in_pages(), &p2, &from_released));
   EXPECT_EQ(from_released, !UseHugeRegionMoreOften());
   if (UseHugeRegionMoreOften()) {
-    EXPECT_EQ(
-        set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                          /*hit_limit=*/true),
-        NHugePages(2).in_pages());
+    EXPECT_EQ(set_.ReleasePages(
+                  Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+                  /*hit_limit=*/true, HugeRegionDemandRelease::kDisabled,
+                  SkipSubreleaseIntervals{}),
+              NHugePages(2).in_pages());
   }
 
   // Epoch 3 (t = 3000ms): free p2 (quiet epoch under more_often; unbacks 2 HP
@@ -2246,6 +2258,307 @@ TEST_P(HugeRegionSetTest, ListStaysSortedAcrossReleasePagesUnback) {
   bool from_released;
   ASSERT_TRUE(set_.MaybeGet(4 * hp, &post_get_page, &from_released));
   EXPECT_TRUE(r0->contains(post_get_page));
+}
+
+TEST_P(HugeRegionSetTest, DemandReleaseEliminatesLowaterLag) {
+  if (!UseHugeRegionMoreOften()) {
+    return;
+  }
+
+  auto r1 = GetRegion();
+  set_.Contribute(r1.get());
+
+  const Length kSize = kPagesPerHugePage;
+  PageId p;
+  bool from_released = false;
+  std::vector<Alloc> allocs;
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_TRUE(set_.MaybeGet(kSize, &p, &from_released));
+    allocs.push_back({p, kSize});
+  }
+  for (const Alloc& a : allocs) {
+    ASSERT_TRUE(set_.MaybePut(Range(a.p, a.n)));
+  }
+  ASSERT_EQ(set_.free_backed(), NHugePages(16));
+
+  // With lowater_free_backed_ still 0, demand_release=kDisabled releases 0.
+  // With demand_release=kEnabled and zero intervals, all 16 free-backed
+  // hugepages are released immediately on the first call.
+  const Length released = set_.ReleasePages(
+      Length(0), HugeRegionAdaptiveRelease::kEnabled, /*hit_limit=*/false,
+      HugeRegionDemandRelease::kEnabled, SkipSubreleaseIntervals{});
+  EXPECT_EQ(released, NHugePages(16).in_pages());
+  EXPECT_EQ(set_.free_backed(), NHugePages(0));
+}
+
+TEST_P(HugeRegionSetTest, DemandReleaseShortAndLongWindows) {
+  if (!UseHugeRegionMoreOften()) {
+    return;
+  }
+
+  auto r1 = GetRegion();
+  set_.Contribute(r1.get());
+
+  const Length hp = kPagesPerHugePage;
+  const SkipSubreleaseIntervals intervals{
+      .short_interval = absl::Seconds(10),
+      .long_interval = absl::Seconds(120),
+  };
+
+  // Bucket 0 (t=0): steady baseline of 4 HP.
+  PageId base_p, burst_p;
+  bool from_released = false;
+  ASSERT_TRUE(set_.MaybeGet(4 * hp, &base_p, &from_released));
+
+  // Bucket 1 (t=30..59): sustained 24 HP demand across a full 30s coarse window
+  // (min = 24, max = 24).
+  AdvanceClock(absl::Seconds(30));
+  ASSERT_TRUE(set_.MaybeGet(20 * hp, &burst_p, &from_released));
+
+  // Bucket 2 (t=60): free the 20 HP burst; lowater_free_backed_ is still 0.
+  AdvanceClock(absl::Seconds(30));
+  ASSERT_TRUE(set_.MaybePut(Range(burst_p, 20 * hp)));
+  ASSERT_EQ(set_.free_backed(), NHugePages(20));
+
+  // Within long_interval (120s), the sustained 24 HP demand in bucket 1
+  // protects all 20 HP.
+  AdvanceClock(absl::Seconds(60));
+  EXPECT_EQ(set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                              /*hit_limit=*/false,
+                              HugeRegionDemandRelease::kEnabled, intervals),
+            Length(0));
+  EXPECT_EQ(set_.free_backed(), NHugePages(20));
+
+  // Advance past long_interval + coarse bucket length with no intervening
+  // Get/Put traffic. DemandBasedReleaseTarget advances usage_tracker_ so the
+  // expired 24 HP bucket rolls off and releases all 20 HP immediately.
+  AdvanceClock(absl::Seconds(121));
+  EXPECT_EQ(set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                              /*hit_limit=*/false,
+                              HugeRegionDemandRelease::kEnabled, intervals),
+            NHugePages(20).in_pages());
+  EXPECT_EQ(set_.free_backed(), NHugePages(0));
+
+  // Transient spike inside one coarse window (min=4, max=16 -> diff=12).
+  PageId spike_p;
+  ASSERT_TRUE(set_.MaybeGet(12 * hp, &spike_p, &from_released));
+  ASSERT_TRUE(set_.MaybePut(Range(spike_p, 12 * hp)));
+  ASSERT_EQ(set_.free_backed(), NHugePages(12));
+
+  // At +5s (inside short_interval=10s), short_fluctuation=12 + long_trend=4
+  // protects all 12 HP against churn.
+  AdvanceClock(absl::Seconds(5));
+  EXPECT_EQ(set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                              /*hit_limit=*/false,
+                              HugeRegionDemandRelease::kEnabled, intervals),
+            Length(0));
+  EXPECT_EQ(set_.free_backed(), NHugePages(12));
+
+  // Once the coarse bucket containing the spike ages past short_interval=10s
+  // (well before long_interval=120s), all 12 HP are released.
+  AdvanceClock(absl::Seconds(40));
+  EXPECT_EQ(set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                              /*hit_limit=*/false,
+                              HugeRegionDemandRelease::kEnabled, intervals),
+            NHugePages(12).in_pages());
+  EXPECT_EQ(set_.free_backed(), NHugePages(0));
+
+  // Peak-interval mode protects up to recent peak, then releases after window.
+  PageId peak_p;
+  ASSERT_TRUE(set_.MaybeGet(6 * hp, &peak_p, &from_released));
+  ASSERT_TRUE(set_.MaybePut(Range(peak_p, 6 * hp)));
+  const SkipSubreleaseIntervals peak_intervals{
+      .peak_interval = absl::Seconds(30),
+  };
+  AdvanceClock(absl::Seconds(10));
+  EXPECT_EQ(
+      set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                        /*hit_limit=*/false, HugeRegionDemandRelease::kEnabled,
+                        peak_intervals),
+      Length(0));
+  AdvanceClock(absl::Seconds(31));
+  EXPECT_EQ(
+      set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                        /*hit_limit=*/false, HugeRegionDemandRelease::kEnabled,
+                        peak_intervals),
+      NHugePages(6).in_pages());
+
+  ASSERT_TRUE(set_.MaybePut(Range(base_p, 4 * hp)));
+}
+
+TEST_P(HugeRegionSetTest, DemandReleaseRuntimeToggle) {
+  if (!UseHugeRegionMoreOften()) {
+    return;
+  }
+
+  auto r1 = GetRegion();
+  set_.Contribute(r1.get());
+  const Length hp = kPagesPerHugePage;
+  PageId p1, p2;
+  bool from_released = false;
+
+  // Allocate and free 10 HP; lowater_free_backed_ is 0.
+  ASSERT_TRUE(set_.MaybeGet(10 * hp, &p1, &from_released));
+  ASSERT_TRUE(set_.MaybePut(Range(p1, 10 * hp)));
+
+  // Enabled -> releases 10 HP immediately (zero intervals) and resets lowater
+  // to 0.
+  EXPECT_EQ(
+      set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                        /*hit_limit=*/false, HugeRegionDemandRelease::kEnabled,
+                        SkipSubreleaseIntervals{}),
+      NHugePages(10).in_pages());
+
+  // Flip to disabled: allocate and free 6 HP. Because lowater was kept in sync
+  // (0), the first disabled call releases 0 and updates lowater to 6, and the
+  // second disabled call releases all 6.
+  ASSERT_TRUE(set_.MaybeGet(6 * hp, &p2, &from_released));
+  ASSERT_TRUE(set_.MaybePut(Range(p2, 6 * hp)));
+  EXPECT_EQ(
+      set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                        /*hit_limit=*/false, HugeRegionDemandRelease::kDisabled,
+                        SkipSubreleaseIntervals{}),
+      Length(0));
+  EXPECT_EQ(
+      set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                        /*hit_limit=*/false, HugeRegionDemandRelease::kDisabled,
+                        SkipSubreleaseIntervals{}),
+      NHugePages(6).in_pages());
+
+  // hit_limit=true bypasses demand smoothing even when demand_release is on.
+  PageId p3;
+  ASSERT_TRUE(set_.MaybeGet(8 * hp, &p3, &from_released));
+  ASSERT_TRUE(set_.MaybePut(Range(p3, 8 * hp)));
+  EXPECT_EQ(
+      set_.ReleasePages(4 * hp, HugeRegionAdaptiveRelease::kEnabled,
+                        /*hit_limit=*/true, HugeRegionDemandRelease::kEnabled,
+                        SkipSubreleaseIntervals{
+                            .short_interval = absl::Seconds(60),
+                            .long_interval = absl::Seconds(300),
+                        }),
+      NHugePages(4).in_pages());
+  EXPECT_EQ(set_.free_backed(), NHugePages(4));
+
+  // use_adaptive=kDisabled falls back to the non-adaptive fractional release
+  // even when demand_release=kEnabled and intervals would otherwise protect
+  // recent demand.
+  PageId p4;
+  ASSERT_TRUE(set_.MaybeGet(20 * hp, &p4, &from_released));
+  ASSERT_TRUE(set_.MaybePut(Range(p4, 20 * hp)));
+  ASSERT_EQ(set_.free_backed(), NHugePages(20));
+  EXPECT_EQ(
+      set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kDisabled,
+                        /*hit_limit=*/false, HugeRegionDemandRelease::kEnabled,
+                        SkipSubreleaseIntervals{
+                            .short_interval = absl::Seconds(60),
+                            .long_interval = absl::Seconds(300),
+                        }),
+      NHugePages(2).in_pages());
+  EXPECT_EQ(set_.free_backed(), NHugePages(18));
+}
+
+TEST_P(HugeRegionSetTest,
+       DemandReleaseTransientBurstAcrossEpochDoesNotPinLongTrend) {
+  if (!UseHugeRegionMoreOften()) {
+    return;
+  }
+
+  auto r1 = GetRegion();
+  set_.Contribute(r1.get());
+  const Length hp = kPagesPerHugePage;
+  const SkipSubreleaseIntervals intervals{
+      .short_interval = absl::Seconds(10),
+      .long_interval = absl::Minutes(5),
+  };
+
+  // t=0: steady baseline of 4 HP.
+  PageId base_p, burst_p;
+  bool from_released = false;
+  ASSERT_TRUE(set_.MaybeGet(4 * hp, &base_p, &from_released));
+
+  // t=1..2: 1-second transient burst of 20 HP crossing a 1s epoch boundary.
+  // With fine 1s epochs, epoch 1 has min=24, max=24; coarse 30s aggregation
+  // keeps bucket 0's min at 4 so long_trend is NOT pinned at 24 for 5 minutes.
+  AdvanceClock(absl::Seconds(1));
+  ASSERT_TRUE(set_.MaybeGet(20 * hp, &burst_p, &from_released));
+  AdvanceClock(absl::Seconds(1));
+  ASSERT_TRUE(set_.MaybePut(Range(burst_p, 20 * hp)));
+  ASSERT_EQ(set_.free_backed(), NHugePages(20));
+
+  // At t=12 (still in short_interval + bucket 0), fluctuation protects all 20.
+  AdvanceClock(absl::Seconds(10));
+  EXPECT_EQ(set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                              /*hit_limit=*/false,
+                              HugeRegionDemandRelease::kEnabled, intervals),
+            Length(0));
+  EXPECT_EQ(set_.free_backed(), NHugePages(20));
+
+  // At t=45 (past short_interval + 30s bucket 0, well inside 5m long_interval),
+  // all 20 HP are released rather than pinned by the 1s burst.
+  AdvanceClock(absl::Seconds(33));
+  EXPECT_EQ(set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                              /*hit_limit=*/false,
+                              HugeRegionDemandRelease::kEnabled, intervals),
+            NHugePages(20).in_pages());
+  EXPECT_EQ(set_.free_backed(), NHugePages(0));
+
+  ASSERT_TRUE(set_.MaybePut(Range(base_p, 4 * hp)));
+}
+
+TEST_P(HugeRegionSetTest, DemandReleaseConcurrentLockDropInterleaving) {
+  if (!UseHugeRegionMoreOften()) {
+    return;
+  }
+
+  const Length hp = kPagesPerHugePage;
+  std::unique_ptr<Region> r0 = GetRegion(unback_without_lock_);
+  set_.Contribute(r0.get());
+
+  // Allocate two live pins flanking an 8-HP free-backed run so unbacking drops
+  // pageheap_lock while the region remains active.
+  PageId pin_lo, free_run, pin_hi;
+  bool from_released = false;
+  {
+    PageHeapSpinLockHolder l;
+    ASSERT_TRUE(set_.MaybeGet(hp, &pin_lo, &from_released));
+    ASSERT_TRUE(set_.MaybeGet(8 * hp, &free_run, &from_released));
+    ASSERT_TRUE(set_.MaybeGet(hp, &pin_hi, &from_released));
+    ASSERT_TRUE(set_.MaybePut(Range(free_run, 8 * hp)));
+  }
+
+  PageId concurrent_p;
+  bool concurrent_from_released = false;
+  bool hook_ran = false;
+  unback_without_lock_.unlocked_hook_ = [&](Range r) {
+    if (hook_ran) return;
+    hook_ran = true;
+    EXPECT_EQ(r.p, free_run);
+    EXPECT_EQ(r.n, 8 * hp);
+    PageHeapSpinLockHolder l;
+    // Concurrent Get must not allocate from the in-flight unback range.
+    ASSERT_TRUE(
+        set_.MaybeGet(2 * hp, &concurrent_p, &concurrent_from_released));
+    EXPECT_TRUE(concurrent_from_released);
+    EXPECT_GE(concurrent_p, pin_hi + hp);
+    // Concurrent Put on pin_lo must stay consistent with set_.free_backed().
+    ASSERT_TRUE(set_.MaybePut(Range(pin_lo, hp)));
+  };
+
+  {
+    PageHeapSpinLockHolder l;
+    EXPECT_EQ(set_.ReleasePages(Length(0), HugeRegionAdaptiveRelease::kEnabled,
+                                /*hit_limit=*/false,
+                                HugeRegionDemandRelease::kEnabled,
+                                SkipSubreleaseIntervals{}),
+              8 * hp);
+  }
+  unback_without_lock_.unlocked_hook_ = nullptr;
+  EXPECT_TRUE(hook_ran);
+  // pin_lo became free_backed during the lock drop; free_run was unbacked.
+  EXPECT_EQ(set_.free_backed(), NHugePages(1));
+
+  const Range live[] = {Range(pin_hi, hp), Range(concurrent_p, 2 * hp)};
+  PutUnderLock(live);
 }
 
 TEST_P(HugeRegionSetTest, ClockCalls) {

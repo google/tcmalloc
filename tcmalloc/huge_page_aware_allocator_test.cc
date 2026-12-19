@@ -677,6 +677,12 @@ TEST_P(HugePageAwareAllocatorTest, UseHugeRegion) {
     RefreshStats();
     backed_bytes = region_stats.system_bytes - region_stats.unmapped_bytes;
 
+    // Advance past the demand window so demand-based release (when enabled)
+    // also releases the idle free-backed hugepages on the second pass.
+    allocator_->forwarder().AdvanceClock(
+        allocator_->forwarder().filler_skip_subrelease_long_interval() +
+        absl::Seconds(60));
+
     {
       PageHeapSpinLockHolder l;
       released = allocator_->ReleaseAtLeastNPages(
@@ -3590,6 +3596,83 @@ TEST_P(HugePageAwareAllocatorTest, RoundEnormousAllocsToHugepage) {
     allocator_->Delete(aligned, kSpanInfo);
   }
   EXPECT_EQ(donated_huge_pages(), NHugePages(0));
+}
+
+TEST_P(HugePageAwareAllocatorTest, HugeRegionDemandRelease) {
+  if (!UseHugeRegionMoreOften()) {
+    return;
+  }
+
+  allocator_->forwarder().huge_region_adaptive_release.set(
+      HugeRegionAdaptiveRelease::kEnabled);
+  allocator_->forwarder().filler_skip_subrelease_short_interval.set(
+      absl::Seconds(10));
+  allocator_->forwarder().filler_skip_subrelease_long_interval.set(
+      absl::Seconds(120));
+
+  // Trigger HugeRegion creation (> 64 MiB of slack across large allocs).
+  constexpr SpanAllocInfo kSpanInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  const Length kAllocLen = kPagesPerHugePage + Length(1);
+  std::vector<AllocationState> allocs;
+  for (int i = 0; i < 80; ++i) {
+    allocs.push_back(New(kAllocLen, kSpanInfo));
+  }
+  const size_t active_regions = [&]() {
+    PageHeapSpinLockHolder l;
+    return allocator_->region().ActiveRegions();
+  }();
+  ASSERT_GT(active_regions, 0);
+
+  // Free all allocations; free-backed hugepages accumulate with lowater == 0.
+  allocator_->forwarder().AdvanceClock(absl::Seconds(1));
+  for (const AllocationState& a : allocs) {
+    Delete(a, 1);
+  }
+  const HugeLength free_backed_before = [&]() {
+    PageHeapSpinLockHolder l;
+    return allocator_->RegionsFreeBacked();
+  }();
+  ASSERT_GT(free_backed_before, NHugePages(0));
+
+  // Advance past the long demand window (120s) + coarse bucket (30s).
+  allocator_->forwarder().AdvanceClock(absl::Seconds(155));
+
+  // Disabled: lowater_free_backed_ is 0, so the first release pass leaves all
+  // free-backed hugepages stranded.
+  allocator_->forwarder().huge_region_demand_release.set(
+      HugeRegionDemandRelease::kDisabled);
+  {
+    PageHeapSpinLockHolder l;
+    (void)allocator_->ReleaseAtLeastNPages(
+        Length(0), PageReleaseReason::kProcessBackgroundActions);
+    EXPECT_EQ(allocator_->RegionsFreeBacked(), free_backed_before);
+  }
+
+  // Re-allocate and re-free to reset lowater back to 0, then enable demand
+  // release and advance past the long window: all free-backed hugepages release
+  // on the very first call.
+  allocs.clear();
+  for (int i = 0; i < 20; ++i) {
+    allocs.push_back(New(kAllocLen, kSpanInfo));
+  }
+  allocator_->forwarder().AdvanceClock(absl::Seconds(1));
+  for (const AllocationState& a : allocs) {
+    Delete(a, 1);
+  }
+  allocator_->forwarder().AdvanceClock(absl::Seconds(155));
+
+  allocator_->forwarder().huge_region_demand_release.set(
+      HugeRegionDemandRelease::kEnabled);
+  {
+    PageHeapSpinLockHolder l;
+    const Length released = allocator_->ReleaseAtLeastNPages(
+        Length(0), PageReleaseReason::kProcessBackgroundActions);
+    EXPECT_GE(released, free_backed_before.in_pages());
+    EXPECT_EQ(allocator_->RegionsFreeBacked(), NHugePages(0));
+  }
 }
 
 TEST(HugePageAwareAllocatorDeathTest, DoubleFreeReportsError) {
