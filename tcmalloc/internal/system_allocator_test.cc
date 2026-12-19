@@ -289,6 +289,84 @@ TEST(SystemAllocatorTest, ReleaseCustomRegionAfterRestoringDefaultFactory) {
   EXPECT_EQ(munmap(res.ptr, res.bytes), 0);
 }
 
+class NotifiedRegionFactory final : public AddressRegionFactory {
+ public:
+  AddressRegion* Create(void*, size_t, UsageHint) override { return nullptr; }
+  bool NotifyRelease(void*, size_t) override {
+    ++releases;
+    return notify_result;
+  }
+  bool NotifyBack(void*, size_t) override {
+    ++backs;
+    return notify_result;
+  }
+  bool HandlesReleaseWithoutMadvise(void*, size_t) const override {
+    return handles_release;
+  }
+  bool NeedsSynchronizeBeforeReuse() const override { return handles_release; }
+
+  bool handles_release = false;
+  bool notify_result = true;
+  int releases = 0;
+  int backs = 0;
+};
+
+TEST(SystemAllocatorTest, CustomFactoryIsNotified) {
+  NumaTopology<2> topology;
+  topology.Init();
+  SystemAllocator<NumaTopology<2>, 1> allocator(topology, kMinMmapAlloc);
+  AddressRegionFactory* default_factory = allocator.GetRegionFactory();
+  const size_t size = GetPageSize();
+  void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(p, MAP_FAILED);
+  const auto resident = [&] {
+    unsigned char vec = 0;
+    TC_CHECK_EQ(mincore(p, size, &vec), 0);
+    return (vec & 1) != 0;
+  };
+
+  // Without a custom factory.
+  EXPECT_TRUE(allocator.NotifyBack(p, size));
+  EXPECT_FALSE(resident());
+  EXPECT_FALSE(allocator.NeedsSynchronizeBeforeReuse());
+
+  // A factory that only wants to know: madvise() does the work.
+  NotifiedRegionFactory factory;
+  allocator.SetRegionFactory(&factory);
+  *static_cast<char*>(p) = 1;
+  EXPECT_TRUE(allocator.Release(p, size).success);
+  EXPECT_EQ(factory.releases, 1);
+  EXPECT_FALSE(resident());
+  factory.notify_result = false;
+  EXPECT_FALSE(allocator.NotifyBack(p, size));
+  EXPECT_FALSE(allocator.Back(p, size));
+  EXPECT_EQ(factory.backs, 2);
+
+  // A factory that does the work itself: the memory is left alone.
+  factory.handles_release = true;
+  factory.notify_result = true;
+  allocator.SetRegionFactory(&factory);
+  EXPECT_TRUE(allocator.NeedsSynchronizeBeforeReuse());
+  *static_cast<char*>(p) = 1;
+  EXPECT_TRUE(allocator.Release(p, size).success);
+  EXPECT_EQ(factory.releases, 2);
+  EXPECT_EQ(*static_cast<char*>(p), 1);
+  factory.notify_result = false;
+  const MemoryModifyStatus status = allocator.Release(p, size);
+  EXPECT_FALSE(status.success);
+  EXPECT_EQ(status.error_number, EINVAL);
+  EXPECT_EQ(allocator.release_errors(), 0);
+  ASSERT_EQ(madvise(p, size, MADV_DONTNEED), 0);
+  EXPECT_FALSE(allocator.Back(p, size));
+  EXPECT_FALSE(resident());
+
+  // Hugepages from an earlier factory still need to be synchronized.
+  allocator.SetRegionFactory(default_factory);
+  EXPECT_TRUE(allocator.NeedsSynchronizeBeforeReuse());
+  EXPECT_EQ(munmap(p, size), 0);
+}
+
 void BM_ReleasePages(benchmark::State& state) {
   static NumaTopology<2>* topology = [] {
     auto* t = new NumaTopology<2>();

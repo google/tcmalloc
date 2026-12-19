@@ -555,6 +555,12 @@ extern "C" void MallocExtension_Internal_GetProperties(
       kSecurityPartitions > 1
           ? static_cast<int>(Parameters::heap_partitioning_mode())
           : 0;
+  (*result)["tcmalloc.memfs_mapped_bytes"].value =
+      CallIfLinked(TCMalloc_Internal_GetMemfsMappedBytes);
+  (*result)["tcmalloc.memfs_released_bytes"].value =
+      CallIfLinked(TCMalloc_Internal_GetMemfsReleasedBytes);
+  (*result)["tcmalloc.memfs_active_bytes"].value =
+      CallIfLinked(TCMalloc_Internal_GetMemfsActiveBytes);
 }
 
 extern "C" size_t MallocExtension_Internal_ReleaseCpuMemory(int cpu) {

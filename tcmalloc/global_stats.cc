@@ -1262,6 +1262,21 @@ bool GetNumericProperty(const char* name_data, size_t name_size,
     return true;
   }
 
+  if (name == "tcmalloc.memfs_mapped_bytes") {
+    *value = CallIfLinked(TCMalloc_Internal_GetMemfsMappedBytes);
+    return true;
+  }
+
+  if (name == "tcmalloc.memfs_released_bytes") {
+    *value = CallIfLinked(TCMalloc_Internal_GetMemfsReleasedBytes);
+    return true;
+  }
+
+  if (name == "tcmalloc.memfs_active_bytes") {
+    *value = CallIfLinked(TCMalloc_Internal_GetMemfsActiveBytes);
+    return true;
+  }
+
   // LINT.ThenChange(//depot/google3/tcmalloc/testing/malloc_extension_test.cc)
   return false;
 }
