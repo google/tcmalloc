@@ -741,9 +741,9 @@ struct ResizeSizeClassMaxCapacities {
   }
 };
 
-// TestStaticForwarder maps DynamicSlab::kGrow to an always-satisfied grow
-// threshold and DynamicSlab::kShrink to shrinking whenever the interval saw
-// any underflow, so the resulting shift is fully determined here.
+// TestStaticForwarder maps DynamicSlab::kGrow to growing whenever the interval
+// saw any overflow and DynamicSlab::kShrink to shrinking whenever the interval
+// saw any underflow, so the resulting shift is fully determined here.
 struct ResizeSlab {
   uint8_t mode;
 
@@ -765,19 +765,20 @@ struct ResizeSlab {
     const DynamicSlab dynamic_slab = kModes[mode % kModes.size()];
     state.forwarder().dynamic_slab_ = dynamic_slab;
 
-    size_t interval_underflows = 0;
+    CpuCache::CpuCacheMissStats interval_misses{};
     for (int cpu = 0; cpu < state.num_cpus(); ++cpu) {
-      interval_underflows +=
-          cache.GetIntervalCacheMissStats(cpu, MissCount::kSlabResize)
-              .underflows;
+      interval_misses +=
+          cache.GetIntervalCacheMissStats(cpu, MissCount::kSlabResize);
     }
     const SlabShiftBounds bounds = cache.GetPerCpuSlabShiftBounds();
     const uint8_t shift_before = CpuCachePeer::GetSlabShift(cache);
     uint8_t expected = shift_before;
-    if (dynamic_slab == DynamicSlab::kGrow && shift_before < bounds.max_shift) {
+    if (dynamic_slab == DynamicSlab::kGrow && interval_misses.overflows > 0 &&
+        shift_before < bounds.max_shift) {
       ++expected;
     } else if (dynamic_slab == DynamicSlab::kShrink &&
-               interval_underflows > 0 && shift_before > bounds.initial_shift) {
+               interval_misses.underflows > 0 &&
+               shift_before > bounds.initial_shift) {
       --expected;
     }
 

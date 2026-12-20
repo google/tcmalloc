@@ -3655,15 +3655,18 @@ CpuCache<Forwarder>::ShouldResizeSlab() {
   // If the slab size was infinite, we would expect 0 overflows. If the slab
   // size was 0, we would expect approximately equal numbers of underflows and
   // overflows.
-  // Increase counts by 1 during comparison so that we can still compare the
-  // ratio to the threshold when underflows is zero.
-  if (total_misses.overflows + 1 >
-      (total_misses.underflows + 1) *
-          forwarder_.per_cpu_caches_dynamic_slab_grow_threshold()) {
+  // Require at least one overflow so idle intervals do not grow when the
+  // threshold is below 1, while adding 1 to both counts so nonzero overflows
+  // can still grow when underflows is zero.
+  if (total_misses.overflows > 0 &&
+      total_misses.overflows + 1 >
+          (total_misses.underflows + 1) *
+              forwarder_.per_cpu_caches_dynamic_slab_grow_threshold()) {
     return DynamicSlabResize::kGrow;
-  } else if (total_misses.overflows <
-             total_misses.underflows *
-                 forwarder_.per_cpu_caches_dynamic_slab_shrink_threshold()) {
+  }
+  if (total_misses.overflows <
+      total_misses.underflows *
+          forwarder_.per_cpu_caches_dynamic_slab_shrink_threshold()) {
     return DynamicSlabResize::kShrink;
   }
 

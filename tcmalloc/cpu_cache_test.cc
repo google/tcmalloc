@@ -1438,6 +1438,129 @@ TEST_F(DynamicWideSlabTest, DynamicSlabThreshold) {
   EXPECT_EQ(CpuCachePeer::GetSlabShift(cache), shift + 1);
 }
 
+void InitDynamicSlabCache(CpuCache& cache, SizeMap& size_map,
+                          double grow_threshold, double shrink_threshold) {
+  cache.Init();
+  TestStaticForwarder& forwarder = cache.forwarder();
+  forwarder.dynamic_slab_enabled_ = true;
+  forwarder.dynamic_slab_grow_threshold_ = grow_threshold;
+  forwarder.dynamic_slab_shrink_threshold_ = shrink_threshold;
+  ASSERT_TRUE(size_map.Init(size_map.CurrentClasses().classes));
+  forwarder.size_map_ = size_map;
+  cache.Activate();
+}
+
+TEST_F(DynamicWideSlabTest, DynamicSlabIdleDoesNotGrow) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+
+  CpuCache cache;
+  SizeMap size_map;
+  InitDynamicSlabCache(cache, size_map, /*grow_threshold=*/0.9,
+                       /*shrink_threshold=*/0.4);
+
+  const SlabShiftBounds bounds = cache.GetPerCpuSlabShiftBounds();
+  for (int i = 0; i < 5; ++i) {
+    cache.ResizeSlabIfNeeded();
+    EXPECT_EQ(CpuCachePeer::GetSlabShift(cache), bounds.initial_shift);
+  }
+
+  for (uint8_t s = bounds.initial_shift; s <= bounds.max_shift; ++s) {
+    EXPECT_EQ(CpuCachePeer::GetDynamicSlabGrowCount(cache, s), 0);
+    EXPECT_EQ(CpuCachePeer::GetDynamicSlabShrinkCount(cache, s), 0);
+  }
+  EXPECT_EQ(cache.forwarder().shrink_to_usage_limit_calls_, 0);
+}
+
+TEST_F(DynamicWideSlabTest, DynamicSlabGrowsWithOverflowsAndZeroUnderflows) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+
+  CpuCache cache;
+  SizeMap size_map;
+  InitDynamicSlabCache(cache, size_map, /*grow_threshold=*/0.9,
+                       /*shrink_threshold=*/0.4);
+
+  const SlabShiftBounds bounds = cache.GetPerCpuSlabShiftBounds();
+  ASSERT_LT(bounds.initial_shift, bounds.max_shift);
+
+  CpuCachePeer::RecordOverflow(cache, /*cpu=*/0);
+  cache.ResizeSlabIfNeeded();
+  EXPECT_EQ(CpuCachePeer::GetSlabShift(cache), bounds.initial_shift + 1);
+  EXPECT_EQ(
+      CpuCachePeer::GetDynamicSlabGrowCount(cache, bounds.initial_shift + 1),
+      1);
+
+  // Subsequent idle interval must not grow further.
+  cache.ResizeSlabIfNeeded();
+  EXPECT_EQ(CpuCachePeer::GetSlabShift(cache), bounds.initial_shift + 1);
+  EXPECT_EQ(
+      CpuCachePeer::GetDynamicSlabGrowCount(cache, bounds.initial_shift + 1),
+      1);
+}
+
+TEST_F(DynamicWideSlabTest, DynamicSlabShrinksWithZeroOverflowsAndUnderflows) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+
+  CpuCache cache;
+  SizeMap size_map;
+  InitDynamicSlabCache(cache, size_map, /*grow_threshold=*/0.9,
+                       /*shrink_threshold=*/0.4);
+
+  const SlabShiftBounds bounds = cache.GetPerCpuSlabShiftBounds();
+  ASSERT_LT(bounds.initial_shift, bounds.max_shift);
+
+  CpuCachePeer::RecordOverflow(cache, /*cpu=*/0);
+  cache.ResizeSlabIfNeeded();
+  ASSERT_EQ(CpuCachePeer::GetSlabShift(cache), bounds.initial_shift + 1);
+
+  CpuCachePeer::RecordUnderflow(cache, /*cpu=*/0);
+  cache.ResizeSlabIfNeeded();
+  EXPECT_EQ(CpuCachePeer::GetSlabShift(cache), bounds.initial_shift);
+  EXPECT_EQ(
+      CpuCachePeer::GetDynamicSlabShrinkCount(cache, bounds.initial_shift), 1);
+}
+
+TEST_F(DynamicWideSlabTest, DynamicSlabMixedIdleAndLowUnderflowCpus) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+
+  CpuCache cache;
+  SizeMap size_map;
+  // With grow_threshold < 0.5, (0 + 1) > (1 + 1) * grow_threshold would
+  // falsely grow on 0 overflows / 1 underflow without an explicit
+  // overflows > 0 guard.
+  InitDynamicSlabCache(cache, size_map, /*grow_threshold=*/0.25,
+                       /*shrink_threshold=*/0.4);
+
+  const SlabShiftBounds bounds = cache.GetPerCpuSlabShiftBounds();
+  ASSERT_LT(bounds.initial_shift, bounds.max_shift);
+
+  // One CPU records a single underflow while all other CPUs stay idle.
+  CpuCachePeer::RecordUnderflow(cache, /*cpu=*/0);
+  cache.ResizeSlabIfNeeded();
+  EXPECT_EQ(CpuCachePeer::GetSlabShift(cache), bounds.initial_shift);
+  EXPECT_EQ(
+      CpuCachePeer::GetDynamicSlabGrowCount(cache, bounds.initial_shift + 1),
+      0);
+
+  // Grow once, then verify mixed idle CPUs + single underflow shrinks back.
+  CpuCachePeer::RecordOverflow(cache, /*cpu=*/0);
+  cache.ResizeSlabIfNeeded();
+  ASSERT_EQ(CpuCachePeer::GetSlabShift(cache), bounds.initial_shift + 1);
+
+  CpuCachePeer::RecordUnderflow(cache, /*cpu=*/0);
+  cache.ResizeSlabIfNeeded();
+  EXPECT_EQ(CpuCachePeer::GetSlabShift(cache), bounds.initial_shift);
+  EXPECT_EQ(
+      CpuCachePeer::GetDynamicSlabShrinkCount(cache, bounds.initial_shift), 1);
+}
+
 // Test that when dynamic slab parameters change, things still work.
 TEST_F(DynamicWideSlabTest, DynamicSlabParamsChange) {
   if (!subtle::percpu::IsFast()) {
