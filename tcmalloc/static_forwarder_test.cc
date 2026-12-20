@@ -37,6 +37,7 @@
 #include "tcmalloc/huge_page_tracker.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/logging.h"
+#include "tcmalloc/internal/packed_ptr.h"
 #include "tcmalloc/pagemap.h"
 #include "tcmalloc/pages.h"
 #include "tcmalloc/parameters.h"
@@ -56,11 +57,16 @@ class FakeState {
  public:
   class FakePageMap {
    public:
-    [[nodiscard]] void* GetHugepage(PageId) const { return nullptr; }
+    [[nodiscard]] void* GetHugepage(PageId) const { return hugepage_; }
+    void SetHugepage(void* p) { hugepage_ = p; }
+
+   private:
+    void* hugepage_ = nullptr;
   };
 
   [[nodiscard]] Arena& arena() { return arena_; }
   [[nodiscard]] const FakePageMap& pagemap() const { return pagemap_; }
+  [[nodiscard]] FakePageMap& mutable_pagemap() { return pagemap_; }
 
  private:
   Arena arena_;
@@ -84,6 +90,42 @@ TEST(StaticForwarderTest, SizeMap) {
     EXPECT_EQ(ProdForwarder::num_objects_to_move(size_class),
               tc_globals.sizemap().num_objects_to_move(size_class));
   }
+}
+
+TEST(StaticForwarderTest, CanSubreleaseSpanRespectsCollapsedTracker) {
+  const HugePage hp{1};
+  const PageId page = hp.first_page();
+  PageTracker tracker(hp, /*was_donated=*/false, /*now=*/0);
+
+  // Freshly collapsed hugepage: tracker->unbroken() is true, while the pagemap
+  // PackedPtr still carries a stale non-zero broken bit from before collapse.
+  // Hot size classes must NOT subrelease it (must not re-split the 2 MiB THP).
+  fake_state.mutable_pagemap().SetHugepage(
+      PackedPtr<PageTracker>(&tracker, /*bits=*/1).Raw());
+  EXPECT_FALSE(FakeForwarder::CanSubreleaseSpan(page, /*is_cold=*/false));
+  EXPECT_TRUE(FakeForwarder::CanSubreleaseSpan(page, /*is_cold=*/true));
+
+  // While collapse is in progress, neither hot nor cold classes may subrelease.
+  tracker.SetBeingCollapsed(/*value=*/true);
+  EXPECT_FALSE(FakeForwarder::CanSubreleaseSpan(page, /*is_cold=*/false));
+  EXPECT_FALSE(FakeForwarder::CanSubreleaseSpan(page, /*is_cold=*/true));
+  tracker.SetBeingCollapsed(/*value=*/false);
+
+  // Once broken on the tracker itself, hot size classes may subrelease.
+  tracker.set_unbroken(/*status=*/false);
+  EXPECT_TRUE(FakeForwarder::CanSubreleaseSpan(page, /*is_cold=*/false));
+
+  // With no tracker, fall back to is_cold or packed broken bit.
+  fake_state.mutable_pagemap().SetHugepage(
+      PackedPtr<PageTracker>(nullptr, /*bits=*/0).Raw());
+  EXPECT_FALSE(FakeForwarder::CanSubreleaseSpan(page, /*is_cold=*/false));
+  EXPECT_TRUE(FakeForwarder::CanSubreleaseSpan(page, /*is_cold=*/true));
+
+  fake_state.mutable_pagemap().SetHugepage(
+      PackedPtr<PageTracker>(nullptr, /*bits=*/1).Raw());
+  EXPECT_TRUE(FakeForwarder::CanSubreleaseSpan(page, /*is_cold=*/false));
+
+  fake_state.mutable_pagemap().SetHugepage(nullptr);
 }
 
 TEST(StaticForwarderTest, AllocUsesStateArena) {

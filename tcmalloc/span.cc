@@ -22,6 +22,7 @@
 #include <new>
 
 #include "absl/base/optimization.h"
+#include "absl/numeric/bits.h"
 #include "absl/types/span.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/error_reporting.h"
@@ -94,6 +95,7 @@ void Span::BuildBitmap(size_t size, size_t count) __restrict__ {
 int Span::BuildFreelist(size_t size, size_t count, absl::Span<void*> batch,
                         BitmapMode mode) __restrict__ {
   TC_ASSERT_GT(count, 0);
+  subspan_purged_ = 0;
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   freelist_ = kListEnd;
 #endif
@@ -192,6 +194,14 @@ Span::BitmapElem BitmapWordInit(size_t start, size_t end) {
          (~Span::BitmapElem{0} >> (Span::kBitsPerWord - end));
 }
 
+// Returns a bitmap with bits [lo, hi] (inclusive) set to 1.
+Span::BitmapElem BitmapWordMaskInclusive(size_t lo, size_t hi) {
+  TC_ASSERT_LE(lo, hi);
+  TC_ASSERT_LT(hi, Span::kBitsPerWord);
+  return (~Span::BitmapElem{0} << lo) &
+         (~Span::BitmapElem{0} >> (Span::kBitsPerWord - 1 - hi));
+}
+
 // Initialize the bitmap range [0, start) to 0, and [start, end) to 1.
 // If kBackward is set, bitmap words are counted backwards from the end
 // (L1 bitmap). Otherwise, they are counted forwards (L2 bitmap).
@@ -282,6 +292,170 @@ int Span::DynamicBitmapBuild(size_t size, size_t count, absl::Span<void*> batch,
       ABSL_UNREACHABLE();
   }
   return result;
+}
+
+size_t Span::UsableSubspanBytes(Length pages_per_span,
+                                uint32_t objects_per_span, BitmapMode mode,
+                                size_t hw_page_size) {
+  // Span start addresses are only guaranteed to be kPageSize-aligned, so skip
+  // sub-span subrelease when the OS hardware page exceeds kPageSize (e.g.
+  // 8/32 KiB TCMalloc builds on 64 KiB ARM64).
+  if (mode == BitmapMode::kDisabled || objects_per_span <= 1 ||
+      hw_page_size == 0 || !absl::has_single_bit(hw_page_size) ||
+      kPageSize < hw_page_size) {
+    return 0;
+  }
+  const size_t span_bytes = pages_per_span.in_bytes();
+  // A span with at most one hardware page cannot have any completely free
+  // hardware page while at least one object remains allocated.
+  if (span_bytes <= hw_page_size) {
+    return 0;
+  }
+  size_t outline_bytes = 0;
+  if (mode >= BitmapMode::kOutlineL2_1) {
+    size_t bitmap_words = (objects_per_span + kBitsPerWord - 1) / kBitsPerWord;
+    if (mode == BitmapMode::kOutlineL2_8) {
+      bitmap_words = (bitmap_words + 1) & ~size_t{1};
+    }
+    outline_bytes = bitmap_words * sizeof(BitmapElem);
+  }
+  if (span_bytes <= outline_bytes) {
+    return 0;
+  }
+  // Round down to exclude any hardware page overlapping the outline bitmap.
+  return (span_bytes - outline_bytes) & ~(hw_page_size - 1);
+}
+
+bool Span::IsDynamicBitmapRangeAllFree(size_t first_obj, size_t last_obj,
+                                       BitmapMode mode) const {
+  TC_ASSERT_NE(mode, BitmapMode::kDisabled);
+  TC_ASSERT_LT(first_obj, last_obj);
+  const BitmapElem* bm = DynamicBitmap(mode);
+  const size_t w_start = first_obj / kBitsPerWord;
+  const size_t b_start = first_obj % kBitsPerWord;
+  const size_t w_end = (last_obj - 1) / kBitsPerWord;
+  const size_t b_end = (last_obj - 1) % kBitsPerWord;
+  if (w_start == w_end) {
+    const BitmapElem mask = BitmapWordMaskInclusive(b_start, b_end);
+    return (bm[-static_cast<ptrdiff_t>(w_start)] & mask) == mask;
+  }
+  const BitmapElem first_mask =
+      BitmapWordMaskInclusive(b_start, kBitsPerWord - 1);
+  if ((bm[-static_cast<ptrdiff_t>(w_start)] & first_mask) != first_mask) {
+    return false;
+  }
+  for (size_t w = w_start + 1; w < w_end; ++w) {
+    if (bm[-static_cast<ptrdiff_t>(w)] != ~BitmapElem{0}) {
+      return false;
+    }
+  }
+  const BitmapElem last_mask = BitmapWordMaskInclusive(0, b_end);
+  return (bm[-static_cast<ptrdiff_t>(w_end)] & last_mask) == last_mask;
+}
+
+void Span::ClearL2BitIfEmpty(size_t word_idx, const BitmapElem* bm,
+                             BitmapMode mode) {
+  switch (mode) {
+    case BitmapMode::kInline64:
+      break;
+    case BitmapMode::kInline256:
+      if (bm[-static_cast<ptrdiff_t>(word_idx)] == 0) {
+        level2_bitmap_ &= ~static_cast<uint8_t>(uint8_t{1} << word_idx);
+      }
+      break;
+    case BitmapMode::kOutlineL2_1:
+      if (bm[-static_cast<ptrdiff_t>(word_idx)] == 0) {
+        raw_bitmap_[0] &= ~(BitmapElem{1} << word_idx);
+      }
+      break;
+    case BitmapMode::kOutlineL2_4:
+      if (bm[-static_cast<ptrdiff_t>(word_idx)] == 0) {
+        raw_bitmap_[word_idx / kBitsPerWord] &=
+            ~(BitmapElem{1} << (word_idx % kBitsPerWord));
+      }
+      break;
+    case BitmapMode::kOutlineL2_8: {
+      const size_t pair_w = word_idx & ~size_t{1};
+      if ((bm[-static_cast<ptrdiff_t>(pair_w)] |
+           bm[-static_cast<ptrdiff_t>(pair_w + 1)]) == 0) {
+        const size_t l2_bit = pair_w >> 1;
+        raw_bitmap_[l2_bit / kBitsPerWord] &=
+            ~(BitmapElem{1} << (l2_bit % kBitsPerWord));
+      }
+      break;
+    }
+    case BitmapMode::kDisabled:
+      ABSL_UNREACHABLE();
+  }
+}
+
+void Span::SetL2Bit(size_t word_idx, BitmapMode mode) {
+  switch (mode) {
+    case BitmapMode::kInline64:
+      break;
+    case BitmapMode::kInline256:
+      level2_bitmap_ |= static_cast<uint8_t>(uint8_t{1} << word_idx);
+      break;
+    case BitmapMode::kOutlineL2_1:
+      raw_bitmap_[0] |= BitmapElem{1} << word_idx;
+      break;
+    case BitmapMode::kOutlineL2_4:
+      raw_bitmap_[word_idx / kBitsPerWord] |= BitmapElem{1}
+                                              << (word_idx % kBitsPerWord);
+      break;
+    case BitmapMode::kOutlineL2_8: {
+      const size_t l2_bit = word_idx >> 1;
+      raw_bitmap_[l2_bit / kBitsPerWord] |= BitmapElem{1}
+                                            << (l2_bit % kBitsPerWord);
+      break;
+    }
+    case BitmapMode::kDisabled:
+      ABSL_UNREACHABLE();
+  }
+}
+
+void Span::ReserveDynamicBitmapRange(size_t first_obj, size_t last_obj,
+                                     BitmapMode mode) __restrict__ {
+  TC_ASSERT_NE(mode, BitmapMode::kDisabled);
+  TC_ASSERT_LT(first_obj, last_obj);
+  BitmapElem* bm = DynamicBitmap(mode);
+  const size_t w_start = first_obj / kBitsPerWord;
+  const size_t b_start = first_obj % kBitsPerWord;
+  const size_t w_end = (last_obj - 1) / kBitsPerWord;
+  const size_t b_end = (last_obj - 1) % kBitsPerWord;
+  for (size_t w = w_start; w <= w_end; ++w) {
+    const size_t lo = (w == w_start) ? b_start : 0;
+    const size_t hi = (w == w_end) ? b_end : (kBitsPerWord - 1);
+    const BitmapElem mask = BitmapWordMaskInclusive(lo, hi);
+    BitmapElem& word = bm[-static_cast<ptrdiff_t>(w)];
+    TC_ASSERT_EQ(word & mask, mask);
+    word &= ~mask;
+    ClearL2BitIfEmpty(w, bm, mode);
+  }
+  allocated_ += static_cast<uint16_t>(last_obj - first_obj);
+}
+
+void Span::UnreserveDynamicBitmapRange(size_t first_obj, size_t last_obj,
+                                       BitmapMode mode) __restrict__ {
+  TC_ASSERT_NE(mode, BitmapMode::kDisabled);
+  TC_ASSERT_LT(first_obj, last_obj);
+  const size_t count = last_obj - first_obj;
+  TC_ASSERT_GE(allocated_, count);
+  BitmapElem* bm = DynamicBitmap(mode);
+  const size_t w_start = first_obj / kBitsPerWord;
+  const size_t b_start = first_obj % kBitsPerWord;
+  const size_t w_end = (last_obj - 1) / kBitsPerWord;
+  const size_t b_end = (last_obj - 1) % kBitsPerWord;
+  for (size_t w = w_start; w <= w_end; ++w) {
+    const size_t lo = (w == w_start) ? b_start : 0;
+    const size_t hi = (w == w_end) ? b_end : (kBitsPerWord - 1);
+    const BitmapElem mask = BitmapWordMaskInclusive(lo, hi);
+    BitmapElem& word = bm[-static_cast<ptrdiff_t>(w)];
+    TC_ASSERT_EQ(word & mask, 0);
+    word |= mask;
+    SetL2Bit(w, mode);
+  }
+  allocated_ -= static_cast<uint16_t>(count);
 }
 
 Span* absl_nonnull Span::New(PageId first_page) {

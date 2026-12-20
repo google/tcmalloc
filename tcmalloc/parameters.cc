@@ -198,6 +198,12 @@ void Parameters::InitializeFromExperiments() {
         RoundEnormousAllocsToHugepage::kEnabled, std::memory_order_relaxed);
   }
 
+  if (IsExperimentActive(Experiment::TCMALLOC_SONIC_CFL_SUBSPAN_SUBRELEASE)) {
+    cfl_subspan_subrelease_.store(
+        central_freelist_internal::CflSubspanSubrelease::kEnabled,
+        std::memory_order_relaxed);
+  }
+
   if (IsExperimentActive(
           Experiment::
               TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K)) {
@@ -431,6 +437,9 @@ ABSL_CONST_INIT std::atomic<SubreleaseOrderByAllocationTime>
 ABSL_CONST_INIT std::atomic<RoundEnormousAllocsToHugepage>
     Parameters::round_enormous_allocs_to_hugepage_(
         RoundEnormousAllocsToHugepage::kDisabled);
+ABSL_CONST_INIT std::atomic<central_freelist_internal::CflSubspanSubrelease>
+    Parameters::cfl_subspan_subrelease_(
+        central_freelist_internal::CflSubspanSubrelease::kDisabled);
 ABSL_CONST_INIT std::atomic<MadviseRegionsNoHugepage>
     Parameters::madvise_cold_regions_nohugepage_(
         MadviseRegionsNoHugepage::kDisabled);
@@ -1001,6 +1010,23 @@ void TCMalloc_Internal_SetRoundEnormousAllocsToHugepage(bool v) {
   Parameters::round_enormous_allocs_to_hugepage_.store(
       v ? tcmalloc::tcmalloc_internal::RoundEnormousAllocsToHugepage::kEnabled
         : tcmalloc::tcmalloc_internal::RoundEnormousAllocsToHugepage::kDisabled,
+      std::memory_order_relaxed);
+}
+
+bool TCMalloc_Internal_GetCflSubspanSubrelease() {
+  tc_globals.InitIfNecessary();
+  return Parameters::cfl_subspan_subrelease() ==
+         tcmalloc::tcmalloc_internal::central_freelist_internal::
+             CflSubspanSubrelease::kEnabled;
+}
+
+void TCMalloc_Internal_SetCflSubspanSubrelease(bool v) {
+  tc_globals.InitIfNecessary();
+  Parameters::cfl_subspan_subrelease_.store(
+      v ? tcmalloc::tcmalloc_internal::central_freelist_internal::
+              CflSubspanSubrelease::kEnabled
+        : tcmalloc::tcmalloc_internal::central_freelist_internal::
+              CflSubspanSubrelease::kDisabled,
       std::memory_order_relaxed);
 }
 

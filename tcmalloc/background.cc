@@ -26,6 +26,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
 #include "tcmalloc/internal/logging.h"
@@ -73,6 +74,7 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
   absl::Time last_size_class_resize = prev_time;
   absl::Time last_size_class_max_capacity_resize = prev_time;
   absl::Time last_hpaa_hugepage_check = prev_time;
+  absl::Time last_cfl_subspan_subrelease = prev_time;
 
 #ifndef TCMALLOC_INTERNAL_SMALL_BUT_SLOW
   absl::Time last_transfer_cache_plunder_check = prev_time;
@@ -129,6 +131,7 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
     // different treatments (e.g. usermode collapse, custom name sampled VMAs,
     // etc.) once every hpaa_hugepage_check_period.
     const absl::Duration hpaa_hugepage_check_period = 5 * sleep_time;
+    const absl::Duration cfl_subspan_subrelease_period = 5 * sleep_time;
 
     absl::Time now = absl::Now();
 
@@ -251,6 +254,38 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
         releaser.Release(bytes_to_release,
                          /*reason=*/tcmalloc::tcmalloc_internal::
                              PageReleaseReason::kProcessBackgroundActions);
+      }
+
+      const size_t background_release_rate =
+          static_cast<size_t>(Parameters::background_release_rate());
+      if (Parameters::cfl_subspan_subrelease() ==
+              tcmalloc::tcmalloc_internal::central_freelist_internal::
+                  CflSubspanSubrelease::kEnabled &&
+          Parameters::hpaa_subrelease() && background_release_rate > 0 &&
+          now - last_cfl_subspan_subrelease >= cfl_subspan_subrelease_period) {
+        const absl::Duration elapsed = std::min(
+            now - last_cfl_subspan_subrelease, cfl_subspan_subrelease_period);
+        const double cfl_calculated_bytes =
+            background_release_rate * absl::ToDoubleSeconds(elapsed);
+        size_t cfl_bytes_budget = 0;
+        if (cfl_calculated_bytes >= kMaxSsize) {
+          cfl_bytes_budget =
+              static_cast<size_t>(std::numeric_limits<ssize_t>::max());
+        } else if (cfl_calculated_bytes > 0) {
+          cfl_bytes_budget = static_cast<size_t>(cfl_calculated_bytes);
+        }
+        constexpr size_t kMaxSpansPerClassPerCycle = 64;
+        size_t cfl_released_bytes = 0;
+        for (int size_class = 1;
+             size_class < tcmalloc::tcmalloc_internal::kNumClasses &&
+             cfl_released_bytes < cfl_bytes_budget;
+             ++size_class) {
+          cfl_released_bytes += tc_globals.central_freelist(size_class)
+                                    .SubreleaseStrandedSpans(
+                                        kMaxSpansPerClassPerCycle,
+                                        cfl_bytes_budget - cfl_released_bytes);
+        }
+        last_cfl_subspan_subrelease = now;
       }
 
       prev_time = now;

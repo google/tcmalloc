@@ -33,6 +33,13 @@ enum class CflHugepageOccupancyPrioritization : bool {
   kEnabled = true
 };
 
+// Whether background actions may MADV_DONTNEED completely free hardware pages
+// within stranded bitmap-backed CentralFreeList spans.
+enum class CflSubspanSubrelease : bool {
+  kDisabled = false,
+  kEnabled = true,
+};
+
 }  // namespace tcmalloc::tcmalloc_internal::central_freelist_internal
 GOOGLE_MALLOC_SECTION_END
 

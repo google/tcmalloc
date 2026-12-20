@@ -957,6 +957,28 @@ FUZZ_TEST(TCMalloc, RoundEnormousAllocsToHugepage)
                  fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<bool>(),
                  fuzztest::Arbitrary<bool>(), fuzztest::InRange(0.0, 1.0));
 
+void CflSubspanSubreleaseRuntimeFlip(size_t size, bool initial_enabled,
+                                     bool mid_enabled, bool final_enabled) {
+  ScopedCflSubspanSubrelease guard(initial_enabled);
+  void* p = TCMallocInternalNew(size);
+  ASSERT_TRUE(p != nullptr);
+  if (size > 0) {
+    memset(p, 0x5A, size);
+  }
+  Parameters::set_cfl_subspan_subrelease(mid_enabled);
+  if (size > 0) {
+    ASSERT_EQ(static_cast<unsigned char*>(p)[0], 0x5A);
+    ASSERT_EQ(static_cast<unsigned char*>(p)[size - 1], 0x5A);
+  }
+  Parameters::set_cfl_subspan_subrelease(final_enabled);
+  TCMallocInternalDeleteSized(p, size);
+}
+
+FUZZ_TEST(TCMalloc, CflSubspanSubreleaseRuntimeFlip)
+    .WithDomains(fuzztest::InRange(size_t{0}, kMaxSize),
+                 fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<bool>(),
+                 fuzztest::Arbitrary<bool>());
+
 void RoundEnormousAllocsNearSizeMax(size_t size, size_t alignment_log2,
                                     bool enabled) {
   ScopedRoundEnormousAllocsToHugepage guard(enabled);

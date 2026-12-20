@@ -26,6 +26,7 @@
 #include "absl/time/time.h"
 #include "tcmalloc/arena.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
 #include "tcmalloc/experiment.h"
@@ -93,8 +94,11 @@ void ExtractStats(TCMallocStats& r, uint64_t* absl_nullable class_count,
   tc_globals.InitIfNecessary();
   r.central_bytes = 0;
   r.transfer_bytes = 0;
+  r.cfl_subspan_unmapped_bytes = 0;
   for (int size_class = 0; size_class < kNumClasses; ++size_class) {
     const size_t length = tc_globals.central_freelist(size_class).length();
+    r.cfl_subspan_unmapped_bytes +=
+        tc_globals.central_freelist(size_class).SubspanUnmappedBytes();
     const size_t tc_length = tc_globals.transfer_cache().tc_length(size_class);
     const size_t sharded_tc_length =
         tc_globals.sharded_transfer_cache().TotalObjectsOfClass(size_class);
@@ -594,6 +598,11 @@ void DumpStats(Printer& out, int level) {
         "MiB)\n",
         stats.num_released_hard_limit_exceeded.in_pages(),
         stats.num_released_hard_limit_exceeded.in_mib());
+    out.printf(
+        "Number of bytes released by CFL sub-span subrelease: %llu "
+        "(%7.1f MiB)\n",
+        stats.cfl_subspan_unmapped_bytes,
+        stats.cfl_subspan_unmapped_bytes / MiB);
     out.printf("Number of active %spartitions: %llu\n",
                tc_globals.active_partitions() > 1
                    ? (tc_globals.multiple_non_numa_partitions() ? "security "
@@ -676,6 +685,11 @@ void DumpStats(Printer& out, int level) {
     out.printf("PARAMETER tcmalloc_round_enormous_allocs_to_hugepage %d\n",
                Parameters::round_enormous_allocs_to_hugepage() ==
                        RoundEnormousAllocsToHugepage::kEnabled
+                   ? 1
+                   : 0);
+    out.printf("PARAMETER tcmalloc_cfl_subspan_subrelease %d\n",
+               Parameters::cfl_subspan_subrelease() ==
+                       central_freelist_internal::CflSubspanSubrelease::kEnabled
                    ? 1
                    : 0);
     out.printf("PARAMETER tcmalloc_madvise_sampled_allocations %d\n",
@@ -908,6 +922,8 @@ void DumpStatsInPbtxt(Printer& out, int level) {
                   stats.num_released_soft_limit_exceeded.in_pages().raw_num());
   region.PrintI64("num_released_hard_limit_exceeded_pages",
                   stats.num_released_hard_limit_exceeded.in_pages().raw_num());
+  region.PrintI64("cfl_subspan_unmapped_bytes",
+                  stats.cfl_subspan_unmapped_bytes);
 
   {
     auto gwp_asan = region.CreateSubRegion("gwp_asan");
@@ -975,6 +991,10 @@ void DumpStatsInPbtxt(Printer& out, int level) {
   region.PrintBool("tcmalloc_round_enormous_allocs_to_hugepage",
                    Parameters::round_enormous_allocs_to_hugepage() ==
                        RoundEnormousAllocsToHugepage::kEnabled);
+  region.PrintBool(
+      "tcmalloc_cfl_subspan_subrelease",
+      Parameters::cfl_subspan_subrelease() ==
+          central_freelist_internal::CflSubspanSubrelease::kEnabled);
   region.PrintI64("profile_sampling_interval",
                   Parameters::profile_sampling_interval());
   region.PrintRaw("percpu_vcpu_type",

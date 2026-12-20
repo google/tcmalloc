@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -2044,6 +2045,114 @@ TEST(TCMallocTest, RoundEnormousAllocsToHugepage) {
     Parameters::set_round_enormous_allocs_to_hugepage(false);
     ::operator delete(p, kJustOverRegion);
     ::operator delete(sr.p, sr.n);
+  }
+}
+
+TEST(TcmallocTest, CflSubspanSubreleaseRuntimeFlipAndBackgroundAction) {
+  if (kSanitizerPresent) {
+    GTEST_SKIP() << "Sanitizers replace TCMalloc.";
+  }
+
+  ScopedCflSubspanSubrelease guard(false);
+  ScopedBackgroundReleaseRate release_rate_guard(
+      MallocExtension::BytesPerSecond{5 * 1024 * 1024});
+  const bool old_hpaa_subrelease = Parameters::hpaa_subrelease();
+  Parameters::set_hpaa_subrelease(true);
+  ScopedBackgroundProcessSleepInterval sleep_guard(absl::Milliseconds(10));
+  ScopedBackgroundProcessActionsEnabled bg_guard(true);
+
+  constexpr size_t kAllocSize = 4096;
+  constexpr size_t kNumAllocs = 4096;
+  std::vector<void*> ptrs;
+  ptrs.reserve(kNumAllocs);
+
+  // Allocate cold objects when supported so they land in cold bitmap spans
+  // (MADV_NOHUGEPAGE), otherwise normal allocations.
+  for (size_t i = 0; i < kNumAllocs; ++i) {
+    void* p =
+        kHasColdClasses
+            ? ::operator new(kAllocSize, static_cast<tcmalloc::hot_cold_t>(0))
+            : ::operator new(kAllocSize);
+    memset(p, static_cast<int>(0xA0 + (i & 0x0F)), kAllocSize);
+    ptrs.push_back(p);
+  }
+
+  // Strand spans by keeping 1 out of every 4 objects live and freeing the rest.
+  std::vector<void*> live;
+  for (size_t i = 0; i < ptrs.size(); ++i) {
+    if (i % 4 == 0) {
+      live.push_back(ptrs[i]);
+    } else {
+      sized_delete(ptrs[i], kAllocSize);
+    }
+  }
+  MallocExtension::MarkThreadIdle();
+  const int num_cpus =
+      std::max<int>(1, static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN)));
+  for (int cpu = 0; cpu < num_cpus; ++cpu) {
+    (void)MallocExtension::ReleaseCpuMemory(cpu);
+  }
+  MallocExtension::ReleaseMemoryToSystem(std::numeric_limits<size_t>::max());
+
+  // With background_release_rate == 0 or hpaa_subrelease == false, background
+  // actions must perform zero CFL sub-span subrelease on the stranded spans.
+  Parameters::set_cfl_subspan_subrelease(true);
+  {
+    ScopedBackgroundReleaseRate zero_rate(MallocExtension::BytesPerSecond{0});
+    ThreadManager zero_bg_mgr;
+    zero_bg_mgr.Start(1,
+                      [](int) { MallocExtension::ProcessBackgroundActions(); });
+    absl::SleepFor(absl::Milliseconds(100));
+    MallocExtension::SetBackgroundProcessActionsEnabled(false);
+    zero_bg_mgr.Stop();
+  }
+  {
+    Parameters::set_hpaa_subrelease(false);
+    MallocExtension::SetBackgroundProcessActionsEnabled(true);
+    ThreadManager no_hpaa_mgr;
+    no_hpaa_mgr.Start(1,
+                      [](int) { MallocExtension::ProcessBackgroundActions(); });
+    absl::SleepFor(absl::Milliseconds(100));
+    MallocExtension::SetBackgroundProcessActionsEnabled(false);
+    no_hpaa_mgr.Stop();
+    Parameters::set_hpaa_subrelease(true);
+  }
+
+  // Flip runtime parameter true -> false -> true while live allocations exist
+  // and background actions run with non-zero release rate and hpaa_subrelease.
+  MallocExtension::SetBackgroundProcessActionsEnabled(true);
+  ThreadManager bg_mgr;
+  bg_mgr.Start(1, [](int) { MallocExtension::ProcessBackgroundActions(); });
+  absl::SleepFor(absl::Milliseconds(350));
+  Parameters::set_cfl_subspan_subrelease(false);
+  absl::SleepFor(absl::Milliseconds(50));
+  Parameters::set_cfl_subspan_subrelease(true);
+  absl::SleepFor(absl::Milliseconds(150));
+  MallocExtension::SetBackgroundProcessActionsEnabled(false);
+  bg_mgr.Stop();
+
+  // Verify every live object survived intact across sub-span MADV_DONTNEED and
+  // runtime parameter flips.
+  for (size_t idx = 0; idx < live.size(); ++idx) {
+    const unsigned char expected =
+        static_cast<unsigned char>(0xA0 + ((idx * 4) & 0x0F));
+    const unsigned char* bytes = static_cast<const unsigned char*>(live[idx]);
+    EXPECT_EQ(bytes[0], expected);
+    EXPECT_EQ(bytes[kAllocSize - 1], expected);
+  }
+
+  // Verify stats text and proto parse cleanly and report the parameter.
+  const std::string text = MallocExtension::GetStats();
+  EXPECT_THAT(
+      text, testing::HasSubstr("PARAMETER tcmalloc_cfl_subspan_subrelease 1"));
+  EXPECT_THAT(text,
+              testing::HasSubstr(
+                  "Number of bytes released by CFL sub-span subrelease:"));
+
+  Parameters::set_hpaa_subrelease(old_hpaa_subrelease);
+
+  for (void* p : live) {
+    sized_delete(p, kAllocSize);
   }
 }
 
