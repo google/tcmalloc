@@ -49,6 +49,7 @@ TCMALLOC_GCC_FLAGS = [
 
 TCMALLOC_DEFAULT_COPTS = select({
     "//tcmalloc:llvm": TCMALLOC_LLVM_FLAGS,
+    "@platforms//os:emscripten": TCMALLOC_LLVM_FLAGS,
     "//conditions:default": TCMALLOC_GCC_FLAGS,
 })
 
@@ -63,5 +64,6 @@ _TCMALLOC_GCC_CXX_FLAGS = [
 
 TCMALLOC_DEFAULT_CXXOPTS = select({
     "//tcmalloc:llvm": _TCMALLOC_LLVM_CXX_FLAGS,
+    "@platforms//os:emscripten": _TCMALLOC_LLVM_CXX_FLAGS,
     "//conditions:default": _TCMALLOC_GCC_CXX_FLAGS,
 })

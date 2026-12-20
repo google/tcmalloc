@@ -127,7 +127,7 @@
 #endif
 #endif
 
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__EMSCRIPTEN__)
 #error "TCMalloc is only supported on Linux."
 #endif
 
