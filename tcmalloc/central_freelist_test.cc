@@ -76,6 +76,16 @@ class CentralFreeListTestPeer {
                                size_t index) {
     return cfl.num_same_spans_[absl::bit_width(index)].value();
   }
+
+  template <typename Forwarder>
+  static Span::BitmapMode bitmap_mode(const CentralFreeList<Forwarder>& cfl) {
+    return cfl.bitmap_mode_;
+  }
+
+  template <typename Forwarder>
+  static Length pages_per_span(const CentralFreeList<Forwarder>& cfl) {
+    return cfl.pages_per_span_;
+  }
 };
 }  // namespace central_freelist_internal
 
@@ -1020,6 +1030,415 @@ TEST_P(CentralFreeListTest, ConcurrentRemoveAndInsert) {
     EXPECT_EQ(stats.num_spans_requested, stats.num_spans_returned);
     EXPECT_EQ(stats.obj_capacity, 0);
   }
+}
+
+void ReturnObjectsInBatches(TypeParam& e, absl::Span<void*> objects) {
+  size_t returned = 0;
+  while (returned < objects.size()) {
+    const size_t n = std::min(objects.size() - returned, e.batch_size());
+    e.central_freelist().InsertRange(objects.subspan(returned, n));
+    returned += n;
+  }
+}
+
+std::vector<void*> FetchObjectsInBatches(TypeParam& e, size_t count) {
+  std::vector<void*> objects;
+  objects.reserve(count);
+  void* batch[kMaxObjectsToMove];
+  while (objects.size() < count) {
+    const size_t n = std::min(count - objects.size(), e.batch_size());
+    const int got = e.central_freelist().RemoveRange(absl::MakeSpan(batch, n));
+    TC_CHECK_GT(got, 0);
+    objects.insert(objects.end(), batch, batch + got);
+  }
+  return objects;
+}
+
+TEST_P(CentralFreeListTest, SubspanSubreleaseReclaimsFreeHardwarePages) {
+#if ABSL_HAVE_HWADDRESS_SANITIZER
+  GTEST_SKIP()
+      << "Skipping under HWASan, which uses the top bits of the pointer.";
+#endif
+
+  const SizeClassInfo info = std::get<0>(GetParam());
+  TypeParam e(info.size, info.bytes, info.num_to_move, std::get<1>(GetParam()));
+  if (e.objects_per_span() <= 1) {
+    GTEST_SKIP() << "Single-object spans skip CentralFreeList.";
+  }
+
+  const Span::BitmapMode mode =
+      central_freelist_internal::CentralFreeListTestPeer::bitmap_mode(
+          e.central_freelist());
+  const Length pages_per_span =
+      central_freelist_internal::CentralFreeListTestPeer::pages_per_span(
+          e.central_freelist());
+  const size_t hw_page_size = e.forwarder().HardwarePageSize();
+
+  std::vector<void*> objects = FetchObjectsInBatches(e, e.objects_per_span());
+  ASSERT_EQ(objects.size(), e.objects_per_span());
+
+  // Keep the last object live and fill it with a distinct non-zero pattern.
+  // Because FakeStaticForwarder zeroes every released hardware page, any
+  // overlap with the live object or outline bitmap is detected immediately.
+  void* live_obj = objects.back();
+  memset(live_obj, 0xA5, info.size);
+  objects.pop_back();
+  ReturnObjectsInBatches(e, absl::MakeSpan(objects));
+
+  // If hugepage occupancy prioritization is enabled, put the span on a low-
+  // occupancy hugepage so it resides in the tail priority list.
+  Span* span = e.forwarder().MapObjectToSpan(live_obj);
+  ASSERT_NE(span, nullptr);
+  if (std::get<1>(GetParam()) == CflHugepageOccupancyPrioritization::kEnabled) {
+    e.forwarder().SetHugepageUsedPages(
+        span, std::min(pages_per_span, kPagesPerHugePage));
+    // Re-insert one object to refresh the span's priority list index.
+    void* tmp = nullptr;
+    ASSERT_EQ(e.central_freelist().RemoveRange(absl::MakeSpan(&tmp, 1)), 1);
+    e.central_freelist().InsertRange(absl::MakeSpan(&tmp, 1));
+  }
+
+  const size_t usable_bytes = Span::UsableSubspanBytes(
+      pages_per_span, e.objects_per_span(), mode, hw_page_size);
+  const size_t released = e.central_freelist().SubreleaseStrandedSpans(64);
+  EXPECT_EQ(e.central_freelist().SubspanUnmappedBytes(), released);
+  EXPECT_EQ(e.forwarder().subspan_released_bytes(), released);
+
+  if (mode != Span::BitmapMode::kDisabled && usable_bytes > 0 &&
+      e.central_freelist().NumSpansInList(SpanPriority::kNumLists - 1) > 0) {
+    const uintptr_t span_start =
+        reinterpret_cast<uintptr_t>(span->start_address());
+    const uintptr_t live_offset =
+        reinterpret_cast<uintptr_t>(live_obj) - span_start;
+    if (live_offset >= hw_page_size) {
+      EXPECT_GT(released, 0);
+    }
+  }
+
+  // Verify the live object was not touched by sub-span release.
+  const unsigned char* bytes = static_cast<const unsigned char*>(live_obj);
+  for (size_t i = 0; i < info.size; ++i) {
+    ASSERT_EQ(bytes[i], 0xA5) << "Corrupted live object byte " << i;
+  }
+
+  // A second immediate sweep must be a no-op (subspan_purged_ skips the span).
+  EXPECT_EQ(e.central_freelist().SubreleaseStrandedSpans(64), 0);
+
+  // Reallocate all free objects from the span and return everything.
+  std::vector<void*> reallocated =
+      FetchObjectsInBatches(e, e.objects_per_span() - 1);
+  for (void* p : reallocated) {
+    memset(p, 0x5A, info.size);
+  }
+  reallocated.push_back(live_obj);
+  ReturnObjectsInBatches(e, absl::MakeSpan(reallocated));
+  EXPECT_EQ(e.central_freelist().length(), 0);
+  EXPECT_EQ(e.central_freelist().GetSpanStats().num_live_spans(), 0);
+}
+
+TEST(CentralFreeListSubspanTest, RespectsUnbrokenHugepageAndFailureRecovery) {
+#if ABSL_HAVE_HWADDRESS_SANITIZER
+  GTEST_SKIP()
+      << "Skipping under HWASan, which uses the top bits of the pointer.";
+#endif
+
+  // Choose a valid size class whose span spans multiple hardware pages and uses
+  // a dynamic bitmap.
+  const size_t hw_page_size = FakeStaticForwarder().HardwarePageSize();
+  const SizeClassInfo* chosen = nullptr;
+  for (size_t i = 1; i < kSizeClasses.classes.size(); ++i) {
+    const auto& c = kSizeClasses.classes[i];
+    if (c.size == 0) continue;
+    const Length pages = BytesToLengthCeil(c.bytes);
+    const auto [ops, mode] =
+        Span::CalcBitmapInfo(/*use_bitmap_for_small=*/true, pages, c.size);
+    if (ops >= 4 && mode != Span::BitmapMode::kDisabled &&
+        Span::UsableSubspanBytes(pages, ops, mode, hw_page_size) >=
+            2 * hw_page_size) {
+      chosen = &c;
+      break;
+    }
+  }
+  if (chosen == nullptr) {
+    GTEST_SKIP() << "No multi-hardware-page bitmap size class available.";
+  }
+
+  TypeParam e(chosen->size, chosen->bytes, chosen->num_to_move,
+              CflHugepageOccupancyPrioritization::kDisabled);
+  if (central_freelist_internal::CentralFreeListTestPeer::bitmap_mode(
+          e.central_freelist()) == Span::BitmapMode::kDisabled) {
+    GTEST_SKIP() << "Dynamic bitmap disabled by environment/experiment.";
+  }
+
+  // Place each span on its own 2 MiB hugepage so marking unbroken_span as
+  // unbroken never shares a hugepage with broken_span in ineligible_hps.
+  e.forwarder().set_align_spans_to_hugepage(true);
+
+  // Allocate two full spans, keep 1 object per span live.
+  std::vector<void*> all = FetchObjectsInBatches(e, 2 * e.objects_per_span());
+  absl::flat_hash_map<Span*, std::vector<void*>> by_span;
+  for (void* p : all) {
+    by_span[e.forwarder().MapObjectToSpan(p)].push_back(p);
+  }
+  ASSERT_EQ(by_span.size(), 2);
+  auto it = by_span.begin();
+  Span* unbroken_span = it->first;
+  void* live_unbroken = it->second.back();
+  it->second.pop_back();
+  ++it;
+  Span* broken_span = it->first;
+  void* live_broken = it->second.back();
+  it->second.pop_back();
+  ASSERT_NE(HugePageContaining(unbroken_span->first_page()),
+            HugePageContaining(broken_span->first_page()));
+
+  memset(live_unbroken, 0x33, chosen->size);
+  memset(live_broken, 0x44, chosen->size);
+
+  e.forwarder().SetHugepageBroken(unbroken_span, false);
+  e.forwarder().SetHugepageBroken(broken_span, true);
+
+  for (auto& [sp, objs] : by_span) {
+    ReturnObjectsInBatches(e, absl::MakeSpan(objs));
+  }
+
+  // First sweep with simulated release failure: nothing released, purged bit
+  // must stay clear so retry succeeds, and a failing span is tried at most once
+  // per sweep (no 64x retry storm).
+  e.forwarder().set_fail_subspan_release(true);
+  EXPECT_EQ(e.central_freelist().SubreleaseStrandedSpans(64), 0);
+  EXPECT_EQ(e.central_freelist().SubspanUnmappedBytes(), 0);
+  EXPECT_EQ(e.forwarder().subspan_release_attempts(), 1);
+  e.forwarder().set_fail_subspan_release(false);
+
+  // Second sweep: unbroken_span is skipped, broken_span is released.
+  const size_t first_released =
+      e.central_freelist().SubreleaseStrandedSpans(64);
+  EXPECT_GT(first_released, 0);
+  // Repeating while unbroken_span is still unbroken releases nothing further.
+  EXPECT_EQ(e.central_freelist().SubreleaseStrandedSpans(64), 0);
+
+  // If hardware page size exceeds kPageSize (e.g. 8/32 KiB builds on 64 KiB
+  // ARM64), sub-span subrelease must be a no-op with zero release attempts.
+  e.forwarder().SetHugepageBroken(unbroken_span, true);
+  const size_t attempts_before_large_hw =
+      e.forwarder().subspan_release_attempts();
+  e.forwarder().set_hw_page_size(kPageSize * 2);
+  EXPECT_EQ(e.central_freelist().SubreleaseStrandedSpans(64), 0);
+  EXPECT_EQ(e.forwarder().subspan_release_attempts(), attempts_before_large_hw);
+  e.forwarder().set_hw_page_size(hw_page_size);
+
+  // A zero byte budget releases nothing.
+  EXPECT_EQ(e.central_freelist().SubreleaseStrandedSpans(64, /*max_bytes=*/0),
+            0);
+
+  // Once unbroken_span's hugepage breaks, the next sweep reclaims it too.
+  const size_t second_released =
+      e.central_freelist().SubreleaseStrandedSpans(64);
+  EXPECT_GT(second_released, 0);
+  EXPECT_EQ(e.central_freelist().SubspanUnmappedBytes(),
+            first_released + second_released);
+
+  // Live objects on both spans must be untouched.
+  for (size_t i = 0; i < chosen->size; ++i) {
+    ASSERT_EQ(static_cast<unsigned char*>(live_unbroken)[i], 0x33);
+    ASSERT_EQ(static_cast<unsigned char*>(live_broken)[i], 0x44);
+  }
+
+  void* final_live[2] = {live_unbroken, live_broken};
+  ReturnObjectsInBatches(e, absl::MakeSpan(final_live, 2));
+  EXPECT_EQ(e.central_freelist().length(), 0);
+  EXPECT_EQ(e.central_freelist().GetSpanStats().num_live_spans(), 0);
+}
+
+TEST(CentralFreeListSubspanTest, InterleavingLockDropScenarios) {
+#if ABSL_HAVE_HWADDRESS_SANITIZER
+  GTEST_SKIP()
+      << "Skipping under HWASan, which uses the top bits of the pointer.";
+#endif
+
+  const size_t hw_page_size = FakeStaticForwarder().HardwarePageSize();
+  const SizeClassInfo* chosen = nullptr;
+  for (size_t i = 1; i < kSizeClasses.classes.size(); ++i) {
+    const auto& c = kSizeClasses.classes[i];
+    if (c.size == 0) continue;
+    const Length pages = BytesToLengthCeil(c.bytes);
+    const auto [ops, mode] =
+        Span::CalcBitmapInfo(/*use_bitmap_for_small=*/true, pages, c.size);
+    if (ops >= 8 && mode != Span::BitmapMode::kDisabled &&
+        Span::UsableSubspanBytes(pages, ops, mode, hw_page_size) >=
+            2 * hw_page_size) {
+      chosen = &c;
+      break;
+    }
+  }
+  if (chosen == nullptr) {
+    GTEST_SKIP() << "No suitable multi-hardware-page bitmap size class.";
+  }
+
+  // Scenario 1: Concurrent InsertRange frees the LAST live object on the span
+  // while lock_ is dropped inside ReleaseSubspanPages. The reservation must
+  // keep the span alive during MADV_DONTNEED and SubreleaseStrandedSpans must
+  // deallocate the now-empty span after reacquiring lock_.
+  {
+    TypeParam e(chosen->size, chosen->bytes, chosen->num_to_move,
+                CflHugepageOccupancyPrioritization::kDisabled);
+    if (central_freelist_internal::CentralFreeListTestPeer::bitmap_mode(
+            e.central_freelist()) == Span::BitmapMode::kDisabled) {
+      GTEST_SKIP() << "Dynamic bitmap disabled by environment/experiment.";
+    }
+    std::vector<void*> objs = FetchObjectsInBatches(e, e.objects_per_span());
+    void* live = objs.back();
+    objs.pop_back();
+    memset(live, 0x77, chosen->size);
+    ReturnObjectsInBatches(e, absl::MakeSpan(objs));
+
+    bool freed_during_release = false;
+    e.forwarder().set_on_subspan_release([&](void*, size_t) {
+      if (!freed_during_release) {
+        freed_during_release = true;
+        e.central_freelist().InsertRange(absl::MakeSpan(&live, 1));
+        // Span must still be pinned alive by our reservation while unlocked.
+        EXPECT_EQ(e.central_freelist().GetSpanStats().num_live_spans(), 1);
+      }
+    });
+
+    EXPECT_GT(e.central_freelist().SubreleaseStrandedSpans(64), 0);
+    EXPECT_TRUE(freed_during_release);
+    // Once unreserved, the empty span must have been returned to the page heap.
+    EXPECT_EQ(e.central_freelist().GetSpanStats().num_live_spans(), 0);
+    EXPECT_EQ(e.central_freelist().length(), 0);
+  }
+
+  // Scenario 2: Concurrent RemoveRange pops ALL remaining non-reserved free
+  // objects on the span while lock_ is dropped (temporarily emptying the span's
+  // freelist and removing it from nonempty_).
+  {
+    TypeParam e(chosen->size, chosen->bytes, chosen->num_to_move,
+                CflHugepageOccupancyPrioritization::kDisabled);
+    std::vector<void*> objs = FetchObjectsInBatches(e, e.objects_per_span());
+    void* live = objs.back();
+    objs.pop_back();
+    memset(live, 0x88, chosen->size);
+    ReturnObjectsInBatches(e, absl::MakeSpan(objs));
+
+    std::vector<void*> popped_during_release;
+    bool popped = false;
+    e.forwarder().set_on_subspan_release([&](void*, size_t) {
+      if (!popped) {
+        popped = true;
+        // Pop up to objects_per_span - 1 objects; RemoveRange may allocate a
+        // fresh span if the remaining unreserved objects on this span run out,
+        // which also exercises full-span removal during the unlocked window.
+        void* batch[kMaxObjectsToMove];
+        const int got = e.central_freelist().RemoveRange(
+            absl::MakeSpan(batch, std::min<size_t>(e.batch_size(), 8)));
+        EXPECT_GT(got, 0);
+        popped_during_release.insert(popped_during_release.end(), batch,
+                                     batch + got);
+      }
+    });
+
+    EXPECT_GT(e.central_freelist().SubreleaseStrandedSpans(64), 0);
+    EXPECT_TRUE(popped);
+    for (size_t i = 0; i < chosen->size; ++i) {
+      ASSERT_EQ(static_cast<unsigned char*>(live)[i], 0x88);
+    }
+    popped_during_release.push_back(live);
+    ReturnObjectsInBatches(e, absl::MakeSpan(popped_during_release));
+    EXPECT_EQ(e.central_freelist().GetSpanStats().num_live_spans(), 0);
+    EXPECT_EQ(e.central_freelist().length(), 0);
+  }
+}
+
+TEST(CentralFreeListSubspanTest, ConcurrentSubreleaseWithAllocAndFree) {
+#if ABSL_HAVE_HWADDRESS_SANITIZER
+  GTEST_SKIP()
+      << "Skipping under HWASan, which uses the top bits of the pointer.";
+#endif
+
+  const size_t hw_page_size = FakeStaticForwarder().HardwarePageSize();
+  const SizeClassInfo* chosen = nullptr;
+  for (size_t i = 1; i < kSizeClasses.classes.size(); ++i) {
+    const auto& c = kSizeClasses.classes[i];
+    if (c.size == 0) continue;
+    const Length pages = BytesToLengthCeil(c.bytes);
+    const auto [ops, mode] =
+        Span::CalcBitmapInfo(/*use_bitmap_for_small=*/true, pages, c.size);
+    if (ops >= 8 && mode != Span::BitmapMode::kDisabled &&
+        Span::UsableSubspanBytes(pages, ops, mode, hw_page_size) >=
+            2 * hw_page_size) {
+      chosen = &c;
+      break;
+    }
+  }
+  if (chosen == nullptr) {
+    GTEST_SKIP() << "No suitable multi-hardware-page bitmap size class.";
+  }
+
+  TypeParam e(chosen->size, chosen->bytes, chosen->num_to_move,
+              CflHugepageOccupancyPrioritization::kDisabled);
+  std::atomic<bool> stop{false};
+  std::atomic<size_t> total_swept{0};
+
+  // Two concurrent background sweepers racing against each other and workers.
+  std::vector<std::thread> sweepers;
+  for (int s = 0; s < 2; ++s) {
+    sweepers.emplace_back([&]() {
+      while (!stop.load(std::memory_order_relaxed)) {
+        total_swept.fetch_add(e.central_freelist().SubreleaseStrandedSpans(8),
+                              std::memory_order_relaxed);
+      }
+    });
+  }
+
+  // Four worker threads allocating, stamping, verifying, and freeing objects.
+  std::vector<std::thread> workers;
+  for (int w = 0; w < 4; ++w) {
+    workers.emplace_back([&, w]() {
+      const unsigned char tag = static_cast<unsigned char>(0xC0 + w);
+      std::vector<void*> held;
+      void* batch[kMaxObjectsToMove];
+      for (int iter = 0; iter < 150; ++iter) {
+        const size_t n = std::min<size_t>(e.batch_size(), 16);
+        const int got =
+            e.central_freelist().RemoveRange(absl::MakeSpan(batch, n));
+        ASSERT_GT(got, 0);
+        for (int i = 0; i < got; ++i) {
+          memset(batch[i], tag, chosen->size);
+          held.push_back(batch[i]);
+        }
+        // Keep 1 object per ~span alive briefly so spans land in tail list.
+        if (held.size() > e.objects_per_span()) {
+          std::vector<void*> to_free;
+          const size_t release_n = held.size() - 2;
+          to_free.assign(held.end() - release_n, held.end());
+          held.resize(held.size() - release_n);
+          for (void* p : to_free) {
+            ASSERT_EQ(static_cast<unsigned char*>(p)[0], tag);
+            ASSERT_EQ(static_cast<unsigned char*>(p)[chosen->size - 1], tag);
+          }
+          ReturnObjectsInBatches(e, absl::MakeSpan(to_free));
+        }
+      }
+      for (void* p : held) {
+        ASSERT_EQ(static_cast<unsigned char*>(p)[0], tag);
+        ASSERT_EQ(static_cast<unsigned char*>(p)[chosen->size - 1], tag);
+      }
+      ReturnObjectsInBatches(e, absl::MakeSpan(held));
+    });
+  }
+
+  for (std::thread& t : workers) {
+    t.join();
+  }
+  stop.store(true, std::memory_order_relaxed);
+  for (std::thread& t : sweepers) {
+    t.join();
+  }
+
+  EXPECT_EQ(e.central_freelist().length(), 0);
+  EXPECT_EQ(e.central_freelist().GetSpanStats().num_live_spans(), 0);
 }
 INSTANTIATE_TEST_SUITE_P(
     CentralFreeList, CentralFreeListTest,

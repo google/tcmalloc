@@ -43,6 +43,7 @@
 #include "tcmalloc/internal/memory_tag.h"
 #include "tcmalloc/internal/numa.h"
 #include "tcmalloc/internal/packed_ptr.h"
+#include "tcmalloc/internal/page_size.h"
 #include "tcmalloc/internal/prefetch.h"
 #include "tcmalloc/internal/system_allocator.h"
 #include "tcmalloc/page_allocator_interface.h"
@@ -271,6 +272,30 @@ class StaticForwarder : private Parameters {
       return kPagesPerHugePage;
     }
     return tracker->used_pages();
+  }
+
+  [[nodiscard]] static size_t HardwarePageSize() { return GetPageSize(); }
+
+  // Returns true if sub-span MADV_DONTNEED is permitted for the span starting
+  // at `p` without splitting an unbroken hot 2 MiB hugepage or racing with
+  // concurrent userspace collapse.
+  [[nodiscard]] static bool CanSubreleaseSpan(PageId p, bool is_cold)
+      ABSL_LOCKS_EXCLUDED(pageheap_lock) {
+    PageHeapSpinLockHolder l;
+    const PackedPtr<PageTracker> packed = GetHugepage(HugePageContaining(p));
+    const PageTracker* tracker = packed.Get();
+    if (ABSL_PREDICT_FALSE(tracker == nullptr)) {
+      return is_cold || packed.Bits() != 0;
+    }
+    if (ABSL_PREDICT_FALSE(tracker->BeingCollapsed())) {
+      return false;
+    }
+    return is_cold || !tracker->unbroken() || tracker->released();
+  }
+
+  [[nodiscard]] static MemoryModifyStatus ReleaseSubspanPages(void* addr,
+                                                              size_t len) {
+    return state.system_allocator().Release(addr, len);
   }
 
   [[nodiscard]] static Span* absl_nullable AllocateSpan(int size_class,

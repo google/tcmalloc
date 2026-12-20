@@ -715,6 +715,8 @@ create_tcmalloc_libraries(
         "//tcmalloc/internal:central_freelist_hooks",
         "//tcmalloc/internal:config",
         "//tcmalloc/internal:hook_list",
+        "//tcmalloc/internal:page_size",
+        "//tcmalloc/internal:system_allocator",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
@@ -1960,6 +1962,7 @@ create_tcmalloc_testsuite(
     deps = [
         ":experiment",
         "//tcmalloc/internal:logging",
+        "//tcmalloc/internal:packed_ptr",
         "//tcmalloc/testing:testutil",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",

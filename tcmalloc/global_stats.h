@@ -56,6 +56,7 @@ struct TCMallocStats {
   Length num_released_process_background_actions;
   Length num_released_soft_limit_exceeded;
   Length num_released_hard_limit_exceeded;
+  uint64_t cfl_subspan_unmapped_bytes;
 
   PageAllocator::LimitStats limit_stats;
 

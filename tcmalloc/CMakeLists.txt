@@ -938,6 +938,8 @@ tcmalloc_cc_library_variants(
     "tcmalloc::internal_central_freelist_hooks"
     "tcmalloc::internal_config"
     "tcmalloc::internal_hook_list"
+    "tcmalloc::internal_page_size"
+    "tcmalloc::internal_system_allocator"
 )
 
 tcmalloc_cc_library(
@@ -2269,6 +2271,7 @@ tcmalloc_cc_test_variants(
     "fuzztest::fuzztest_gtest_main"
     "tcmalloc::experiment"
     "tcmalloc::internal_logging"
+    "tcmalloc::internal_packed_ptr"
     "tcmalloc::testing_testutil"
 )
 

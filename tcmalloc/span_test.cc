@@ -349,6 +349,102 @@ TEST(SpanAllocatorTest, Alignment) {
   Span::Delete(absl::MakeSpan(spans));
 }
 
+TEST(SpanSubspanTest, UsableSubspanBytesAndDynamicBitmapReserveUnreserve) {
+  constexpr size_t kHwPageSize = 4096;
+
+  // Disabled mode, single-hardware-page spans, and kPageSize < hw_page_size
+  // (e.g. 8/32 KiB builds on 64 KiB ARM64) return 0 usable bytes.
+  EXPECT_EQ(Span::UsableSubspanBytes(Length(4), 64, Span::BitmapMode::kDisabled,
+                                     kHwPageSize),
+            0);
+  EXPECT_EQ(Span::UsableSubspanBytes(Length(1), 1, Span::BitmapMode::kInline64,
+                                     kHwPageSize),
+            0);
+  EXPECT_EQ(Span::UsableSubspanBytes(
+                Length(16), 64, Span::BitmapMode::kInline64, kPageSize * 2),
+            0);
+  if (kPageSize <= kHwPageSize) {
+    EXPECT_EQ(Span::UsableSubspanBytes(
+                  Length(1), 64, Span::BitmapMode::kInline64, kHwPageSize),
+              0);
+  }
+
+  // Exercise kInline64, kInline256, and kOutline* modes via CalcBitmapInfo.
+  const std::vector<size_t> test_sizes = {8, 16, 64, 128, 256, 1024, 2048};
+  for (size_t obj_size : test_sizes) {
+    // kOutline* modes require 1-page spans; only use multi-page spans when the
+    // object count fits in inline bitmap modes.
+    Length pages = Length(1);
+    if (kPageSize < 2 * kHwPageSize &&
+        (2 * kHwPageSize) / obj_size <=
+            Span::kRawBitmapSize * Span::kBitsPerWord) {
+      pages = BytesToLengthCeil(Bytes(2 * kHwPageSize));
+    }
+    const auto [ops, mode] =
+        Span::CalcBitmapInfo(/*use_bitmap_for_small=*/true, pages, obj_size);
+    if (ops <= 1 || mode == Span::BitmapMode::kDisabled) continue;
+
+    const size_t usable =
+        Span::UsableSubspanBytes(pages, ops, mode, kHwPageSize);
+    EXPECT_EQ(usable % kHwPageSize, 0);
+    if (mode >= Span::BitmapMode::kOutlineL2_1) {
+      // Outline bitmap lives at the tail of the 1-page span, so at least one
+      // hardware page at the tail must be excluded.
+      EXPECT_LE(usable, pages.in_bytes() - kHwPageSize);
+    } else if (pages.in_bytes() > kHwPageSize) {
+      EXPECT_EQ(usable, pages.in_bytes());
+    }
+
+    // Allocate backing memory and verify Reserve/Unreserve round-trip.
+    void* backing =
+        ::operator new(pages.in_bytes(), std::align_val_t(kPageSize));
+    Span span(PageIdContaining(backing));
+    void* first_obj = nullptr;
+    ASSERT_EQ(
+        span.BuildFreelist(obj_size, ops, absl::MakeSpan(&first_obj, 1), mode),
+        1);
+    EXPECT_FALSE(span.subspan_purged());
+    span.set_subspan_purged(true);
+    EXPECT_TRUE(span.subspan_purged());
+    span.set_nonempty_index(5);
+    EXPECT_EQ(span.nonempty_index(), 5);
+    EXPECT_TRUE(span.subspan_purged());
+
+    // Object 0 is allocated, objects [1, ops) are free.
+    EXPECT_FALSE(span.IsDynamicBitmapRangeAllFree(0, 1, mode));
+    EXPECT_TRUE(span.IsDynamicBitmapRangeAllFree(1, ops, mode));
+
+    const size_t reserve_end = std::min<size_t>(ops, 130);
+    if (reserve_end > 1) {
+      span.ReserveDynamicBitmapRange(1, reserve_end, mode);
+      EXPECT_EQ(span.Allocated(), reserve_end);
+      EXPECT_FALSE(span.IsDynamicBitmapRangeAllFree(1, reserve_end, mode));
+
+      // Popping remaining unreserved objects must never return reserved slots.
+      std::vector<void*> popped(ops - reserve_end);
+      if (!popped.empty()) {
+        EXPECT_EQ(
+            span.FreelistPopBatch(absl::MakeSpan(popped), obj_size, ops, mode),
+            popped.size());
+      }
+      EXPECT_TRUE(span.FreelistEmpty(ops));
+
+      // Unreserve restores the reserved slots and makes them poppable again.
+      span.UnreserveDynamicBitmapRange(1, reserve_end, mode);
+      EXPECT_EQ(span.Allocated(), ops - (reserve_end - 1));
+      EXPECT_TRUE(span.IsDynamicBitmapRangeAllFree(1, reserve_end, mode));
+
+      std::vector<void*> popped_reserved(reserve_end - 1);
+      EXPECT_EQ(span.FreelistPopBatch(absl::MakeSpan(popped_reserved), obj_size,
+                                      ops, mode),
+                popped_reserved.size());
+      EXPECT_TRUE(span.FreelistEmpty(ops));
+    }
+
+    ::operator delete(backing, std::align_val_t(kPageSize));
+  }
+}
+
 }  // namespace
 }  // namespace tcmalloc_internal
 }  // namespace tcmalloc

@@ -205,6 +205,9 @@ using ScopedFillerPreferReleasedOverDonated =
 using ScopedRoundEnormousAllocsToHugepage =
     ScopedParameter<TCMalloc_Internal_GetRoundEnormousAllocsToHugepage,
                     TCMalloc_Internal_SetRoundEnormousAllocsToHugepage>;
+using ScopedCflSubspanSubrelease =
+    ScopedParameter<TCMalloc_Internal_GetCflSubspanSubrelease,
+                    TCMalloc_Internal_SetCflSubspanSubrelease>;
 using ScopedEnableUnfilteredCollapse =
     ScopedParameter<TCMalloc_Internal_GetEnableUnfilteredCollapse,
                     TCMalloc_Internal_SetEnableUnfilteredCollapse>;

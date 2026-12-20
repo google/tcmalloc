@@ -97,6 +97,7 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
         allocated_(0),
         cache_size_(0),
         nonempty_index_(0),
+        subspan_purged_(0),
         first_page_(first_page),
         raw_bitmap_{} {
     TC_ASSERT_GT(first_page, PageId{0});
@@ -137,6 +138,11 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
     nonempty_index_ = index;
     TC_ASSERT_EQ(nonempty_index_, index);
   }
+
+  // Returns whether stranded free hardware pages of this span have already been
+  // scanned/purged since the last object release into this span.
+  [[nodiscard]] bool subspan_purged() const { return subspan_purged_ != 0; }
+  void set_subspan_purged(bool purged) { subspan_purged_ = purged ? 1 : 0; }
 
   // ---------------------------------------------------------------------------
   // Freelist management.
@@ -212,7 +218,35 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
                            size_t size, uint32_t reciprocal, ObjIdx* idx,
                            BitmapMode mode);
 
-  static constexpr size_t kNonemptyIndexBits = 8;
+  // Returns the hardware-page-aligned prefix length (in bytes) of a span that
+  // contains only object slots and excludes any outline L1 bitmap at the tail.
+  // Returns 0 when the span cannot safely release any hardware page.
+  [[nodiscard]] static size_t UsableSubspanBytes(Length pages_per_span,
+                                                 uint32_t objects_per_span,
+                                                 BitmapMode mode,
+                                                 size_t hw_page_size);
+
+  // Returns true iff every object index in [first_obj, last_obj) is currently
+  // free in the dynamic bitmap.
+  // REQUIRES: mode != BitmapMode::kDisabled && first_obj < last_obj.
+  [[nodiscard]] bool IsDynamicBitmapRangeAllFree(size_t first_obj,
+                                                 size_t last_obj,
+                                                 BitmapMode mode) const;
+
+  // Reserves all free objects in [first_obj, last_obj) by clearing their free
+  // bits and incrementing allocated_, preventing concurrent allocations or
+  // span deletion while CentralFreeList::lock_ is dropped.
+  // REQUIRES: IsDynamicBitmapRangeAllFree(first_obj, last_obj, mode).
+  void ReserveDynamicBitmapRange(size_t first_obj, size_t last_obj,
+                                 BitmapMode mode) __restrict__;
+
+  // Restores previously reserved objects in [first_obj, last_obj) back to the
+  // dynamic bitmap and decrements allocated_.
+  // REQUIRES: all bits in [first_obj, last_obj) are currently 0.
+  void UnreserveDynamicBitmapRange(size_t first_obj, size_t last_obj,
+                                   BitmapMode mode) __restrict__;
+
+  static constexpr size_t kNonemptyIndexBits = 7;
 
   using BitmapElem = uint64_t;
   constexpr static size_t kRawBitmapSize = 4;
@@ -249,7 +283,10 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
     uint8_t level2_bitmap_;
   };
   static_assert(kRawBitmapSize <= CHAR_BIT * sizeof(level2_bitmap_));
-  uint8_t nonempty_index_;  // The nonempty_ list index for this span.
+  // Guarded by CentralFreeList::lock_; kept in its own byte separate from
+  // first_page_ so unlocked first_page_ reads never race (b/582305627).
+  uint8_t nonempty_index_ : kNonemptyIndexBits;
+  uint8_t subspan_purged_ : 1;
 
   // The number of bits of the cache space that may be used for bitmap.
   static constexpr size_t kBitmapSize = 8 * sizeof(ObjIdx) * kCacheSize;
@@ -300,6 +337,10 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
                                       size_t size) __restrict__;
 
   [[nodiscard]] BitmapElem* DynamicBitmap(BitmapMode mode);
+  [[nodiscard]] const BitmapElem* DynamicBitmap(BitmapMode mode) const;
+  void ClearL2BitIfEmpty(size_t word_idx, const BitmapElem* bm,
+                         BitmapMode mode);
+  void SetL2Bit(size_t word_idx, BitmapMode mode);
   void DynamicBitmapPush(absl::Span<ObjIdx> batch,
                          BitmapMode mode) __restrict__;
   template <BitmapMode kMode, typename L2Elem = BitmapElem>
@@ -679,6 +720,23 @@ inline Span::BitmapElem* Span::DynamicBitmap(BitmapMode mode) {
     case BitmapMode::kOutlineL2_8:
       return reinterpret_cast<BitmapElem*>(static_cast<char*>(start_address()) +
                                            kPageSize) -
+             1;
+    case BitmapMode::kDisabled:
+      ABSL_UNREACHABLE();
+  }
+}
+
+inline const Span::BitmapElem* Span::DynamicBitmap(BitmapMode mode) const {
+  TC_ASSERT_NE(mode, BitmapMode::kDisabled);
+  switch (mode) {
+    case BitmapMode::kInline64:
+    case BitmapMode::kInline256:
+      return &raw_bitmap_[kRawBitmapSize - 1];
+    case BitmapMode::kOutlineL2_1:
+    case BitmapMode::kOutlineL2_4:
+    case BitmapMode::kOutlineL2_8:
+      return reinterpret_cast<const BitmapElem*>(
+                 static_cast<const char*>(start_address()) + kPageSize) -
              1;
     case BitmapMode::kDisabled:
       ABSL_UNREACHABLE();

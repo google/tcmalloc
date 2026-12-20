@@ -23,6 +23,12 @@ experiment_variants = [
         "env": {"BORG_EXPERIMENTS": "TCMALLOC_PGHO_EXPERIMENT"},
     },
     {
+        "name": "tcmalloc_cfl_subspan_subrelease",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_CFL_SUBSPAN_SUBRELEASE"},
+    },
+    {
         "name": "tcmalloc_demand_cycle_60s",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],

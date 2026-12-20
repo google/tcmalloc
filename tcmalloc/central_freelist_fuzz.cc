@@ -132,7 +132,15 @@ struct Deallocate {
   void Perform(State& state) const {
     if (state.objects.empty()) return;
 
+    const size_t object_size =
+        state.env.forwarder().class_to_size(CentralFreelistEnv::kSizeClass);
     const size_t n = std::min<size_t>(num_objects, state.objects.size());
+    for (size_t i = state.objects.size() - n; i < state.objects.size(); ++i) {
+      const unsigned char* bytes =
+          static_cast<const unsigned char*>(state.objects[i]);
+      TC_CHECK_EQ(bytes[0], 0xFF);
+      TC_CHECK_EQ(bytes[object_size - 1], 0xFF);
+    }
     state.env.central_freelist().InsertRange(
         {&state.objects[state.objects.size() - n], n});
     state.objects.resize(state.objects.size() - n);
@@ -213,8 +221,41 @@ struct PrintStats {
   }
 };
 
-using Instruction = std::variant<Allocate, Deallocate, Shuffle, CheckStats,
-                                 SetHugepageOccupancy, PrintStats>;
+struct SubreleaseStranded {
+  uint8_t max_spans;
+  bool hugepage_broken;
+  bool fail_release;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const SubreleaseStranded& s) {
+    absl::Format(&sink,
+                 "SubreleaseStranded{.max_spans=%v,.hugepage_broken=%v,.fail_"
+                 "release=%v}",
+                 s.max_spans, s.hugepage_broken, s.fail_release);
+  }
+
+  void Perform(State& state) const {
+    state.env.forwarder().set_default_hugepage_broken(hugepage_broken);
+    state.env.forwarder().set_fail_subspan_release(fail_release);
+    if (!state.objects.empty()) {
+      Span* span = state.env.forwarder().MapObjectToSpan(state.objects.back());
+      TC_CHECK_NE(span, nullptr);
+      state.env.forwarder().SetHugepageBroken(span, hugepage_broken);
+    }
+    const size_t before = state.env.central_freelist().SubspanUnmappedBytes();
+    const size_t released =
+        state.env.central_freelist().SubreleaseStrandedSpans(max_spans);
+    TC_CHECK_EQ(state.env.central_freelist().SubspanUnmappedBytes(),
+                before + released);
+    if (fail_release) {
+      TC_CHECK_EQ(released, 0);
+    }
+  }
+};
+
+using Instruction =
+    std::variant<Allocate, Deallocate, Shuffle, CheckStats,
+                 SetHugepageOccupancy, PrintStats, SubreleaseStranded>;
 
 template <typename Sink>
 void AbslStringify(Sink& sink, const Instruction& i) {
@@ -254,7 +295,14 @@ auto GetInstructionDomain() {
           },
           fuzztest::InRange<size_t>(1, kPagesPerHugePage.raw_num())),
       fuzztest::Map([](PrintStats p) { return Instruction{p}; },
-                    fuzztest::Arbitrary<PrintStats>()));
+                    fuzztest::Arbitrary<PrintStats>()),
+      fuzztest::Map(
+          [](uint8_t max_spans, bool hugepage_broken, bool fail_release) {
+            return Instruction{
+                SubreleaseStranded{max_spans, hugepage_broken, fail_release}};
+          },
+          fuzztest::InRange<uint8_t>(0, 64), fuzztest::Arbitrary<bool>(),
+          fuzztest::Arbitrary<bool>()));
 }
 
 FUZZ_TEST(CentralFreeListTest, FuzzCFL)

@@ -124,6 +124,16 @@ class HintedTrackerLists {
     nonempty_.SetBit(to);
   }
 
+  // Moves pointer <pt> to the back of list `i`.
+  // REQUIRES: i < N && pt != nullptr && pt is currently on list `i`.
+  void MoveToBack(TrackerType* absl_nonnull pt TCMALLOC_CAPTURED_BY_THIS,
+                  const size_t i) {
+    TC_ASSERT_LT(i, N);
+    TC_ASSERT_NE(pt, nullptr);
+    lists_[i].remove(pt);
+    lists_[i].append(pt);
+  }
+
   [[nodiscard]] const TrackerList& operator[](const size_t n) const {
     TC_ASSERT_LT(n, N);
     return lists_[n];

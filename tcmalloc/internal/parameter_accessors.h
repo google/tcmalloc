@@ -183,6 +183,9 @@ ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_SetSubreleaseOrderByAllocationTime(
 TCMalloc_Internal_GetRoundEnormousAllocsToHugepage();
 ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_SetRoundEnormousAllocsToHugepage(
     bool v);
+[[nodiscard]] ABSL_ATTRIBUTE_WEAK bool
+TCMalloc_Internal_GetCflSubspanSubrelease();
+ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_SetCflSubspanSubrelease(bool v);
 
 ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_GetSizeClasses(
     std::vector<tcmalloc::tcmalloc_internal::TracerSizeClassInfo>* absl_nonnull

@@ -190,6 +190,14 @@ TEST_F(GetStatsTest, Pbtxt) {
                        "tcmalloc_round_enormous_allocs_to_hugepage: ",
                        Parameters::round_enormous_allocs_to_hugepage())));
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
+                       "tcmalloc_cfl_subspan_subrelease: ",
+                       Parameters::cfl_subspan_subrelease() ==
+                               tcmalloc_internal::central_freelist_internal::
+                                   CflSubspanSubrelease::kEnabled
+                           ? "true"
+                           : "false")));
+  EXPECT_THAT(buf, ContainsRegex("cfl_subspan_unmapped_bytes: [0-9]+"));
+  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
                        "tcmalloc_min_free_bytes_to_break_dense_hugepage: ",
                        Parameters::min_free_bytes_to_break_dense_hugepage())));
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
@@ -282,6 +290,7 @@ TEST_F(GetStatsTest, Parameters) {
       tcmalloc_internal::SubreleaseOrderByAllocationTime::kEnabled;
   Parameters::set_subrelease_order_by_allocation_time(false);
   ScopedRoundEnormousAllocsToHugepage round_enormous_allocs_to_hugepage(false);
+  ScopedCflSubspanSubrelease cfl_subspan_subrelease(false);
   ScopedEnableUnfilteredCollapse enable_unfiltered_collapse(false);
   const size_t old_min_free_bytes_to_break_dense_hugepage =
       Parameters::min_free_bytes_to_break_dense_hugepage();
@@ -387,6 +396,12 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         buf,
         HasSubstr(R"(PARAMETER tcmalloc_round_enormous_allocs_to_hugepage 0)"));
+    EXPECT_THAT(buf,
+                HasSubstr(R"(PARAMETER tcmalloc_cfl_subspan_subrelease 0)"));
+    EXPECT_THAT(
+        buf,
+        ContainsRegex(
+            R"(Number of bytes released by CFL sub-span subrelease: [0-9]+)"));
     EXPECT_THAT(
         buf,
         HasSubstr(
@@ -423,6 +438,7 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_round_enormous_allocs_to_hugepage: false)"));
+    EXPECT_THAT(pbtxt, HasSubstr(R"(tcmalloc_cfl_subspan_subrelease: false)"));
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_enable_unfiltered_collapse: false)"));
     EXPECT_THAT(
@@ -494,6 +510,7 @@ TEST_F(GetStatsTest, Parameters) {
   Parameters::set_filler_prefer_released_over_donated(true);
   Parameters::set_subrelease_order_by_allocation_time(true);
   Parameters::set_round_enormous_allocs_to_hugepage(true);
+  Parameters::set_cfl_subspan_subrelease(true);
   Parameters::set_enable_unfiltered_collapse(
       EnableUnfilteredCollapse::kEnabled);
   Parameters::set_min_free_bytes_to_break_dense_hugepage(131072);
@@ -564,6 +581,8 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         buf,
         HasSubstr(R"(PARAMETER tcmalloc_round_enormous_allocs_to_hugepage 1)"));
+    EXPECT_THAT(buf,
+                HasSubstr(R"(PARAMETER tcmalloc_cfl_subspan_subrelease 1)"));
     EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_enable_unfiltered_collapse 1)"));
     EXPECT_THAT(
@@ -623,6 +642,7 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_round_enormous_allocs_to_hugepage: true)"));
+    EXPECT_THAT(pbtxt, HasSubstr(R"(tcmalloc_cfl_subspan_subrelease: true)"));
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_enable_unfiltered_collapse: true)"));
     EXPECT_THAT(

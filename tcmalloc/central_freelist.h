@@ -45,6 +45,7 @@
 #include "tcmalloc/internal/environment.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/optimization.h"
+#include "tcmalloc/internal/system_allocator.h"
 #include "tcmalloc/pages.h"
 #include "tcmalloc/span.h"
 #include "tcmalloc/span_stats.h"
@@ -283,6 +284,19 @@ class CentralFreeList {
     return static_cast<size_t>(counter_.value());
   }
 
+  // Scans up to `max_spans` stranded bitmap spans in the tail priority list and
+  // releases completely free hardware pages to the OS via MADV_DONTNEED,
+  // stopping once `max_bytes` have been released.
+  // Returns the number of bytes successfully released to the OS.
+  [[nodiscard]] size_t SubreleaseStrandedSpans(
+      size_t max_spans, size_t max_bytes = std::numeric_limits<size_t>::max())
+      ABSL_LOCKS_EXCLUDED(lock_);
+
+  // Cumulative bytes released to the OS via sub-span subrelease.
+  [[nodiscard]] size_t SubspanUnmappedBytes() const {
+    return static_cast<size_t>(subspan_unmapped_bytes_.value());
+  }
+
   // Returns the memory overhead (internal fragmentation) attributable
   // to the freelist.  This is memory lost when the size of elements
   // in a freelist doesn't exactly divide the page-size (an 8192-byte
@@ -439,6 +453,7 @@ class CentralFreeList {
 
   StatsCounter num_spans_requested_;
   StatsCounter num_spans_returned_;
+  StatsCounter subspan_unmapped_bytes_;
 
   // Records histogram of span utilization.
   //
@@ -533,6 +548,9 @@ inline Span* CentralFreeList<Forwarder>::ReleaseToSpans(
       nonempty_.Remove(span, prev_index);
     }
     return span;
+  }
+  if (ABSL_PREDICT_FALSE(span->subspan_purged())) {
+    span->set_subspan_purged(false);
   }
   // As the objects are being added to the span, its utilization might change.
   // We remove the stale utilization from the histogram and add the new
@@ -846,6 +864,329 @@ Span* CentralFreeList<Forwarder>::AllocateSpan() {
     TC_LOG("tcmalloc: allocation failed %v", pages_per_span_);
   }
   return span;
+}
+
+template <class Forwarder>
+inline size_t CentralFreeList<Forwarder>::SubreleaseStrandedSpans(
+    size_t max_spans, size_t max_bytes) {
+  if (max_spans == 0 || max_bytes == 0 || objects_per_span_ <= 1 ||
+      bitmap_mode_ == Span::BitmapMode::kDisabled) {
+    return 0;
+  }
+
+  const size_t hw_page_size = forwarder_.HardwarePageSize();
+  // Span start addresses are only guaranteed to be kPageSize-aligned; avoid
+  // unaligned MADV_DONTNEED on hosts where the hardware page exceeds kPageSize.
+  if (kPageSize < hw_page_size) {
+    return 0;
+  }
+  const size_t object_size = object_size_;
+  const uint32_t objects_per_span = objects_per_span_;
+  const Span::BitmapMode bitmap_mode = bitmap_mode_;
+  const size_t usable_bytes = Span::UsableSubspanBytes(
+      pages_per_span_, objects_per_span, bitmap_mode, hw_page_size);
+  if (usable_bytes == 0) {
+    return 0;
+  }
+  const size_t num_hw_pages = usable_bytes / hw_page_size;
+  TC_ASSERT_GT(num_hw_pages, 0);
+
+  constexpr size_t kTailList = SpanPriority::kNumLists - 1;
+  constexpr size_t kMaxSubreleaseRuns = 16;
+  constexpr size_t kMaxIneligibleCache = 64;
+  constexpr size_t kMaxFailedCache = 64;
+
+  struct SubspanRun {
+    size_t byte_start;
+    size_t byte_len;
+    size_t first_obj;
+    size_t last_obj;
+  };
+
+  const bool is_cold = IsColdSizeClass(size_class_);
+  const size_t max_inspect = max_spans * 4;
+  size_t inspected = 0;
+  size_t total_released_bytes = 0;
+  std::array<HugePage, kMaxIneligibleCache> ineligible_hps;
+  size_t num_ineligible_hps = 0;
+  std::array<const Span*, kMaxFailedCache> failed_spans;
+  size_t num_failed_spans = 0;
+
+  auto is_known_ineligible = [&](HugePage hp) {
+    for (size_t i = 0; i < num_ineligible_hps; ++i) {
+      if (ineligible_hps[i] == hp) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto is_known_failed = [&](const Span* s) {
+    for (size_t i = 0; i < num_failed_spans; ++i) {
+      if (failed_spans[i] == s) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (size_t processed = 0; processed < max_spans && inspected < max_inspect &&
+                             total_released_bytes < max_bytes;
+       ++processed) {
+    Span* span = nullptr;
+    PageId first_page{0};
+    std::array<SubspanRun, kMaxSubreleaseRuns> runs;
+    size_t num_runs = 0;
+    size_t total_reserved = 0;
+
+    {
+      CentralFreeListLockHolder h(lock_);
+      Span* first_rotated = nullptr;
+      while (!nonempty_[kTailList].empty() && inspected < max_inspect) {
+        Span* s = nonempty_[kTailList].first();
+        if (s == first_rotated) {
+          break;
+        }
+        ++inspected;
+        if (s->subspan_purged() || is_known_failed(s) ||
+            is_known_ineligible(HugePageContaining(s->first_page()))) {
+          if (first_rotated == nullptr) {
+            first_rotated = s;
+          }
+          nonempty_.MoveToBack(s, kTailList);
+          continue;
+        }
+
+        // Scan hardware pages in [0, num_hw_pages) for maximal contiguous runs
+        // whose overlapping objects are all currently free in the bitmap.
+        num_runs = 0;
+        total_reserved = 0;
+        size_t p = 0;
+        while (p < num_hw_pages && num_runs < kMaxSubreleaseRuns) {
+          const size_t page_start = p * hw_page_size;
+          const size_t page_end = page_start + hw_page_size;
+          const size_t p_first = page_start / object_size;
+          const size_t p_last = std::min<size_t>(
+              objects_per_span, (page_end + object_size - 1) / object_size);
+          const bool page_free =
+              (p_first >= p_last) ||
+              s->IsDynamicBitmapRangeAllFree(p_first, p_last, bitmap_mode);
+          if (!page_free) {
+            ++p;
+            continue;
+          }
+          const size_t run_start_p = p;
+          ++p;
+          while (p < num_hw_pages) {
+            const size_t next_start = p * hw_page_size;
+            const size_t next_end = next_start + hw_page_size;
+            const size_t n_first = next_start / object_size;
+            const size_t n_last = std::min<size_t>(
+                objects_per_span, (next_end + object_size - 1) / object_size);
+            const bool next_free =
+                (n_first >= n_last) ||
+                s->IsDynamicBitmapRangeAllFree(n_first, n_last, bitmap_mode);
+            if (!next_free) {
+              break;
+            }
+            ++p;
+          }
+          const size_t r_byte_start = run_start_p * hw_page_size;
+          const size_t r_byte_end = p * hw_page_size;
+          const size_t r_first = r_byte_start / object_size;
+          const size_t r_last = std::min<size_t>(
+              objects_per_span, (r_byte_end + object_size - 1) / object_size);
+          TC_ASSERT(num_runs == 0 || runs[num_runs - 1].last_obj <= r_first);
+          runs[num_runs++] = {r_byte_start, r_byte_end - r_byte_start, r_first,
+                              r_last};
+          if (r_first < r_last) {
+            total_reserved += r_last - r_first;
+          }
+        }
+
+        // We must reserve at least 1 free object to pin the span alive while
+        // lock_ is dropped. If no eligible free hardware page covers any object
+        // slot, mark this span purged until another object is released to it.
+        if (total_reserved == 0) {
+          s->set_subspan_purged(true);
+          if (first_rotated == nullptr) {
+            first_rotated = s;
+          }
+          nonempty_.MoveToBack(s, kTailList);
+          continue;
+        }
+
+        // Reserve all objects overlapping the free hardware-page runs before
+        // dropping lock_ so RemoveRange cannot allocate them and InsertRange
+        // cannot deallocate the span while MADV_DONTNEED is in flight.
+        const uint8_t prev_index = s->nonempty_index();
+        TC_ASSERT_EQ(prev_index, kTailList);
+        const uint16_t prev_allocated = s->Allocated();
+        TC_ASSERT_GT(prev_allocated, 0);
+        const uint8_t prev_bitwidth =
+            absl::bit_width(static_cast<unsigned>(prev_allocated));
+
+        for (size_t r = 0; r < num_runs; ++r) {
+          if (runs[r].first_obj < runs[r].last_obj) {
+            s->ReserveDynamicBitmapRange(runs[r].first_obj, runs[r].last_obj,
+                                         bitmap_mode);
+          }
+        }
+        // Mark purged prior to dropping lock_: any concurrent ReleaseToSpans
+        // during the unlocked window will clear this bit so newly freed pages
+        // are inspected on a subsequent sweep.
+        s->set_subspan_purged(true);
+
+        const uint16_t mid_allocated = prev_allocated + total_reserved;
+        TC_ASSERT_EQ(mid_allocated, s->Allocated());
+        const uint8_t mid_bitwidth =
+            absl::bit_width(static_cast<unsigned>(mid_allocated));
+        if (mid_bitwidth != prev_bitwidth) {
+          RecordSpanUtil(prev_bitwidth, /*increase=*/false);
+          RecordSpanUtil(mid_bitwidth, /*increase=*/true);
+        }
+        if (mid_allocated == objects_per_span) {
+          nonempty_.Remove(s, prev_index);
+        } else {
+          uint8_t hugepage_occupancy_tier = 0;
+          if (cfl_hugepage_occupancy_prioritization_ ==
+              CflHugepageOccupancyPrioritization::kEnabled) {
+            hugepage_occupancy_tier =
+                SpanPriority::HugepageOccupancyTierFromIndex(
+                    prev_index, prev_allocated, prev_bitwidth,
+                    use_all_buckets_for_few_object_spans_);
+          }
+          const uint8_t mid_index =
+              IndexFor(hugepage_occupancy_tier, mid_allocated, mid_bitwidth);
+          if (mid_index != prev_index) {
+            nonempty_.Move(s, prev_index, mid_index, /*prepend=*/false);
+            s->set_nonempty_index(mid_index);
+          } else {
+            nonempty_.MoveToBack(s, prev_index);
+          }
+        }
+        UpdateObjectCounts(-static_cast<int>(total_reserved));
+
+        span = s;
+        first_page = s->first_page();
+        break;
+      }
+    }
+
+    if (span == nullptr) {
+      break;
+    }
+
+    // Outside lock_: verify hugepage eligibility (zero THP splits on unbroken
+    // hot hugepages) and release the reserved free hardware pages to the OS.
+    char* const span_start = static_cast<char*>(first_page.start_addr());
+    TC_ASSERT_NE(span_start, nullptr);
+    const bool eligible = forwarder_.CanSubreleaseSpan(first_page, is_cold);
+    size_t span_released_bytes = 0;
+    bool any_release_failed = false;
+    bool stop_sweep = false;
+    if (eligible && span_start != nullptr) {
+      for (size_t r = 0; r < num_runs; ++r) {
+        const MemoryModifyStatus status = forwarder_.ReleaseSubspanPages(
+            span_start + runs[r].byte_start, runs[r].byte_len);
+        if (status.success) {
+          span_released_bytes += runs[r].byte_len;
+        } else {
+          any_release_failed = true;
+          break;
+        }
+      }
+    }
+    if (any_release_failed) {
+      if (num_failed_spans < kMaxFailedCache) {
+        failed_spans[num_failed_spans++] = span;
+      }
+      if (num_failed_spans == kMaxFailedCache) {
+        stop_sweep = true;
+      }
+    } else if (!eligible) {
+      if (num_ineligible_hps < kMaxIneligibleCache) {
+        ineligible_hps[num_ineligible_hps++] = HugePageContaining(first_page);
+      } else if (num_failed_spans < kMaxFailedCache) {
+        failed_spans[num_failed_spans++] = span;
+      } else {
+        stop_sweep = true;
+      }
+    }
+
+    uint8_t hugepage_occupancy_tier = 0;
+    if (cfl_hugepage_occupancy_prioritization_ ==
+        CflHugepageOccupancyPrioritization::kEnabled) {
+      hugepage_occupancy_tier = SpanPriority::LookupHugepageOccupancyTier(
+          span, pages_per_span_, forwarder_);
+    }
+
+    bool deallocate_span = false;
+    {
+      CentralFreeListLockHolder h(lock_);
+      const bool was_empty = span->FreelistEmpty(objects_per_span);
+      const uint8_t prev_index = span->nonempty_index();
+      const uint16_t prev_allocated = span->Allocated();
+      TC_ASSERT_GE(prev_allocated, total_reserved);
+      const uint8_t prev_bitwidth =
+          absl::bit_width(static_cast<unsigned>(prev_allocated));
+
+      if (span_released_bytes > 0) {
+        subspan_unmapped_bytes_.LossyAdd(span_released_bytes);
+        total_released_bytes += span_released_bytes;
+      }
+
+      if (prev_allocated == total_reserved) {
+        // Every other object on this span was freed while lock_ was dropped.
+        RecordSpanUtil(prev_bitwidth, /*increase=*/false);
+        if (!was_empty) {
+          nonempty_.Remove(span, prev_index);
+        }
+        RecordMultiSpansDeallocated(1);
+        UpdateObjectCounts(static_cast<int>(total_reserved));
+        deallocate_span = true;
+      } else {
+        for (size_t r = 0; r < num_runs; ++r) {
+          if (runs[r].first_obj < runs[r].last_obj) {
+            span->UnreserveDynamicBitmapRange(runs[r].first_obj,
+                                              runs[r].last_obj, bitmap_mode);
+          }
+        }
+        const uint16_t cur_allocated = prev_allocated - total_reserved;
+        TC_ASSERT_EQ(cur_allocated, span->Allocated());
+        const uint8_t cur_bitwidth =
+            absl::bit_width(static_cast<unsigned>(cur_allocated));
+        if (cur_bitwidth != prev_bitwidth) {
+          RecordSpanUtil(prev_bitwidth, /*increase=*/false);
+          RecordSpanUtil(cur_bitwidth, /*increase=*/true);
+        }
+        if (!eligible || any_release_failed) {
+          span->set_subspan_purged(false);
+        }
+        const uint8_t cur_index =
+            IndexFor(hugepage_occupancy_tier, cur_allocated, cur_bitwidth);
+        if (was_empty) {
+          nonempty_.Add(span, cur_index, /*prepend=*/false);
+          span->set_nonempty_index(cur_index);
+        } else if (cur_index != prev_index) {
+          nonempty_.Move(span, prev_index, cur_index, /*prepend=*/false);
+          span->set_nonempty_index(cur_index);
+        } else {
+          nonempty_.MoveToBack(span, cur_index);
+        }
+        UpdateObjectCounts(static_cast<int>(total_reserved));
+      }
+    }
+
+    if (deallocate_span) {
+      DeallocateSpans(absl::MakeSpan(&span, 1));
+    }
+    if (stop_sweep) {
+      break;
+    }
+  }
+
+  return total_released_bytes;
 }
 
 template <class Forwarder>
