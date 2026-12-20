@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cfenv>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
@@ -594,9 +595,11 @@ class CpuCache {
     size_t capacity;
     float uncapped_desire;
   };
+  struct PIControllerCapacityState;
   [[nodiscard]] DesiredCapacity ChooseCapacity(
-      int cpu, int size_class, size_t overflows, float desired_rate, size_t cur,
-      size_t max, absl::Duration time_since_last_resize);
+      PIControllerCapacityState& pi_state, int size_class, size_t overflows,
+      float desired_rate, size_t cur, size_t max,
+      absl::Duration time_since_last_resize);
 
   // Find the target overflow rate for a given size class. This attempts to
   // model the fundamental tradeoff between the CPU cost of an overflow
@@ -672,19 +675,9 @@ class CpuCache {
     }
   }
 
-  struct PerClassMissCounts {
-    std::atomic<size_t>
-        misses[static_cast<size_t>(PerClassMissType::kNumTypes)];
-
-    [[nodiscard]] std::atomic<size_t>& operator[](PerClassMissType type) {
-      return misses[static_cast<size_t>(type)];
-    }
-  };
-
-  // Per-size-class freelist resizing info.
-  class PerClassResizeInfo {
+  // Per-size-class freelist resizing state shared between classic and PI modes.
+  class PerClassState {
    public:
-    void Init();
     // Updates info on overflow/underflow.
     // <overflow> says if it's overflow or underflow.
     // <grow> is caller approximation of whether we want to grow capacity.
@@ -693,35 +686,8 @@ class CpuCache {
     [[nodiscard]] bool Update(bool overflow, bool grow, uint32_t* successive);
     [[nodiscard]] uint32_t Tick();
 
-    // Records a miss for a provided <type>. A miss occurs when size class
-    // attempts to grow it's capacity on underflow/overflow, but we are already
-    // at the maximum configured per-cpu cache capacity limit.
-    void RecordMiss(PerClassMissType type);
-
-    // Reports total number of misses recorded for this size class.
-    [[nodiscard]] size_t GetTotalMisses(PerClassMissType type);
-
-    [[nodiscard]] size_t GetAndUpdateIntervalMisses(
-        PerClassMissType total_type, PerClassMissType interval_type);
-
-    // Reports the number of misses encountered by this size class that
-    // were recorded during the previous interval between misses <total_type>
-    // and <interval_type>.
-    [[nodiscard]] size_t GetIntervalMisses(PerClassMissType total_type,
-                                           PerClassMissType interval_type);
-
-    // Copies total misses of type <total_type> encountered by the size class to
-    // the type <interval_type>.
-    void UpdateIntervalMisses(PerClassMissType total_type,
-                              PerClassMissType interval_type);
-
-    // Same, but the increment comes from an earlier call to
-    // GetIntervalMisses().
-    void UpdateIntervalMisses(PerClassMissType interval_type,
-                              size_t interval_misses);
-
    private:
-    std::atomic<int32_t> state_;
+    std::atomic<int32_t> state_{0};
     // state_ layout:
     struct State {
       // last overflow/underflow?
@@ -731,9 +697,45 @@ class CpuCache {
       // number of successive overflows/underflows
       uint32_t successive : 16;
     };
-    PerClassMissCounts misses_;
     static_assert(sizeof(State) == sizeof(std::atomic<int32_t>),
                   "size mismatch");
+  };
+
+  struct ClassicPerClassMissCounts {
+    std::atomic<size_t>
+        misses[static_cast<size_t>(PerClassMissType::kNumTypes)]{};
+
+    // Records a miss for a provided <type>. A miss occurs when size class
+    // attempts to grow its capacity on underflow/overflow, but we are already
+    // at the maximum configured per-cpu cache capacity limit.
+    void RecordMiss(PerClassMissType type);
+
+    // Reports total number of misses recorded for this size class.
+    [[nodiscard]] size_t GetTotalMisses(PerClassMissType type) const;
+
+    [[nodiscard]] size_t GetAndUpdateIntervalMisses(
+        PerClassMissType total_type, PerClassMissType interval_type);
+
+    // Reports the number of misses encountered by this size class that
+    // were recorded during the previous interval between misses <total_type>
+    // and <interval_type>.
+    [[nodiscard]] size_t GetIntervalMisses(
+        PerClassMissType total_type, PerClassMissType interval_type) const;
+
+    // Copies total misses of type <total_type> encountered by the size class to
+    // the type <interval_type>.
+    void UpdateIntervalMisses(PerClassMissType total_type,
+                              PerClassMissType interval_type);
+  };
+
+  struct PIPerClassMissCounts {
+    std::atomic<size_t> total{0};
+    std::atomic<size_t> resize{0};
+
+    void RecordOverflow();
+    [[nodiscard]] size_t GetIntervalOverflows() const;
+    [[nodiscard]] size_t GetAndUpdateIntervalOverflows();
+    void UpdateIntervalOverflows(size_t interval_misses);
   };
 
   // Holds per-class state for the PI controller governing capacity.
@@ -743,12 +745,12 @@ class CpuCache {
     // this size class' capacity.
     //
     // See ChooseCapacity() for more information about the PI controller.
-    float cur_value = 0.0;
+    float cur_value = 0.0f;
 
     // We keep these timers separately for each size class to support
     // growth outside the normal resize thread schedule (see the comments
-    // in UpdateCapacityPI(). If they are unset, they are equivalent to the
-    // last time the reset thread ran (resize_info_[cpu].last_resize).
+    // in UpdateCapacityPI()). If they are unset, they are equivalent to the
+    // last time the resize thread ran (PerCpuResizeData::PIData::last_resize).
     // Both are reset when the resize thread runs.
 
     // Last time we actually did a resize outside the resize thread.
@@ -760,9 +762,60 @@ class CpuCache {
     Cycles32 last_out_of_schedule_rate_check;
   };
 
+  // TODO(b/298229521): Evaluate Cycles32 precision for sizing decisions.
+  struct LastMiss {
+    Cycles32 last_overflow_cycles;
+    Cycles32 last_underflow_cycles;
+  };
+
+  // Lazily allocated per-CPU resizing state (allocated on first Populate(cpu),
+  // freed in ~CpuCache()). Once published to ResizeInfo::data with release
+  // semantics, the pointer remains valid for the lifetime of CpuCache so
+  // lockless slow-path readers (UpdateCapacity*, Grow, Print, etc.) cannot
+  // observe a dangling pointer across Unpopulate().
+  struct ABSL_CACHELINE_ALIGNED PerCpuResizeData {
+    struct ClassicData {
+      ClassicPerClassMissCounts misses[kNumClasses];
+      // Size class to steal from for the clock-wise algorithm.
+      size_t next_steal = 1;
+    };
+
+    struct PIData {
+      PIPerClassMissCounts overflows[kNumClasses];
+      PIControllerCapacityState pi_capacity[kNumClasses];
+      // Last time we called ResizeCpuSizeClassesPI(), resizing all the
+      // capacities. (Individual size classes can be resized out-of-schedule,
+      // so they store their own timers.)
+      Cycles32 last_resize;
+    };
+
+    explicit PerCpuResizeData(CapacityControlMode mode) {
+      if (mode == CapacityControlMode::kPI) {
+        new (&pi) PIData();
+      } else {
+        TC_ASSERT_EQ(mode, CapacityControlMode::kClassic);
+        new (&classic) ClassicData();
+      }
+    }
+
+    PerCpuResizeData(const PerCpuResizeData&) = delete;
+    PerCpuResizeData& operator=(const PerCpuResizeData&) = delete;
+
+    LastMiss last_miss[kNumClasses];
+    PerClassState state[kNumClasses];
+    // Active member is selected once at construction time by
+    // CpuCache::capacity_pi_ (fixed at Activate()).
+    union {
+      ClassicData classic;
+      PIData pi;
+    };
+  };
+  static_assert(std::is_trivially_destructible_v<PerCpuResizeData>,
+                "PerCpuResizeData is expected to be trivially destructible");
+
   // Helper type so we don't need to sprinkle `static_cast`s everywhere.
   struct MissCounts {
-    std::atomic<size_t> misses[static_cast<size_t>(MissCount::kNumCounts)];
+    std::atomic<size_t> misses[static_cast<size_t>(MissCount::kNumCounts)]{};
 
     [[nodiscard]] std::atomic<size_t>& operator[](MissCount miss_count) {
       return misses[static_cast<size_t>(miss_count)];
@@ -823,7 +876,7 @@ class CpuCache {
     // Modify atomically; we don't want to lose space.
     //
     // Not used when the PI controller is active.
-    std::atomic<int64_t> available;
+    std::atomic<int64_t> available{0};
     // Takes every unallocated byte for ResizeCpuSizeClasses to hand out and
     // returns the amount taken.  A negative available (debt left by
     // SetCacheLimit while a Grow() is in flight) stays in place: zeroing it
@@ -833,30 +886,6 @@ class CpuCache {
       return subtract_at_least(&available, 0,
                                std::numeric_limits<int64_t>::max());
     }
-    // Size class to steal from for the clock-wise algorithm.
-    size_t next_steal = 1;
-    // Track whether we have ever populated this CPU.
-    std::atomic<bool> populated;
-    // Tracks whether we've run on this CPU since the last call to
-    // ClearTouchedCpus.
-    std::atomic<bool> touched;
-    // For cross-cpu operations. We can't allocate while holding one of these so
-    // please use AllocationGuardSpinLockHolder to hold it.
-    absl::base_internal::SpinLock lock ABSL_ACQUIRED_BEFORE(pageheap_lock){
-        absl::base_internal::SCHEDULE_KERNEL_ONLY};
-    PerClassResizeInfo per_class[kNumClasses];
-    PIControllerCapacityState pi_capacity[kNumClasses];
-    std::atomic<size_t> num_size_class_resizes;
-    // Tracks number of underflows on allocate.
-    MissCounts underflows;
-    // Tracks number of overflows on deallocate.
-    MissCounts overflows;
-    // TODO(b/298229521): Evaluate Cycles32 precision for sizing decisions.
-    struct LastMiss {
-      Cycles32 last_overflow_cycles;
-      Cycles32 last_underflow_cycles;
-    };
-    LastMiss last_miss[kNumClasses];
     // Total cache space available on this CPU (see above): the allocated and
     // unallocated bytes on this CPU cache.
     [[nodiscard]] size_t capacity() const {
@@ -886,22 +915,35 @@ class CpuCache {
     }
 
    private:
-    std::atomic<size_t> raw_capacity;
+    std::atomic<size_t> raw_capacity{0};
 
    public:
-    // Used bytes in the cache as of the end of the last resize interval.
-    std::atomic<uint64_t> drain_used_bytes;
+    // Lazily allocated on first Populate(cpu), never freed until ~CpuCache().
+    std::atomic<PerCpuResizeData*> data{nullptr};
+    // For cross-cpu operations. We can't allocate while holding one of these so
+    // please use AllocationGuardSpinLockHolder to hold it.
+    absl::base_internal::SpinLock lock ABSL_ACQUIRED_BEFORE(pageheap_lock){
+        absl::base_internal::SCHEDULE_KERNEL_ONLY};
+    // Track whether we have ever populated this CPU.
+    std::atomic<bool> populated{false};
+    // Tracks whether we've run on this CPU since the last call to
+    // ClearTouchedCpus.
+    std::atomic<bool> touched{false};
+    std::atomic<size_t> num_size_class_resizes{0};
     // Tracks number of times this CPU has been drained.
-    std::atomic<size_t> num_drains;
+    std::atomic<size_t> num_drains{0};
     // Tracks number of times this CPU has been unpopulated
     // (see GetNumUnpopulates()).
-    std::atomic<size_t> num_unpopulates;
-    // Last time we called ResizeCpuSizeClassesPI(), resizing all the
-    // capacities. (Individual size classes can be resized out-of-schedule,
-    // so they store their own timers.) Not used if the PI controller is
-    // disabled.
-    Cycles32 last_resize;
+    std::atomic<size_t> num_unpopulates{0};
+    // Used bytes in the cache as of the end of the last resize interval.
+    std::atomic<uint64_t> drain_used_bytes{0};
+    // Tracks number of underflows on allocate.
+    MissCounts underflows;
+    // Tracks number of overflows on deallocate.
+    MissCounts overflows;
   };
+  static_assert(sizeof(ResizeInfo) == 128,
+                "ResizeInfo should remain compact (2 cache lines)");
 
   // false if the size class can be skipped for sizing purposes
   // (i.e., it doesn't actually exist).
@@ -966,7 +1008,8 @@ class CpuCache {
   [[nodiscard]] size_t UpdateCapacityPI(int cpu, size_t size_class,
                                         bool overflow);
 
-  void PossiblyGrowCapacityOutOfSchedule(int cpu, size_t size_class);
+  void PossiblyGrowCapacityOutOfSchedule(int cpu, size_t size_class,
+                                         PerCpuResizeData& data);
 
   // Start utility functions for non-PI (classic) capacity code.
 
@@ -977,7 +1020,8 @@ class CpuCache {
 #else
   [[nodiscard]] size_t
 #endif
-  Grow(int cpu, size_t size_class, size_t desired_increase);
+  Grow(int cpu, PerCpuResizeData& data, size_t size_class,
+       size_t desired_increase);
 
   // Depending on the number of misses that cpu caches encountered in the
   // previous resize interval, returns if slabs should be grown, shrunk or
@@ -1000,7 +1044,8 @@ class CpuCache {
   // Tries to steal <bytes> for <size_class> on <cpu> from other size classes on
   // that CPU. Returns acquired bytes.
   [[nodiscard]] size_t StealCapacityForSizeClassWithinCpu(
-      int cpu, absl::Span<SizeClassMissStat> dest_size_classes, size_t bytes);
+      int cpu, PerCpuResizeData& data,
+      absl::Span<SizeClassMissStat> dest_size_classes, size_t bytes);
 
   // Records a cache underflow or overflow on <cpu>, increments underflow or
   // overflow by 1.
@@ -1025,13 +1070,14 @@ class CpuCache {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(resize_lock_);
 
   // Try to steal one object from cpu/size_class. Return bytes stolen.
-  [[nodiscard]] size_t ShrinkOtherCache(int cpu, size_t size_class);
+  [[nodiscard]] size_t ShrinkOtherCache(int cpu, PerCpuResizeData& data,
+                                        size_t size_class);
 
   // End utility functions for non-PI (classic) capacity code.
 
   // Resizes capacities of up to kMaxSizeClassesToResize size classes for a
   // single <cpu>.
-  void ResizeCpuSizeClassesClassic(int cpu);
+  void ResizeCpuSizeClassesClassic(int cpu, PerCpuResizeData& data);
 
   // Resizes capacities of size classes for a single <cpu>, based on the number
   // of overflows for each size class.
@@ -1129,9 +1175,10 @@ class CpuCache {
   // We do not support changing this mid-run.
   CapacityControlMode capacity_pi_ = CapacityControlMode::kClassic;
 
-  // Kept for /mallocz only. Only used in PI mode. Not updated atomically, so
-  // may contain torn values or similar.
-  std::array<float, kNumClasses> max_uncapped_capacity_desire_for_stats_{};
+  // Kept for /mallocz only. Only used in PI mode. Updated per-element with
+  // relaxed atomics, so concurrent readers may observe a mix of intervals.
+  std::array<std::atomic<float>, kNumClasses>
+      max_uncapped_capacity_desire_for_stats_{};
 
   // The follow factor for the PI controller at zero frequency;
   // the higher this is, the closer the actual overflow rate will be
@@ -1469,10 +1516,6 @@ inline void CpuCache<Forwarder>::Activate() {
 
     for (int cpu = 0; cpu < num_cpus; ++cpu) {
       new (&resize[cpu]) ResizeInfo();
-
-      for (int size_class = 1; size_class < kNumClasses; ++size_class) {
-        resize[cpu].per_class[size_class].Init();
-      }
       resize[cpu].AddCapacity(resize_lock_, max_cache_size);
       resize[cpu].available.store(max_cache_size, std::memory_order_relaxed);
       resize[cpu].AssertAvailableWithinCapacity(resize_lock_);
@@ -1513,6 +1556,13 @@ inline CpuCache<Forwarder>::~CpuCache() {
   }
 
   freelist_.Destroy(&forwarder_.Dealloc);
+  for (int i = 0; i < num_cpus; ++i) {
+    if (PerCpuResizeData* data = resize[i].data.load(std::memory_order_relaxed);
+        data != nullptr) {
+      forwarder_.Dealloc(data, sizeof(PerCpuResizeData),
+                         std::align_val_t{alignof(PerCpuResizeData)});
+    }
+  }
   static_assert(std::is_trivially_destructible_v<decltype(*resize_)>,
                 "ResizeInfo is expected to be trivially destructible");
   forwarder_.Dealloc(resize, sizeof(*resize) * num_cpus,
@@ -1711,19 +1761,23 @@ inline size_t CpuCache<Forwarder>::UpdateCapacityClassic(int cpu,
     return 1;
   }
 
+  TC_ASSERT_EQ(capacity_pi_, CapacityControlMode::kClassic);
+  PerCpuResizeData* data = resize_[cpu].data.load(std::memory_order_acquire);
+  if (ABSL_PREDICT_FALSE(data == nullptr)) {
+    return 1;
+  }
+
   const bool grow_by_one = capacity < 2 * batch_length;
   uint32_t successive = 0;
-  ResizeInfo& resize = resize_[cpu];
   // TODO(ckennelly): Use a strongly typed enum.
   if (overflow) {
-    resize.last_miss[size_class].last_overflow_cycles.Update(
-        forwarder_.clock());
+    data->last_miss[size_class].last_overflow_cycles.Update(forwarder_.clock());
   } else {
-    resize.last_miss[size_class].last_underflow_cycles.Update(
+    data->last_miss[size_class].last_underflow_cycles.Update(
         forwarder_.clock());
   }
   bool grow_by_batch =
-      resize.per_class[size_class].Update(overflow, grow_by_one, &successive);
+      data->state[size_class].Update(overflow, grow_by_one, &successive);
   if ((grow_by_one || grow_by_batch) && capacity != max_capacity) {
     size_t increase = 1;
     if (grow_by_batch) {
@@ -1734,17 +1788,17 @@ inline size_t CpuCache<Forwarder>::UpdateCapacityClassic(int cpu,
       increase = batch_length - capacity;
     }
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
-    Grow(cpu, size_class, increase);
+    Grow(cpu, *data, size_class, increase);
     capacity = freelist_.Capacity(cpu, size_class);
 #else
-    capacity += Grow(cpu, size_class, increase);
+    capacity += Grow(cpu, *data, size_class, increase);
 #endif
   }
   // We hit the maximum capacity limit when the size class capacity is equal to
   // its maximum allowed capacity. Record a miss due to that so that we can
   // potentially grow the max capacity for this size class later.
   if (capacity == max_capacity) {
-    resize_[cpu].per_class[size_class].RecordMiss(
+    data->classic.misses[size_class].RecordMiss(
         PerClassMissType::kMaxCapacityTotal);
   }
   return TargetOverflowRefillCount(capacity, batch_length, successive);
@@ -1764,22 +1818,24 @@ inline size_t CpuCache<Forwarder>::UpdateCapacityPI(int cpu, size_t size_class,
     return 1;
   }
 
+  TC_ASSERT_EQ(capacity_pi_, CapacityControlMode::kPI);
+  PerCpuResizeData* data = resize_[cpu].data.load(std::memory_order_acquire);
+  if (ABSL_PREDICT_FALSE(data == nullptr)) {
+    return 1;
+  }
+
   uint32_t successive = 0;
-  ResizeInfo& resize = resize_[cpu];
-  (void)resize.per_class[size_class].Update(overflow, /*grow=*/false,
-                                            &successive);
+  (void)data->state[size_class].Update(overflow, /*grow=*/false, &successive);
 
   // Note that we record both on under- and overflow; see comment on
   // kOverflowsTotal.
-  resize_[cpu].per_class[size_class].RecordMiss(
-      PerClassMissType::kOverflowsTotal);
+  data->pi.overflows[size_class].RecordOverflow();
 
   // TODO(sesse): Are these perhaps less useful in PI mode?
   if (overflow) {
-    resize.last_miss[size_class].last_overflow_cycles.Update(
-        forwarder_.clock());
+    data->last_miss[size_class].last_overflow_cycles.Update(forwarder_.clock());
   } else {
-    resize.last_miss[size_class].last_underflow_cycles.Update(
+    data->last_miss[size_class].last_underflow_cycles.Update(
         forwarder_.clock());
   }
 
@@ -1787,7 +1843,7 @@ inline size_t CpuCache<Forwarder>::UpdateCapacityPI(int cpu, size_t size_class,
     // We only grow on overflow; there are situations where growing on underflow
     // could be worth it, but it causes increased lock contention and seems to
     // be a loss on average.
-    PossiblyGrowCapacityOutOfSchedule(cpu, size_class);
+    PossiblyGrowCapacityOutOfSchedule(cpu, size_class, *data);
   }
   return TargetOverflowRefillCount(capacity, batch_length, successive);
 }
@@ -1801,7 +1857,9 @@ inline size_t CpuCache<Forwarder>::UpdateCapacityPI(int cpu, size_t size_class,
 // out-of-schedule.
 template <class Forwarder>
 inline void CpuCache<Forwarder>::PossiblyGrowCapacityOutOfSchedule(
-    int cpu, size_t size_class) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    int cpu, size_t size_class,
+    PerCpuResizeData& data) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  TC_ASSERT_EQ(capacity_pi_, CapacityControlMode::kPI);
   size_t cur = freelist_.Capacity(cpu, size_class);
   size_t max = max_capacity_[size_class].load(std::memory_order_relaxed);
   if (cur >= max) {
@@ -1811,11 +1869,10 @@ inline void CpuCache<Forwarder>::PossiblyGrowCapacityOutOfSchedule(
   // Check our rate limits before taking the lock; we don't want mutex overhead
   // without a good reason. Make sure only to read it once, in order to
   // remove TOCTTOU issues (thus the raw()).
-  uint32_t last_rate_check_raw = resize_[cpu]
-                                     .pi_capacity[size_class]
-                                     .last_out_of_schedule_rate_check.raw();
+  uint32_t last_rate_check_raw =
+      data.pi.pi_capacity[size_class].last_out_of_schedule_rate_check.raw();
   if (last_rate_check_raw == 0) {
-    last_rate_check_raw = resize_[cpu].last_resize.raw();
+    last_rate_check_raw = data.pi.last_resize.raw();
   }
   if (last_rate_check_raw != 0) {
     uint32_t ticks_since_last_rate_check =
@@ -1843,7 +1900,7 @@ inline void CpuCache<Forwarder>::PossiblyGrowCapacityOutOfSchedule(
     return;
   }
 
-  resize_[cpu].pi_capacity[size_class].last_out_of_schedule_rate_check.Update(
+  data.pi.pi_capacity[size_class].last_out_of_schedule_rate_check.Update(
       forwarder_.clock());
 
 #if defined(__GLIBC__) || defined(__LLVM_LIBC__) || defined(__BIONIC__)
@@ -1859,20 +1916,18 @@ inline void CpuCache<Forwarder>::PossiblyGrowCapacityOutOfSchedule(
   }
 #endif
 
-  size_t overflows = resize_[cpu].per_class[size_class].GetIntervalMisses(
-      PerClassMissType::kOverflowsTotal, PerClassMissType::kOverflowsResize);
+  size_t overflows = data.pi.overflows[size_class].GetIntervalOverflows();
   absl::Duration time_since_last_resize =
-      resize_[cpu].pi_capacity[size_class].last_out_of_schedule_resize
-          ? resize_[cpu]
-                .pi_capacity[size_class]
+      data.pi.pi_capacity[size_class].last_out_of_schedule_resize
+          ? data.pi.pi_capacity[size_class]
                 .last_out_of_schedule_resize.AsDuration(forwarder_.clock())
-          : resize_[cpu].last_resize.AsDuration(forwarder_.clock());
+          : data.pi.last_resize.AsDuration(forwarder_.clock());
   if (ABSL_PREDICT_FALSE(time_since_last_resize < absl::Milliseconds(10))) {
     // Protect against divide-by-zero and other blowup.
     // This normally should not happen here, so just to be safe.
     return;
   }
-  float cur_value = resize_[cpu].pi_capacity[size_class].cur_value;
+  float cur_value = data.pi.pi_capacity[size_class].cur_value;
   float desired_rate = DesiredOverflowRate(size_class);
   // Equivalent to: kDC * (rate - desired_rate) <= cur_value,
   // where rate = overflows / time_since_last_resize.
@@ -1887,9 +1942,10 @@ inline void CpuCache<Forwarder>::PossiblyGrowCapacityOutOfSchedule(
     return;
   }
 
-  size_t chosen = ChooseCapacity(cpu, size_class, overflows, desired_rate, cur,
-                                 max, time_since_last_resize)
-                      .capacity;
+  size_t chosen =
+      ChooseCapacity(data.pi.pi_capacity[size_class], size_class, overflows,
+                     desired_rate, cur, max, time_since_last_resize)
+          .capacity;
   if (chosen > cur) {
     // If Grow() fails (because we switched CPUs), then that's fine;
     // the PI controller will be a bit misled until the next update,
@@ -1897,10 +1953,9 @@ inline void CpuCache<Forwarder>::PossiblyGrowCapacityOutOfSchedule(
     (void)freelist_.Grow(cpu, size_class, chosen - cur,
                          [&]() { return GetMaxCapacity(size_class); });
   }
-  resize_[cpu].pi_capacity[size_class].last_out_of_schedule_resize.Update(
+  data.pi.pi_capacity[size_class].last_out_of_schedule_resize.Update(
       forwarder_.clock());
-  resize_[cpu].per_class[size_class].UpdateIntervalMisses(
-      PerClassMissType::kOverflowsResize, overflows);
+  data.pi.overflows[size_class].UpdateIntervalOverflows(overflows);
 }
 
 template <class Forwarder>
@@ -1926,8 +1981,17 @@ ABSL_ATTRIBUTE_NOINLINE void CpuCache<Forwarder>::Populate(int cpu) {
   if (resize_[cpu].populated.load(std::memory_order_relaxed)) {
     return;
   }
+  PerCpuResizeData* data = resize_[cpu].data.load(std::memory_order_relaxed);
+  if (data == nullptr) {
+    void* mem = forwarder_.AllocCpuCache(
+        sizeof(PerCpuResizeData), std::align_val_t{alignof(PerCpuResizeData)});
+    data = new (mem) PerCpuResizeData(capacity_pi_);
+    resize_[cpu].data.store(data, std::memory_order_release);
+  }
   freelist_.InitCpu(cpu, GetMaxCapacityFunctor());
-  resize_[cpu].last_resize.Update(forwarder_.clock());
+  if (capacity_pi_ == CapacityControlMode::kPI) {
+    data->pi.last_resize.Update(forwarder_.clock());
+  }
   resize_[cpu].populated.store(true, std::memory_order_release);
 }
 
@@ -1937,13 +2001,14 @@ inline void
 #else
 inline size_t
 #endif
-CpuCache<Forwarder>::Grow(int cpu, size_t size_class, size_t desired_increase) {
+CpuCache<Forwarder>::Grow(int cpu, PerCpuResizeData& data, size_t size_class,
+                          size_t desired_increase) {
   const size_t size = forwarder_.class_to_size(size_class);
   const size_t desired_bytes = desired_increase * size;
   size_t acquired_bytes =
       subtract_at_least(&resize_[cpu].available, size, desired_bytes);
   if (acquired_bytes < desired_bytes) {
-    resize_[cpu].per_class[size_class].RecordMiss(
+    data.classic.misses[size_class].RecordMiss(
         PerClassMissType::kCapacityTotal);
   }
   if (ABSL_PREDICT_FALSE(acquired_bytes == 0)) {
@@ -2048,12 +2113,15 @@ int CpuCache<Forwarder>::GetUpdatedMaxCapacitiesClassic(
   const int num_cpus = NumCPUs();
   absl::FixedArray<size_t, 0> total_misses(kNumClasses, 0);
   int index = 0;
+  TC_ASSERT_EQ(capacity_pi_, CapacityControlMode::kClassic);
   for (int cpu = 0; cpu < num_cpus; ++cpu) {
     index = 0;
     if (!HasPopulated(cpu)) continue;
+    PerCpuResizeData* data = resize_[cpu].data.load(std::memory_order_acquire);
+    if (data == nullptr) continue;
     for (size_t size_class = 0; size_class < kNumClasses; ++size_class) {
       total_misses[index] +=
-          resize_[cpu].per_class[size_class].GetAndUpdateIntervalMisses(
+          data->classic.misses[size_class].GetAndUpdateIntervalMisses(
               PerClassMissType::kMaxCapacityTotal,
               PerClassMissType::kMaxCapacityResize);
 
@@ -2616,13 +2684,17 @@ inline void CpuCache<Forwarder>::ResizeSizeClassesClassic() {
     if (!HasPopulated(cpu)) {
       continue;
     }
+    PerCpuResizeData* data = resize_[cpu].data.load(std::memory_order_acquire);
+    if (data == nullptr) {
+      continue;
+    }
 
-    ResizeCpuSizeClassesClassic(cpu);
+    ResizeCpuSizeClassesClassic(cpu, *data);
 
     // Record full stats in previous full stat counters so that we can collect
     // stats per interval.
     for (size_t size_class = 1; size_class < kNumClasses; ++size_class) {
-      resize_[cpu].per_class[size_class].UpdateIntervalMisses(
+      data->classic.misses[size_class].UpdateIntervalMisses(
           PerClassMissType::kCapacityTotal, PerClassMissType::kCapacityResize);
     }
 
@@ -2648,12 +2720,16 @@ inline void CpuCache<Forwarder>::ResizeSizeClassesPI(
     ResizeCpuSizeClassesPI(cpu, max_uncapped_desire);
   }
 
-  max_uncapped_capacity_desire_for_stats_ = max_uncapped_desire;
+  for (size_t i = 0; i < kNumClasses; ++i) {
+    max_uncapped_capacity_desire_for_stats_[i].store(max_uncapped_desire[i],
+                                                     std::memory_order_relaxed);
+  }
 }
 
 template <class Forwarder>
 inline typename CpuCache<Forwarder>::DesiredCapacity
-CpuCache<Forwarder>::ChooseCapacity(int cpu, int size_class, size_t overflows,
+CpuCache<Forwarder>::ChooseCapacity(PIControllerCapacityState& pi_state,
+                                    int size_class, size_t overflows,
                                     float desired_rate, size_t cur, size_t max,
                                     absl::Duration time_since_last_resize) {
   double delta_t = absl::ToDoubleSeconds(time_since_last_resize);
@@ -2701,7 +2777,7 @@ CpuCache<Forwarder>::ChooseCapacity(int cpu, int size_class, size_t overflows,
       0.20f, (kGamma / absl::ToDoubleSeconds(size_class_resize_period())) *
                  (min / desired_rate));
 
-  float cur_value = resize_[cpu].pi_capacity[size_class].cur_value;
+  float cur_value = pi_state.cur_value;
   if (cur_value == 0.0f) {
     // One-time initialization, or after drains. Note that if max_capacity
     // shrunk since last iteration, we do not hit this path, but will just
@@ -2724,8 +2800,7 @@ CpuCache<Forwarder>::ChooseCapacity(int cpu, int size_class, size_t overflows,
   float alpha = -std::expm1(static_cast<float>(
       -delta_t * inv_tau));  // Typically slightly above zero.
   cur_value += alpha * (kDC * error - cur_value);
-  resize_[cpu].pi_capacity[size_class].cur_value =
-      std::clamp<float>(cur_value, min, max);
+  pi_state.cur_value = std::clamp<float>(cur_value, min, max);
 
   float unclamped_cur_value = cur_value;
 
@@ -2756,7 +2831,9 @@ CpuCache<Forwarder>::ChooseCapacity(int cpu, int size_class, size_t overflows,
 }
 
 template <class Forwarder>
-void CpuCache<Forwarder>::ResizeCpuSizeClassesClassic(int cpu) {
+void CpuCache<Forwarder>::ResizeCpuSizeClassesClassic(int cpu,
+                                                      PerCpuResizeData& data) {
+  TC_ASSERT_EQ(capacity_pi_, CapacityControlMode::kClassic);
   if (resize_[cpu].available.load(std::memory_order_relaxed) >=
       static_cast<int64_t>(kMaxCpuCacheSize)) {
     // We still have enough available capacity, so all size classes can just
@@ -2768,7 +2845,7 @@ void CpuCache<Forwarder>::ResizeCpuSizeClassesClassic(int cpu) {
   for (size_t size_class = 1; size_class < kNumClasses; ++size_class) {
     miss_stats[size_class - 1] = SizeClassMissStat{
         .size_class = size_class,
-        .misses = resize_[cpu].per_class[size_class].GetIntervalMisses(
+        .misses = data.classic.misses[size_class].GetIntervalMisses(
             PerClassMissType::kCapacityTotal,
             PerClassMissType::kCapacityResize)};
   }
@@ -2831,7 +2908,8 @@ void CpuCache<Forwarder>::ResizeCpuSizeClassesClassic(int cpu) {
           static_cast<ssize_t>(need_bytes) - available;
       if (to_steal_bytes > 0) {
         available += StealCapacityForSizeClassWithinCpu(
-            cpu, {miss_stats.begin(), size_classes_to_resize}, to_steal_bytes);
+            cpu, data, {miss_stats.begin(), size_classes_to_resize},
+            to_steal_bytes);
       }
       size_t capacity_acquired = std::min<size_t>(can_grow, available / size);
       if (capacity_acquired != 0) {
@@ -2850,15 +2928,18 @@ void CpuCache<Forwarder>::ResizeCpuSizeClassesClassic(int cpu) {
 template <class Forwarder>
 void CpuCache<Forwarder>::ResizeCpuSizeClassesPI(
     int cpu, std::array<float, kNumClasses>& max_uncapped_desire) {
+  TC_ASSERT_EQ(capacity_pi_, CapacityControlMode::kPI);
   const auto max_capacity = GetMaxCapacityFunctor();
 
   AllocationGuardSpinLockHolder h(resize_[cpu].lock);
   if (!HasPopulated(cpu)) {
     return;
   }
-  if (!resize_[cpu].last_resize) {
+  PerCpuResizeData* data = resize_[cpu].data.load(std::memory_order_relaxed);
+  TC_ASSERT_NE(data, nullptr);
+  if (!data->pi.last_resize) {
     // We're in a race with Populate(); we'll get information next round.
-    resize_[cpu].last_resize.Update(forwarder_.clock());
+    data->pi.last_resize.Update(forwarder_.clock());
     return;
   }
 
@@ -2869,7 +2950,7 @@ void CpuCache<Forwarder>::ResizeCpuSizeClassesPI(
   // so it's not a problem that it happens under the lock.
   const Clock::Snapshot clock_snap = forwarder_.clock().GetSnapshot();
   const absl::Duration time_since_last_resize =
-      resize_[cpu].last_resize.AsDuration(clock_snap);
+      data->pi.last_resize.AsDuration(clock_snap);
   if (time_since_last_resize < absl::Milliseconds(10)) {
     // Protect against divide-by-zero and other blowup.
     // This normally should not happen here, so just to be safe.
@@ -2883,22 +2964,19 @@ void CpuCache<Forwarder>::ResizeCpuSizeClassesPI(
       continue;
     }
 
+    PIControllerCapacityState& pi_state = data->pi.pi_capacity[size_class];
     const absl::Duration time_since_last_resize_this_class =
-        resize_[cpu].pi_capacity[size_class].last_out_of_schedule_resize
-            ? resize_[cpu]
-                  .pi_capacity[size_class]
-                  .last_out_of_schedule_resize.AsDuration(clock_snap)
+        pi_state.last_out_of_schedule_resize
+            ? pi_state.last_out_of_schedule_resize.AsDuration(clock_snap)
             : time_since_last_resize;
     ssize_t cur = freelist_.Capacity(cpu, size_class);
     const ssize_t max = max_capacity(size_class);
     size_t overflows =
-        resize_[cpu].per_class[size_class].GetAndUpdateIntervalMisses(
-            PerClassMissType::kOverflowsTotal,
-            PerClassMissType::kOverflowsResize);
+        data->pi.overflows[size_class].GetAndUpdateIntervalOverflows();
 
     DesiredCapacity chosen = ChooseCapacity(
-        cpu, size_class, overflows, DesiredOverflowRate(size_class), cur, max,
-        time_since_last_resize_this_class);
+        pi_state, size_class, overflows, DesiredOverflowRate(size_class), cur,
+        max, time_since_last_resize_this_class);
     if (cur == 0 && overflows == 0) {
       // This size class is drained and has no activity, so keep it drained
       // so that metadata reclaim can happen; don't increase to the minimum
@@ -2928,12 +3006,10 @@ void CpuCache<Forwarder>::ResizeCpuSizeClassesPI(
         ++num_resizes;
       }
     }
-    resize_[cpu].pi_capacity[size_class].last_out_of_schedule_resize.Reset();
-    resize_[cpu]
-        .pi_capacity[size_class]
-        .last_out_of_schedule_rate_check.Reset();
+    pi_state.last_out_of_schedule_resize.Reset();
+    pi_state.last_out_of_schedule_rate_check.Reset();
   }
-  resize_[cpu].last_resize.Update(forwarder_.clock());
+  data->pi.last_resize.Update(forwarder_.clock());
   resize_[cpu].num_size_class_resizes.fetch_add(num_resizes,
                                                 std::memory_order_relaxed);
 }
@@ -3090,13 +3166,20 @@ inline void CpuCache<Forwarder>::StealFromOtherCache(
     }
 
     AllocationGuardSpinLockHolder h(resize_[src_cpu].lock);
+    if (!HasPopulated(src_cpu)) {
+      continue;
+    }
+    PerCpuResizeData* src_data =
+        resize_[src_cpu].data.load(std::memory_order_relaxed);
+    TC_ASSERT_NE(src_data, nullptr);
     subtle::percpu::ScopedSlabCpuStop<kNumClasses> cpu_stop(freelist_, src_cpu);
-    size_t source_size_class = resize_[src_cpu].next_steal;
+    size_t source_size_class = src_data->classic.next_steal;
     for (size_t i = 1; i < kNumClasses; ++i, ++source_size_class) {
       if (source_size_class >= kNumClasses) {
         source_size_class = 1;
       }
-      if (size_t stolen = ShrinkOtherCache(src_cpu, source_size_class)) {
+      if (size_t stolen =
+              ShrinkOtherCache(src_cpu, *src_data, source_size_class)) {
         resize_[src_cpu].SubtractCapacity(resize_lock_, stolen);
         resize_[src_cpu].AssertAvailableWithinCapacity(resize_lock_);
         acquired += stolen;
@@ -3105,7 +3188,7 @@ inline void CpuCache<Forwarder>::StealFromOtherCache(
         }
       }
     }
-    resize_[src_cpu].next_steal = source_size_class;
+    src_data->classic.next_steal = source_size_class;
   }
   // Record the last cpu id we stole from, which would provide a hint to the
   // next time we iterate through the cpus for stealing.
@@ -3121,7 +3204,8 @@ inline void CpuCache<Forwarder>::StealFromOtherCache(
 }
 
 template <class Forwarder>
-size_t CpuCache<Forwarder>::ShrinkOtherCache(int cpu, size_t size_class) {
+size_t CpuCache<Forwarder>::ShrinkOtherCache(int cpu, PerCpuResizeData& data,
+                                             size_t size_class) {
   TC_ASSERT(cpu >= 0 && cpu < NumCPUs(), "cpu=%d", cpu);
   TC_ASSERT(size_class >= 1 && size_class < kNumClasses);
   TC_ASSERT(resize_[cpu].lock.IsHeld());
@@ -3165,7 +3249,7 @@ size_t CpuCache<Forwarder>::ShrinkOtherCache(int cpu, size_t size_class) {
   } else if (size <= (64 << 10)) {
     score = (length >= capacity);
   }
-  if (resize_[cpu].per_class[size_class].Tick() < score) {
+  if (data.state[size_class].Tick() < score) {
     return 0;
   }
 
@@ -3183,11 +3267,13 @@ size_t CpuCache<Forwarder>::ShrinkOtherCache(int cpu, size_t size_class) {
 
 template <class Forwarder>
 inline size_t CpuCache<Forwarder>::StealCapacityForSizeClassWithinCpu(
-    int cpu, absl::Span<SizeClassMissStat> dest_size_classes, size_t bytes) {
+    int cpu, PerCpuResizeData& data,
+    absl::Span<SizeClassMissStat> dest_size_classes, size_t bytes) {
+  TC_ASSERT_EQ(capacity_pi_, CapacityControlMode::kClassic);
   // Steal from other sizeclasses.  Try to go in a nice circle.
   // Complicated by sizeclasses actually being 1-indexed.
   size_t acquired = 0;
-  size_t source_size_class = resize_[cpu].next_steal;
+  size_t source_size_class = data.classic.next_steal;
   for (size_t i = 1; i < kNumClasses; ++i, ++source_size_class) {
     if (source_size_class >= kNumClasses) {
       source_size_class = 1;
@@ -3204,14 +3290,14 @@ inline size_t CpuCache<Forwarder>::StealCapacityForSizeClassWithinCpu(
     if (skip) {
       continue;
     }
-    acquired += ShrinkOtherCache(cpu, source_size_class);
+    acquired += ShrinkOtherCache(cpu, data, source_size_class);
     if (acquired >= bytes) {
       // can't steal any more or don't need to
       break;
     }
   }
   // update the hint
-  resize_[cpu].next_steal = source_size_class;
+  data.classic.next_steal = source_size_class;
   return acquired;
 }
 
@@ -3419,8 +3505,11 @@ struct DrainHandler {
     if (bytes != nullptr) *bytes += count * size;
     if (cache.capacity_pi_ == CapacityControlMode::kPI) {
       // Reset the PI controller.
+      typename CpuCache::PerCpuResizeData* data =
+          cache.resize_[cpu].data.load(std::memory_order_relaxed);
+      TC_ASSERT_NE(data, nullptr);
       typename CpuCache::PIControllerCapacityState& state =
-          cache.resize_[cpu].pi_capacity[size_class];
+          data->pi.pi_capacity[size_class];
       state.cur_value = 0.0f;
       state.last_out_of_schedule_resize.Reset();
       state.last_out_of_schedule_rate_check.Reset();
@@ -3472,9 +3561,11 @@ inline uint64_t CpuCache<Forwarder>::DrainLocksHeld(
   // Resetting the whole array of last miss timestamps is infrequent on idle
   // CPUs; it prevents 32-bit cycle counter epoch exhaustion if no longer
   // updated when idle.
+  PerCpuResizeData* data = resize_[cpu].data.load(std::memory_order_relaxed);
+  TC_ASSERT_NE(data, nullptr);
   for (int size_class = 0; size_class < kNumClasses; ++size_class) {
-    resize_[cpu].last_miss[size_class].last_overflow_cycles.Reset();
-    resize_[cpu].last_miss[size_class].last_underflow_cycles.Reset();
+    data->last_miss[size_class].last_overflow_cycles.Reset();
+    data->last_miss[size_class].last_underflow_cycles.Reset();
   }
 
   return bytes;
@@ -3821,8 +3912,20 @@ template <class Forwarder>
 size_t CpuCache<Forwarder>::GetIntervalSizeClassMisses(
     int cpu, size_t size_class, PerClassMissType total_type,
     PerClassMissType interval_type) {
-  return resize_[cpu].per_class[size_class].GetIntervalMisses(total_type,
-                                                              interval_type);
+  PerCpuResizeData* data = resize_[cpu].data.load(std::memory_order_acquire);
+  if (data == nullptr) {
+    return 0;
+  }
+  if (capacity_pi_ == CapacityControlMode::kPI) {
+    if (total_type == PerClassMissType::kOverflowsTotal &&
+        interval_type == PerClassMissType::kOverflowsResize) {
+      return data->pi.overflows[size_class].GetIntervalOverflows();
+    }
+    // PI mode does not track max-capacity misses.
+    return 0;
+  }
+  return data->classic.misses[size_class].GetIntervalMisses(total_type,
+                                                            interval_type);
 }
 
 template <class Forwarder>
@@ -3843,23 +3946,29 @@ CpuCache<Forwarder>::GetSizeClassCapacityStats(size_t size_class) const {
     if (!HasPopulated(cpu)) {
       continue;
     }
+    const PerCpuResizeData* data =
+        resize_[cpu].data.load(std::memory_order_acquire);
+    if (data == nullptr) {
+      continue;
+    }
 
     ++num_populated;
 
-    const typename ResizeInfo::LastMiss& last_miss =
-        resize_[cpu].last_miss[size_class];
+    const LastMiss& last_miss = data->last_miss[size_class];
 
     size_t cap = freelist_.Capacity(cpu, size_class);
     stats.max_capacity = std::max(stats.max_capacity, cap);
     min_capacity = std::min(min_capacity, cap);
     stats.avg_capacity += cap;
 
-    stats.overflows_underflows +=
-        resize_[cpu].per_class[size_class].GetIntervalMisses(
-            PerClassMissType::kOverflowsTotal,
-            PerClassMissType::kOverflowsResize);
+    if (capacity_pi_ == CapacityControlMode::kPI) {
+      stats.overflows_underflows +=
+          data->pi.overflows[size_class].GetIntervalOverflows();
+    }
 
-    if (!last_miss.last_underflow_cycles || !last_miss.last_overflow_cycles) {
+    const uint32_t last_underflow_raw = last_miss.last_underflow_cycles.raw();
+    const uint32_t last_overflow_raw = last_miss.last_overflow_cycles.raw();
+    if (last_underflow_raw == 0 || last_overflow_raw == 0) {
       // Don't consider the underflow/overflow time on this CPU if it is
       // uninitialized (e.g. recently drained or never missed).
       continue;
@@ -3872,9 +3981,9 @@ CpuCache<Forwarder>::GetSizeClassCapacityStats(size_t size_class) const {
     }
 
     const absl::Duration last_underflow =
-        last_miss.last_underflow_cycles.AsDuration(clock_snap);
+        Cycles32(last_underflow_raw).AsDuration(clock_snap);
     const absl::Duration last_overflow =
-        last_miss.last_overflow_cycles.AsDuration(clock_snap);
+        Cycles32(last_overflow_raw).AsDuration(clock_snap);
 
     if (last_overflow < stats.min_last_overflow) {
       stats.min_last_overflow = last_overflow;
@@ -3892,10 +4001,12 @@ CpuCache<Forwarder>::GetSizeClassCapacityStats(size_t size_class) const {
       stats.max_last_underflow = last_underflow;
       stats.max_last_underflow_cpu_id = cpu;
     }
-    stats.max_capacity_misses +=
-        resize_[cpu].per_class[size_class].GetIntervalMisses(
-            PerClassMissType::kMaxCapacityTotal,
-            PerClassMissType::kMaxCapacityResize);
+    if (capacity_pi_ == CapacityControlMode::kClassic) {
+      stats.max_capacity_misses +=
+          data->classic.misses[size_class].GetIntervalMisses(
+              PerClassMissType::kMaxCapacityTotal,
+              PerClassMissType::kMaxCapacityResize);
+    }
   }
   if (num_populated > 0) {
     stats.avg_capacity /= num_populated;
@@ -3945,7 +4056,8 @@ inline void CpuCache<Forwarder>::Print(Printer& out) const {
       out.printf(
           "%.3f (maximum desired), %6zu maximum allowed capacity, "
           "over-/underflows %8zu, ",
-          max_uncapped_capacity_desire_for_stats_[size_class],
+          max_uncapped_capacity_desire_for_stats_[size_class].load(
+              std::memory_order_relaxed),
           GetMaxCapacity(size_class), stats.overflows_underflows);
     } else {
       TC_ASSERT_EQ(capacity_pi_, CapacityControlMode::kClassic);
@@ -4047,8 +4159,10 @@ inline void CpuCache<Forwarder>::PrintInPbtxt(PbtxtRegion& region) const {
     entry.PrintDouble("avg_capacity", stats.avg_capacity);
     entry.PrintI64("max_capacity", stats.max_capacity);
     if (capacity_pi_ == CapacityControlMode::kPI) {
-      entry.PrintDouble("max_uncapped_capacity_desire",
-                        max_uncapped_capacity_desire_for_stats_[size_class]);
+      entry.PrintDouble(
+          "max_uncapped_capacity_desire",
+          max_uncapped_capacity_desire_for_stats_[size_class].load(
+              std::memory_order_relaxed));
     }
     entry.PrintI64("max_allowed_capacity", GetMaxCapacity(size_class));
 
@@ -4104,13 +4218,8 @@ inline uint8_t CpuCache<Forwarder>::PartitionShift() const {
 }
 
 template <class Forwarder>
-inline void CpuCache<Forwarder>::PerClassResizeInfo::Init() {
-  state_.store(0, std::memory_order_relaxed);
-}
-
-template <class Forwarder>
-inline bool CpuCache<Forwarder>::PerClassResizeInfo::Update(
-    bool overflow, bool grow, uint32_t* successive) {
+inline bool CpuCache<Forwarder>::PerClassState::Update(bool overflow, bool grow,
+                                                       uint32_t* successive) {
   int32_t raw = state_.load(std::memory_order_relaxed);
   State state;
   memcpy(&state, &raw, sizeof(state));
@@ -4128,7 +4237,7 @@ inline bool CpuCache<Forwarder>::PerClassResizeInfo::Update(
 }
 
 template <class Forwarder>
-inline uint32_t CpuCache<Forwarder>::PerClassResizeInfo::Tick() {
+inline uint32_t CpuCache<Forwarder>::PerClassState::Tick() {
   int32_t raw = state_.load(std::memory_order_relaxed);
   State state;
   memcpy(&state, &raw, sizeof(state));
@@ -4139,64 +4248,96 @@ inline uint32_t CpuCache<Forwarder>::PerClassResizeInfo::Tick() {
 }
 
 template <class Forwarder>
-inline void CpuCache<Forwarder>::PerClassResizeInfo::RecordMiss(
+inline void CpuCache<Forwarder>::ClassicPerClassMissCounts::RecordMiss(
     PerClassMissType type) {
-  auto& c = misses_[type];
+  TC_ASSERT_LT(type, PerClassMissType::kNumTypes);
+  auto& c = misses[static_cast<size_t>(type)];
   c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
 template <class Forwarder>
-inline size_t CpuCache<Forwarder>::PerClassResizeInfo::GetTotalMisses(
-    PerClassMissType type) {
-  return misses_[type].load(std::memory_order_relaxed);
+inline size_t CpuCache<Forwarder>::ClassicPerClassMissCounts::GetTotalMisses(
+    PerClassMissType type) const {
+  TC_ASSERT_LT(type, PerClassMissType::kNumTypes);
+  return misses[static_cast<size_t>(type)].load(std::memory_order_relaxed);
 }
 
 template <class Forwarder>
 inline size_t
-CpuCache<Forwarder>::PerClassResizeInfo::GetAndUpdateIntervalMisses(
+CpuCache<Forwarder>::ClassicPerClassMissCounts::GetAndUpdateIntervalMisses(
     PerClassMissType total_type, PerClassMissType interval_type) {
   TC_ASSERT_LT(total_type, PerClassMissType::kNumTypes);
   TC_ASSERT_LT(interval_type, PerClassMissType::kNumTypes);
 
   const size_t total_misses =
-      misses_[total_type].load(std::memory_order_relaxed);
+      misses[static_cast<size_t>(total_type)].load(std::memory_order_relaxed);
   const size_t interval_misses =
-      misses_[interval_type].load(std::memory_order_relaxed);
-  misses_[interval_type].store(total_misses, std::memory_order_relaxed);
+      misses[static_cast<size_t>(interval_type)].load(
+          std::memory_order_relaxed);
+  misses[static_cast<size_t>(interval_type)].store(total_misses,
+                                                   std::memory_order_relaxed);
   // In case of a size_t overflow, we wrap around to 0.
   return total_misses > interval_misses ? total_misses - interval_misses : 0;
 }
 
 template <class Forwarder>
-inline size_t CpuCache<Forwarder>::PerClassResizeInfo::GetIntervalMisses(
-    PerClassMissType total_type, PerClassMissType interval_type) {
+inline size_t CpuCache<Forwarder>::ClassicPerClassMissCounts::GetIntervalMisses(
+    PerClassMissType total_type, PerClassMissType interval_type) const {
   TC_ASSERT_LT(total_type, PerClassMissType::kNumTypes);
   TC_ASSERT_LT(interval_type, PerClassMissType::kNumTypes);
 
   const size_t total_misses =
-      misses_[total_type].load(std::memory_order_relaxed);
+      misses[static_cast<size_t>(total_type)].load(std::memory_order_relaxed);
   const size_t interval_misses =
-      misses_[interval_type].load(std::memory_order_relaxed);
+      misses[static_cast<size_t>(interval_type)].load(
+          std::memory_order_relaxed);
   // In case of a size_t overflow, we wrap around to 0.
   return total_misses > interval_misses ? total_misses - interval_misses : 0;
 }
 
 template <class Forwarder>
-void CpuCache<Forwarder>::PerClassResizeInfo::UpdateIntervalMisses(
+void CpuCache<Forwarder>::ClassicPerClassMissCounts::UpdateIntervalMisses(
     PerClassMissType total_type, PerClassMissType interval_type) {
+  TC_ASSERT_LT(interval_type, PerClassMissType::kNumTypes);
   const size_t total_misses = GetTotalMisses(total_type);
   // Takes a snapshot of misses at the end of this interval so that we can
   // calculate the misses that occurred in the next interval.
   //
   // Interval updates occur on a single thread so relaxed stores to interval
   // miss stats are safe.
-  misses_[interval_type].store(total_misses, std::memory_order_relaxed);
+  misses[static_cast<size_t>(interval_type)].store(total_misses,
+                                                   std::memory_order_relaxed);
 }
 
 template <class Forwarder>
-void CpuCache<Forwarder>::PerClassResizeInfo::UpdateIntervalMisses(
-    PerClassMissType interval_type, size_t interval_misses) {
-  misses_[interval_type].fetch_add(interval_misses, std::memory_order_relaxed);
+inline void CpuCache<Forwarder>::PIPerClassMissCounts::RecordOverflow() {
+  total.store(total.load(std::memory_order_relaxed) + 1,
+              std::memory_order_relaxed);
+}
+
+template <class Forwarder>
+inline size_t CpuCache<Forwarder>::PIPerClassMissCounts::GetIntervalOverflows()
+    const {
+  const size_t total_misses = total.load(std::memory_order_relaxed);
+  const size_t interval_misses = resize.load(std::memory_order_relaxed);
+  // In case of a size_t overflow, we wrap around to 0.
+  return total_misses > interval_misses ? total_misses - interval_misses : 0;
+}
+
+template <class Forwarder>
+inline size_t
+CpuCache<Forwarder>::PIPerClassMissCounts::GetAndUpdateIntervalOverflows() {
+  const size_t total_misses = total.load(std::memory_order_relaxed);
+  const size_t interval_misses = resize.load(std::memory_order_relaxed);
+  resize.store(total_misses, std::memory_order_relaxed);
+  // In case of a size_t overflow, we wrap around to 0.
+  return total_misses > interval_misses ? total_misses - interval_misses : 0;
+}
+
+template <class Forwarder>
+inline void CpuCache<Forwarder>::PIPerClassMissCounts::UpdateIntervalOverflows(
+    size_t interval_misses) {
+  resize.fetch_add(interval_misses, std::memory_order_relaxed);
 }
 
 template <typename State>

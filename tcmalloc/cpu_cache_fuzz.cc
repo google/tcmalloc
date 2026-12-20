@@ -195,8 +195,9 @@ class FuzzForwarder : public TestStaticForwarder {
     size_t size;
   };
 
-  // resize_, the initial slab, and every (shift, resize copy) pair.
-  static constexpr size_t kMaxMappings = 2 + kTotalPossibleSlabs + 16;
+  // resize_, the initial slab, every (shift, resize copy) pair, and one
+  // lazily-allocated PerCpuResizeData per fuzzed CPU.
+  static constexpr size_t kMaxMappings = 2 + kTotalPossibleSlabs + 32;
 
   static void Track(void* ptr, size_t size) {
     if (ptr == MAP_FAILED) return;

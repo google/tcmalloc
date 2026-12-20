@@ -241,6 +241,10 @@ TEST(CpuCacheTest, DrainShardedFromUnregisteredThread) {
 TEST(CpuCacheTest, ResizeInfoNoFalseSharing) {
   const size_t resize_info_size = CpuCachePeer::ResizeInfoSize<CpuCache>();
   EXPECT_EQ(resize_info_size % ABSL_CACHELINE_SIZE, 0) << resize_info_size;
+  EXPECT_EQ(resize_info_size, 128);
+  const size_t resize_data_size =
+      CpuCachePeer::PerCpuResizeDataSize<CpuCache>();
+  EXPECT_EQ(resize_data_size % ABSL_CACHELINE_SIZE, 0) << resize_data_size;
 }
 
 TEST(CpuCacheTest, Metadata) {
@@ -3058,6 +3062,195 @@ TEST(CpuCacheTest, PartitionShift) {
 
   forwarder.active_partitions_ = 4;
   EXPECT_EQ(CpuCachePeer::PartitionShift(cache), 2);
+}
+
+void ExerciseStatsReporting(CpuCache& cache, int num_cpus) {
+  std::string out(128 << 10, '\0');
+  {
+    Printer p(out.data(), out.size());
+    cache.Print(p);
+    EXPECT_GT(p.SpaceRequired(), 0);
+  }
+  {
+    Printer p(out.data(), out.size());
+    PbtxtRegion r(p, kTop);
+    cache.PrintInPbtxt(r);
+    EXPECT_GT(p.SpaceRequired(), 0);
+  }
+  for (int cpu = 0; cpu < num_cpus; ++cpu) {
+    benchmark::DoNotOptimize(cache.GetTotalCacheMissStats(cpu));
+    benchmark::DoNotOptimize(cache.GetIntervalSizeClassMisses(
+        cpu, /*size_class=*/1, PerClassMissType::kCapacityTotal,
+        PerClassMissType::kCapacityResize));
+    benchmark::DoNotOptimize(cache.GetIntervalSizeClassMisses(
+        cpu, /*size_class=*/1, PerClassMissType::kMaxCapacityTotal,
+        PerClassMissType::kMaxCapacityResize));
+  }
+  for (size_t sc = 1; sc < kNumClasses; ++sc) {
+    const auto stats = cache.GetSizeClassCapacityStats(sc);
+    EXPECT_GE(stats.max_capacity, stats.avg_capacity);
+    EXPECT_GE(stats.avg_capacity, stats.min_capacity);
+  }
+}
+
+void ExerciseMaintenanceOps(CpuCache& cache, CapacityControlMode mode) {
+  cache.TryDrainingCaches();
+  if (mode == CapacityControlMode::kPI) {
+    std::array<float, kNumClasses> max_uncapped_desire{};
+    cache.ResizeSizeClassesPI(max_uncapped_desire);
+    cache.ResizeSizeClassMaxCapacitiesPI(max_uncapped_desire,
+                                         /*can_resize_slab=*/false);
+  } else {
+    cache.ShuffleCpuCaches();
+    cache.ResizeSizeClassesClassic();
+    cache.ResizeSizeClassMaxCapacitiesClassic();
+    cache.ResizeSlabIfNeeded();
+  }
+}
+
+TEST(CpuCacheTest, LazyPerCpuResizeDataLifecycle) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+
+  const int num_cpus = NumCPUs();
+  for (CapacityControlMode mode :
+       {CapacityControlMode::kClassic, CapacityControlMode::kPI}) {
+    SCOPED_TRACE(mode == CapacityControlMode::kPI ? "PI" : "Classic");
+    CpuCache cache;
+    cache.Init();
+    cache.forwarder().capacity_pi_ = mode;
+    cache.Activate();
+
+    // No PerCpuResizeData is allocated until a CPU is populated.
+    for (int cpu = 0; cpu < num_cpus; ++cpu) {
+      EXPECT_FALSE(cache.HasPopulated(cpu));
+      EXPECT_FALSE(CpuCachePeer::HasResizeData(cache, cpu));
+    }
+
+    // All maintenance, limit, and reporting paths must tolerate 0 populated
+    // CPUs without allocating PerCpuResizeData.
+    if (mode == CapacityControlMode::kClassic) {
+      cache.SetCacheLimit(kMaxCpuCacheSize / 2);
+      cache.SetCacheLimit(kMaxCpuCacheSize);
+    }
+    ExerciseMaintenanceOps(cache, mode);
+    ExerciseStatsReporting(cache, num_cpus);
+    for (int cpu = 0; cpu < num_cpus; ++cpu) {
+      EXPECT_FALSE(CpuCachePeer::HasResizeData(cache, cpu));
+    }
+
+    // Populate only CPU 0 and induce both underflows and overflows.
+    constexpr int kPopulatedCpu = 0;
+    constexpr size_t kSizeClass = 1;
+    const size_t batch = cache.forwarder().num_objects_to_move(kSizeClass);
+    {
+      ScopedFakeCpuId fake_cpu_id(kPopulatedCpu);
+      std::vector<void*> ptrs;
+      ptrs.reserve(batch * 4);
+      for (size_t i = 0; i < batch * 4; ++i) {
+        void* p = cache.Allocate(kSizeClass);
+        ASSERT_NE(p, nullptr);
+        ptrs.push_back(p);
+      }
+      for (void* p : ptrs) {
+        cache.Deallocate(p, kSizeClass);
+      }
+    }
+
+    EXPECT_TRUE(cache.HasPopulated(kPopulatedCpu));
+    EXPECT_TRUE(CpuCachePeer::HasResizeData(cache, kPopulatedCpu));
+    for (int cpu = 1; cpu < num_cpus; ++cpu) {
+      EXPECT_FALSE(cache.HasPopulated(cpu));
+      EXPECT_FALSE(CpuCachePeer::HasResizeData(cache, cpu));
+    }
+
+    const auto misses_before_reclaim =
+        cache.GetTotalCacheMissStats(kPopulatedCpu);
+    EXPECT_GT(misses_before_reclaim.underflows, 0);
+    EXPECT_GT(misses_before_reclaim.overflows, 0);
+
+    // Exercise maintenance and reporting with a subset of CPUs populated.
+    ExerciseMaintenanceOps(cache, mode);
+    ExerciseStatsReporting(cache, num_cpus);
+    for (int cpu = 1; cpu < num_cpus; ++cpu) {
+      EXPECT_FALSE(CpuCachePeer::HasResizeData(cache, cpu));
+    }
+
+    // Unpopulate CPU 0 and verify cumulative miss stats survive unpopulate.
+    CpuCachePeer::Reclaim(cache, kPopulatedCpu);
+    EXPECT_FALSE(cache.HasPopulated(kPopulatedCpu));
+    EXPECT_GE(cache.GetNumDrains(kPopulatedCpu), 1);
+    EXPECT_GE(cache.GetNumUnpopulates(kPopulatedCpu), 1);
+    const auto misses_after_reclaim =
+        cache.GetTotalCacheMissStats(kPopulatedCpu);
+    EXPECT_EQ(misses_after_reclaim.underflows,
+              misses_before_reclaim.underflows);
+    EXPECT_EQ(misses_after_reclaim.overflows, misses_before_reclaim.overflows);
+
+    // Repopulate CPU 0 and verify continued operation and reporting.
+    {
+      ScopedFakeCpuId fake_cpu_id(kPopulatedCpu);
+      void* p = cache.Allocate(kSizeClass);
+      ASSERT_NE(p, nullptr);
+      cache.Deallocate(p, kSizeClass);
+    }
+    EXPECT_TRUE(cache.HasPopulated(kPopulatedCpu));
+    EXPECT_TRUE(CpuCachePeer::HasResizeData(cache, kPopulatedCpu));
+    EXPECT_GT(cache.GetTotalCacheMissStats(kPopulatedCpu).underflows,
+              misses_after_reclaim.underflows);
+    ExerciseStatsReporting(cache, num_cpus);
+  }
+}
+
+TEST(CpuCacheTest, StressLazyResizeDataPopulateUnpopulate) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+
+  const int num_cpus = NumCPUs();
+  for (CapacityControlMode mode :
+       {CapacityControlMode::kClassic, CapacityControlMode::kPI}) {
+    SCOPED_TRACE(mode == CapacityControlMode::kPI ? "PI" : "Classic");
+    CpuCache cache;
+    cache.Init();
+    cache.forwarder().capacity_pi_ = mode;
+    cache.Activate();
+
+    std::atomic<bool> stop(false);
+    const int n_threads = NumStressThreads();
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads);
+    for (int t = 0; t < n_threads; ++t) {
+      workers.emplace_back(StressThread, std::ref(cache), t, std::ref(stop));
+    }
+
+    std::thread background([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        ExerciseMaintenanceOps(cache, mode);
+        cache.TryDrainingCaches();
+        CpuCachePeer::ReleaseDrainedSlabMetadata(cache);
+        if (mode == CapacityControlMode::kClassic) {
+          cache.SetCacheLimit(kMaxCpuCacheSize / 2);
+          cache.SetCacheLimit(kMaxCpuCacheSize);
+        }
+      }
+    });
+
+    std::thread stats_reader([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        ExerciseStatsReporting(cache, num_cpus);
+      }
+    });
+
+    absl::SleepFor(absl::Milliseconds(150));
+    stop.store(true, std::memory_order_release);
+    stats_reader.join();
+    background.join();
+    for (auto& w : workers) {
+      w.join();
+    }
+  }
 }
 
 }  // namespace
