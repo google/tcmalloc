@@ -149,6 +149,9 @@ TCMalloc_Internal_GetHugeRegionAdaptiveReleaseEnabled();
 ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_SetHugeRegionAdaptiveReleaseEnabled(
     bool v);
 [[nodiscard]] ABSL_ATTRIBUTE_WEAK bool
+TCMalloc_Internal_GetHugeRegionDemandRelease();
+ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_SetHugeRegionDemandRelease(bool v);
+[[nodiscard]] ABSL_ATTRIBUTE_WEAK bool
 TCMalloc_Internal_GetReleaseMaxFillerPages();
 ABSL_ATTRIBUTE_WEAK void TCMalloc_Internal_SetReleaseMaxFillerPages(bool v);
 [[nodiscard]] ABSL_ATTRIBUTE_WEAK size_t

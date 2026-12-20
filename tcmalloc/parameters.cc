@@ -199,6 +199,12 @@ void Parameters::InitializeFromExperiments() {
   }
 
   if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_HUGE_REGION_DEMAND_RELEASE)) {
+    huge_region_demand_release_.store(HugeRegionDemandRelease::kEnabled,
+                                      std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
           Experiment::
               TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K)) {
     min_free_bytes_to_break_dense_hugepage_.store(128 * 1024,
@@ -431,6 +437,8 @@ ABSL_CONST_INIT std::atomic<SubreleaseOrderByAllocationTime>
 ABSL_CONST_INIT std::atomic<RoundEnormousAllocsToHugepage>
     Parameters::round_enormous_allocs_to_hugepage_(
         RoundEnormousAllocsToHugepage::kDisabled);
+ABSL_CONST_INIT std::atomic<HugeRegionDemandRelease>
+    Parameters::huge_region_demand_release_(HugeRegionDemandRelease::kDisabled);
 ABSL_CONST_INIT std::atomic<MadviseRegionsNoHugepage>
     Parameters::madvise_cold_regions_nohugepage_(
         MadviseRegionsNoHugepage::kDisabled);
@@ -871,6 +879,20 @@ void TCMalloc_Internal_SetHugeRegionAdaptiveReleaseEnabled(bool v) {
   Parameters::huge_region_adaptive_release_.store(
       v ? HugeRegionAdaptiveRelease::kEnabled
         : HugeRegionAdaptiveRelease::kDisabled,
+      std::memory_order_relaxed);
+}
+
+bool TCMalloc_Internal_GetHugeRegionDemandRelease() {
+  tc_globals.InitIfNecessary();
+  return Parameters::huge_region_demand_release() ==
+         tcmalloc::tcmalloc_internal::HugeRegionDemandRelease::kEnabled;
+}
+
+void TCMalloc_Internal_SetHugeRegionDemandRelease(bool v) {
+  tc_globals.InitIfNecessary();
+  Parameters::huge_region_demand_release_.store(
+      v ? tcmalloc::tcmalloc_internal::HugeRegionDemandRelease::kEnabled
+        : tcmalloc::tcmalloc_internal::HugeRegionDemandRelease::kDisabled,
       std::memory_order_relaxed);
 }
 

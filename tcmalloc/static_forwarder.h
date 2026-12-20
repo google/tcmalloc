@@ -87,6 +87,7 @@ class StaticForwarder : private Parameters {
   using Parameters::fix_max_capacity_bug;
   using Parameters::hpaa_subrelease;
   using Parameters::huge_region_adaptive_release;
+  using Parameters::huge_region_demand_release;
   using Parameters::madvise_cold_regions_nohugepage;
   using Parameters::per_cpu_caches_dynamic_slab_enabled;
   using Parameters::per_cpu_caches_dynamic_slab_grow_threshold;

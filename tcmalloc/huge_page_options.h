@@ -183,6 +183,26 @@ enum class HugeRegionAdaptiveRelease : bool {
   kEnabled = true,
 };
 
+// Controls whether HugeRegionSet::ReleasePages computes its release target from
+// recent time-windowed usage demand (matching HugePageFiller's short/long
+// demand window) rather than the single-cycle lowater_free_backed_ watermark.
+enum class HugeRegionDemandRelease : bool {
+  kDisabled = false,
+  kEnabled = true,
+};
+
+template <typename Sink>
+inline void AbslStringify(Sink& sink, HugeRegionDemandRelease v) {
+  switch (v) {
+    case HugeRegionDemandRelease::kDisabled:
+      sink.Append("false");
+      return;
+    case HugeRegionDemandRelease::kEnabled:
+      sink.Append("true");
+      return;
+  }
+}
+
 enum class ReobserveHugepageBacked : bool {
   kDisabled = false,
   kEnabled = true,

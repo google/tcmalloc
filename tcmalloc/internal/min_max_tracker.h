@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <cmath>
 
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
@@ -49,8 +50,26 @@ class MinMaxTracker {
   // granularity is kEpochLength (rounded up).
   [[nodiscard]] T MaxOverTime(absl::Duration t) const;
   [[nodiscard]] T MinOverTime(absl::Duration t) const;
+  // Returns the maximum intra-window (max - min) fluctuation over `t`.
+  // When `bucket_length > kEpochLength`, fine epochs are aggregated into fixed
+  // coarse windows of `bucket_length` (rounded up to a multiple of
+  // kEpochLength).
+  [[nodiscard]] T MaxDiffOverTime(
+      absl::Duration t,
+      absl::Duration bucket_length = absl::ZeroDuration()) const;
+  // Returns the maximum per-window minimum over `t`.
+  // When `bucket_length > kEpochLength`, fine epochs are aggregated into fixed
+  // coarse windows of `bucket_length` (rounded up to a multiple of
+  // kEpochLength).
+  [[nodiscard]] T MaxMinOverTime(
+      absl::Duration t,
+      absl::Duration bucket_length = absl::ZeroDuration()) const;
 
  private:
+  template <typename F>
+  void IterCoarseBackwards(absl::Duration t, absl::Duration bucket_length,
+                           F f) const;
+
   const absl::Duration kEpochLength;
 
   static constexpr T kMaxVal = T::max();
@@ -103,6 +122,108 @@ T MinMaxTracker<T, kSlots>::MinOverTime(absl::Duration t) const {
                                 const Extrema& e) { m = std::min(m, e.min); },
                             t);
   if (m == kMaxVal) m = T::min();
+  return m;
+}
+
+template <typename T, size_t kSlots>
+template <typename F>
+void MinMaxTracker<T, kSlots>::IterCoarseBackwards(absl::Duration t,
+                                                   absl::Duration bucket_length,
+                                                   F f) const {
+  if (t <= absl::ZeroDuration()) return;
+  const size_t last_epoch = timeseries_.last_epoch();
+  size_t epochs_per_bucket = 1;
+  if (bucket_length > kEpochLength) {
+    if (bucket_length == absl::InfiniteDuration()) {
+      epochs_per_bucket = 0;  // Single bucket covering the entire window.
+    } else {
+      const double raw_bucket =
+          std::ceil(absl::FDivDuration(bucket_length, kEpochLength));
+      if (raw_bucket >= static_cast<double>(last_epoch) + 1.0) {
+        epochs_per_bucket = 0;
+      } else {
+        epochs_per_bucket = static_cast<size_t>(raw_bucket);
+      }
+    }
+  }
+  if (epochs_per_bucket == 1) {
+    timeseries_.IterBackwards(
+        [&](size_t offset, size_t epoch_delta, const Extrema& e) {
+          if (!e.empty()) {
+            f(e);
+          }
+        },
+        t);
+    return;
+  }
+
+  // Round lookback up to complete the oldest touched coarse bucket so a
+  // partially-sampled tail bucket cannot produce a spurious min/max.
+  absl::Duration query_duration = absl::InfiniteDuration();
+  if (epochs_per_bucket > 1 && t != absl::InfiniteDuration()) {
+    const double raw_epochs = std::ceil(absl::FDivDuration(t, kEpochLength));
+    if (raw_epochs < static_cast<double>(last_epoch) + 1.0) {
+      const size_t epochs_to_traverse =
+          std::max<size_t>(1, static_cast<size_t>(raw_epochs));
+      const size_t earliest_epoch = last_epoch - (epochs_to_traverse - 1);
+      const size_t min_bucket_start =
+          (earliest_epoch / epochs_per_bucket) * epochs_per_bucket;
+      const size_t expanded_epochs = last_epoch - min_bucket_start + 1;
+      query_duration = static_cast<int64_t>(expanded_epochs) * kEpochLength;
+    }
+  }
+
+  size_t age_epochs = 0;
+  bool has_bucket = false;
+  size_t current_bucket = 0;
+  Extrema bucket = Extrema::Nil();
+
+  timeseries_.IterBackwards(
+      [&](size_t offset, size_t epoch_delta, const Extrema& e) {
+        const size_t abs_epoch =
+            last_epoch >= age_epochs ? last_epoch - age_epochs : 0;
+        age_epochs += epoch_delta;
+        if (e.empty()) {
+          return;
+        }
+        const size_t bucket_id =
+            epochs_per_bucket == 0 ? 0 : abs_epoch / epochs_per_bucket;
+        if (!has_bucket) {
+          has_bucket = true;
+          current_bucket = bucket_id;
+          bucket = e;
+        } else if (bucket_id == current_bucket) {
+          bucket.min = std::min(bucket.min, e.min);
+          bucket.max = std::max(bucket.max, e.max);
+        } else {
+          f(bucket);
+          current_bucket = bucket_id;
+          bucket = e;
+        }
+      },
+      query_duration);
+  if (has_bucket) {
+    f(bucket);
+  }
+}
+
+template <typename T, size_t kSlots>
+T MinMaxTracker<T, kSlots>::MaxDiffOverTime(
+    absl::Duration t, absl::Duration bucket_length) const {
+  T m = T::min();
+  IterCoarseBackwards(t, bucket_length, [&](const Extrema& bucket) {
+    m = std::max(m, bucket.max - bucket.min);
+  });
+  return m;
+}
+
+template <typename T, size_t kSlots>
+T MinMaxTracker<T, kSlots>::MaxMinOverTime(absl::Duration t,
+                                           absl::Duration bucket_length) const {
+  T m = T::min();
+  IterCoarseBackwards(t, bucket_length, [&](const Extrema& bucket) {
+    m = std::max(m, bucket.min);
+  });
   return m;
 }
 

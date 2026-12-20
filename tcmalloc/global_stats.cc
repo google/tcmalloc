@@ -630,6 +630,11 @@ void DumpStats(Printer& out, int level) {
                Parameters::release_pages_from_huge_region() ? 1 : 0);
     out.printf("PARAMETER tcmalloc_huge_region_adaptive_release %v\n",
                Parameters::huge_region_adaptive_release());
+    out.printf("PARAMETER tcmalloc_huge_region_demand_release %d\n",
+               Parameters::huge_region_demand_release() ==
+                       HugeRegionDemandRelease::kEnabled
+                   ? 1
+                   : 0);
     out.printf("PARAMETER madvise_cold_regions_nohugepage %d\n",
                Parameters::madvise_cold_regions_nohugepage() ==
                        MadviseRegionsNoHugepage::kEnabled
@@ -945,6 +950,9 @@ void DumpStatsInPbtxt(Printer& out, int level) {
   region.PrintBool("tcmalloc_huge_region_adaptive_release",
                    Parameters::huge_region_adaptive_release() ==
                        HugeRegionAdaptiveRelease::kEnabled);
+  region.PrintBool("tcmalloc_huge_region_demand_release",
+                   Parameters::huge_region_demand_release() ==
+                       HugeRegionDemandRelease::kEnabled);
   region.PrintBool("madvise_cold_regions_nohugepage",
                    Parameters::madvise_cold_regions_nohugepage() ==
                        MadviseRegionsNoHugepage::kEnabled);

@@ -977,6 +977,19 @@ inline Length HugePageAwareAllocator<Forwarder>::ReleaseAtLeastNPages(
   Length released =
       cache_.ReleaseCachedPages(HLFromPages(num_pages)).in_pages();
 
+  const absl::Duration short_interval =
+      IsSampledOrColdMemory(tag_)
+          ? forwarder_.filler_skip_subrelease_cold_short_interval()
+          : forwarder_.filler_skip_subrelease_short_interval();
+  const absl::Duration long_interval =
+      IsSampledOrColdMemory(tag_)
+          ? forwarder_.filler_skip_subrelease_cold_long_interval()
+          : forwarder_.filler_skip_subrelease_long_interval();
+  const SkipSubreleaseIntervals skip_subrelease_intervals{
+      .short_interval = short_interval,
+      .long_interval = long_interval,
+  };
+
   // Release all backed-but-free hugepages from HugeRegion.
   // TODO(b/199203282): We release all the free hugepages from HugeRegions when
   // the experiment is enabled. We can also explore releasing only a desired
@@ -984,9 +997,10 @@ inline Length HugePageAwareAllocator<Forwarder>::ReleaseAtLeastNPages(
   if (regions_.UseHugeRegionMoreOften()) {
     Length from_huge_region =
         num_pages > released ? num_pages - released : Length(0);
-    released += regions_.ReleasePages(from_huge_region,
-                                      forwarder_.huge_region_adaptive_release(),
-                                      /*hit_limit=*/false);
+    released += regions_.ReleasePages(
+        from_huge_region, forwarder_.huge_region_adaptive_release(),
+        /*hit_limit=*/false, forwarder_.huge_region_demand_release(),
+        skip_subrelease_intervals);
   }
 
   // This is our long term plan but in current state will lead to insufficient
@@ -999,18 +1013,8 @@ inline Length HugePageAwareAllocator<Forwarder>::ReleaseAtLeastNPages(
          static_cast<size_t>(forwarder_.background_release_rate()) > 0);
     if (released < num_pages || release_max) {
       Length desired = release_max ? Length::max() : num_pages - released;
-      const absl::Duration short_interval =
-          IsSampledOrColdMemory(tag_)
-              ? forwarder_.filler_skip_subrelease_cold_short_interval()
-              : forwarder_.filler_skip_subrelease_short_interval();
-      const absl::Duration long_interval =
-          IsSampledOrColdMemory(tag_)
-              ? forwarder_.filler_skip_subrelease_cold_long_interval()
-              : forwarder_.filler_skip_subrelease_long_interval();
       released += filler_.ReleasePages(
-          desired,
-          SkipSubreleaseIntervals{.short_interval = short_interval,
-                                  .long_interval = long_interval},
+          desired, skip_subrelease_intervals,
           forwarder_.release_partial_alloc_pages(),
           /*hit_limit=*/false, min_free_pages_to_break(/*hit_limit=*/false),
           forwarder_.subrelease_order_by_allocation_time());
@@ -1220,9 +1224,10 @@ HugePageAwareAllocator<Forwarder>::ReleaseAtLeastNPagesBreakingHugepages(
 
   // We try to release as many free hugepages from HugeRegion as possible.
   Length from_huge_region = n > released ? n - released : Length(0);
-  released += regions_.ReleasePages(from_huge_region,
-                                    forwarder_.huge_region_adaptive_release(),
-                                    /*hit_limit=*/true);
+  released += regions_.ReleasePages(
+      from_huge_region, forwarder_.huge_region_adaptive_release(),
+      /*hit_limit=*/true, forwarder_.huge_region_demand_release(),
+      SkipSubreleaseIntervals{});
 
   if (released >= n) {
     info_.RecordRelease(n, released, reason);
