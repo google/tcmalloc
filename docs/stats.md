@@ -956,6 +956,7 @@ PARAMETER tcmalloc_collapse_released_hugepages 0
 PARAMETER tcmalloc_filler_prefer_released_over_donated 0
 PARAMETER tcmalloc_subrelease_order_by_allocation_time 0
 PARAMETER tcmalloc_round_enormous_allocs_to_hugepage 0
+PARAMETER tcmalloc_huge_region_partial_subrelease 0
 PARAMETER tcmalloc_madvise_sampled_allocations 1
 PARAMETER tcmalloc_use_wider_slabs 1
 PARAMETER heap_partitioning 0

@@ -977,16 +977,38 @@ inline Length HugePageAwareAllocator<Forwarder>::ReleaseAtLeastNPages(
   Length released =
       cache_.ReleaseCachedPages(HLFromPages(num_pages)).in_pages();
 
-  // Release all backed-but-free hugepages from HugeRegion.
+  // Release backed-but-free hugepages (and, when enabled, free-and-backed
+  // sub-ranges inside partially-allocated hugepages) from HugeRegion.
   // TODO(b/199203282): We release all the free hugepages from HugeRegions when
   // the experiment is enabled. We can also explore releasing only a desired
   // number of pages.
-  if (regions_.UseHugeRegionMoreOften()) {
-    Length from_huge_region =
-        num_pages > released ? num_pages - released : Length(0);
-    released += regions_.ReleasePages(from_huge_region,
-                                      forwarder_.huge_region_adaptive_release(),
-                                      /*hit_limit=*/false);
+  const HugeRegionPartialSubrelease partial_subrelease =
+      hpaa_subrelease() ? forwarder_.huge_region_partial_subrelease()
+                        : HugeRegionPartialSubrelease::kDisabled;
+  if (regions_.UseHugeRegionMoreOften() ||
+      partial_subrelease == HugeRegionPartialSubrelease::kEnabled ||
+      regions_.HasEmptyPartial()) {
+    const bool is_sampled_or_cold = IsSampledOrColdMemory(tag_);
+    const absl::Duration demand_window =
+        is_sampled_or_cold
+            ? std::max(forwarder_.filler_skip_subrelease_cold_short_interval(),
+                       forwarder_.filler_skip_subrelease_cold_long_interval())
+            : std::max(forwarder_.filler_skip_subrelease_short_interval(),
+                       forwarder_.filler_skip_subrelease_long_interval());
+    const Length from_huge_region =
+        is_sampled_or_cold &&
+                partial_subrelease == HugeRegionPartialSubrelease::kEnabled
+            ? Length::max()
+            : (num_pages > released ? num_pages - released : Length(0));
+    released += regions_.ReleasePages(
+        from_huge_region, forwarder_.huge_region_adaptive_release(),
+        /*hit_limit=*/false,
+        HugeRegionPartialSubreleaseOptions{
+            .mode = partial_subrelease,
+            .min_free_gap = HugeRegion::kDefaultPartialSubreleaseMinFreeGap,
+            .demand_window = demand_window,
+            .is_sampled_or_cold = is_sampled_or_cold,
+        });
   }
 
   // This is our long term plan but in current state will lead to insufficient
@@ -1218,11 +1240,17 @@ HugePageAwareAllocator<Forwarder>::ReleaseAtLeastNPagesBreakingHugepages(
 
   released += cache_.ReleaseCachedPages(HLFromPages(n)).in_pages();
 
-  // We try to release as many free hugepages from HugeRegion as possible.
+  // We try to release as many free pages from HugeRegion as possible.
   Length from_huge_region = n > released ? n - released : Length(0);
-  released += regions_.ReleasePages(from_huge_region,
-                                    forwarder_.huge_region_adaptive_release(),
-                                    /*hit_limit=*/true);
+  released += regions_.ReleasePages(
+      from_huge_region, forwarder_.huge_region_adaptive_release(),
+      /*hit_limit=*/true,
+      HugeRegionPartialSubreleaseOptions{
+          .mode = forwarder_.huge_region_partial_subrelease(),
+          .min_free_gap = Length(1),
+          .demand_window = absl::ZeroDuration(),
+          .is_sampled_or_cold = IsSampledOrColdMemory(tag_),
+      });
 
   if (released >= n) {
     info_.RecordRelease(n, released, reason);

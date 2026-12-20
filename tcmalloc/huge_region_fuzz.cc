@@ -116,6 +116,22 @@ struct Release {
   void Perform(State& state) const;
 };
 
+struct ReleasePartial {
+  uint32_t length;
+  uint32_t min_free_gap;
+  bool adaptive_release;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const ReleasePartial& r) {
+    absl::Format(
+        &sink,
+        "ReleasePartial{.length=%d, .min_free_gap=%d, .adaptive_release=%v}",
+        r.length, r.min_free_gap, r.adaptive_release);
+  }
+
+  void Perform(State& state) const;
+};
+
 struct Stats {
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const Stats&) {
@@ -189,8 +205,8 @@ struct PrintStats {
 };
 
 using Instruction =
-    std::variant<Allocate, Deallocate, Release, Stats, Toggle, SetUnbackSuccess,
-                 Reentrant, GatherStatsPbtxt, PrintStats>;
+    std::variant<Allocate, Deallocate, Release, ReleasePartial, Stats, Toggle,
+                 SetUnbackSuccess, Reentrant, GatherStatsPbtxt, PrintStats>;
 
 struct Reentrant {
   std::vector<Instruction> subprogram;
@@ -294,9 +310,11 @@ struct State {
     // Free-and-backed hugepages are entirely free.  A range being unbacked is
     // neither.
     ASSERT_LE(region.free_backed().in_pages(), region.free_pages());
-    // The per-hugepage backed bits agree with the backed count.
-    EXPECT_EQ(region.backed().in_pages() + region.unmapped_pages(),
-              HugeRegion::size().in_pages());
+    // The per-hugepage backed bits plus partial_released_pages agree with
+    // unmapped_pages.
+    EXPECT_EQ((region.size() - region.backed()).in_pages() +
+                  region.partial_released_pages(),
+              region.unmapped_pages());
     BackingStats stats = region.stats();
     EXPECT_EQ(stats.system_bytes, HugeRegion::size().in_bytes());
     EXPECT_EQ(stats.free_bytes, region.free_pages().in_bytes());
@@ -309,18 +327,20 @@ struct State {
     }
   }
 
-  // r is being unbacked.  It must consist of whole hugepages that the region
-  // reports as allocated, so that no one can allocate it, and no live
-  // allocation may overlap it.
+  // r is being unbacked.  Every page in r must report as allocated so that no
+  // one can allocate it, and no live allocation may overlap it.
   void CheckInFlight(Range r) {
-    ASSERT_EQ(r.p, HugePageContaining(r.p).first_page());
-    ASSERT_EQ(r.n.raw_num() % kPagesPerHugePage.raw_num(), 0);
-    for (Length offset; offset < r.n; offset += kPagesPerHugePage) {
+    PageId cur = r.p;
+    const PageId end = r.p + r.n;
+    while (cur < end) {
+      const HugePage hp = HugePageContaining(cur);
+      const PageId hp_end = std::min(end, (hp + NHugePages(1)).first_page());
       PageBitmap pages;
-      ASSERT_TRUE(region.GetPageAllocationStatus(
-          HugePageContaining(r.p + offset), pages));
-      ASSERT_EQ(pages.CountBits(0, kPagesPerHugePage.raw_num()),
-                kPagesPerHugePage.raw_num());
+      ASSERT_TRUE(region.GetPageAllocationStatus(hp, pages));
+      const size_t first_bit = (cur - hp.first_page()).raw_num();
+      const size_t count = (hp_end - cur).raw_num();
+      ASSERT_EQ(pages.CountBits(first_bit, count), count);
+      cur = hp_end;
     }
     for (const Range& a : allocs) {
       ASSERT_TRUE(a.p + a.n <= r.p || r.p + r.n <= a.p)
@@ -341,13 +361,34 @@ void Allocate::Perform(State& state) const {
   EXPECT_TRUE(state.region.contains(p + n - Length(1)));
   state.allocs.emplace_back(p, n);
   bool did_release = false;
-  const PageId first = HugePageContaining(p).first_page();
-  const PageId end =
-      (HugePageContaining(p + n - Length(1)) + NHugePages(1)).first_page();
-  for (PageId q = first; q != end; ++q) {
-    if (state.unback.released_.erase(q) > 0) {
-      did_release = true;
+  PageId cur = p;
+  const PageId end = p + n;
+  while (cur < end) {
+    const HugePage hp = HugePageContaining(cur);
+    const PageId hp_first = hp.first_page();
+    const PageId hp_next = (hp + NHugePages(1)).first_page();
+    const PageId seg_end = std::min(end, hp_next);
+
+    // Check whether the whole hugepage was unbacked prior to MaybeGet.
+    size_t released_in_hp = 0;
+    for (PageId q = hp_first; q != hp_next; ++q) {
+      if (state.unback.released_.contains(q)) {
+        ++released_in_hp;
+      }
     }
+    if (released_in_hp == kPagesPerHugePage.raw_num()) {
+      for (PageId q = hp_first; q != hp_next; ++q) {
+        state.unback.released_.erase(q);
+      }
+      did_release = true;
+    } else {
+      for (PageId q = cur; q != seg_end; ++q) {
+        if (state.unback.released_.erase(q) > 0) {
+          did_release = true;
+        }
+      }
+    }
+    cur = seg_end;
   }
   CHECK_EQ(did_release, from_released);
 }
@@ -382,6 +423,22 @@ void Release::Perform(State& state) const {
     TC_CHECK_GT(actual, NHugePages(0));
   }
   TC_CHECK_LE(actual, max_expected);
+}
+
+void ReleasePartial::Perform(State& state) const {
+  const Length len = Length(length % (1 << 18));
+  const Length gap = Length(std::max<size_t>(min_free_gap % (1 << 10), 1));
+  const auto res = state.region.ReleasePartial(
+      len, gap,
+      adaptive_release ? HugeRegionAdaptiveRelease::kEnabled
+                       : HugeRegionAdaptiveRelease::kDisabled,
+      [] {}, [](HugeLength, HugeLength) {});
+  if (!state.unback.unback_success_) {
+    TC_CHECK_EQ(res.pages_released, Length(0));
+    TC_CHECK_EQ(res.hugepages_unbacked, NHugePages(0));
+    return;
+  }
+  TC_CHECK_LE(res.pages_released, len);
 }
 
 void Stats::Perform(State& state) const {
@@ -441,6 +498,9 @@ auto GetFlatInstructionDomain() {
                     fuzztest::Arbitrary<Deallocate>()),
       fuzztest::Map([](Release r) -> Instruction { return Instruction{r}; },
                     fuzztest::Arbitrary<Release>()),
+      fuzztest::Map(
+          [](ReleasePartial r) -> Instruction { return Instruction{r}; },
+          fuzztest::Arbitrary<ReleasePartial>()),
       fuzztest::Map([](Stats s) -> Instruction { return Instruction{s}; },
                     fuzztest::Arbitrary<Stats>()),
       fuzztest::Map([](Toggle t) -> Instruction { return Instruction{t}; },
@@ -531,12 +591,18 @@ struct ReleasePages {
   uint32_t length;
   bool use_adaptive;
   bool hit_limit;
+  bool partial_subrelease = false;
+  uint32_t min_free_gap = 1;
+  bool is_sampled_or_cold = false;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const ReleasePages& r) {
     absl::Format(&sink,
-                 "ReleasePages{.length=%d, .use_adaptive=%v, .hit_limit=%v}",
-                 r.length, r.use_adaptive, r.hit_limit);
+                 "ReleasePages{.length=%d, .use_adaptive=%v, .hit_limit=%v, "
+                 ".partial_subrelease=%v, .min_free_gap=%d, "
+                 ".is_sampled_or_cold=%v}",
+                 r.length, r.use_adaptive, r.hit_limit, r.partial_subrelease,
+                 r.min_free_gap, r.is_sampled_or_cold);
   }
 
   void Perform(State& state) const;
@@ -587,6 +653,8 @@ struct State {
   // pre-decrements region->free_backed() for the contiguous run emptied by Put
   // before updating set.free_backed(), leaving no skew during Put's unback.
   bool in_release_pages = false;
+  bool in_partial_release_call = false;
+  HugeLength release_pages_before_free_backed = NHugePages(0);
   HugeLength released_in_sweep = NHugePages(0);
   // The set's low-water mark of free-but-backed hugepages, which bounds an
   // adaptive release: the minimum observed after each successful MaybeGet,
@@ -609,7 +677,8 @@ struct State {
       in_flight = r;
       CheckInvariants();
       in_flight.reset();
-      if (in_release_pages && unback.unback_success_) {
+      if (in_release_pages && !in_partial_release_call &&
+          unback.unback_success_) {
         released_in_sweep += HLFromPages(r.n);
       }
     };
@@ -654,8 +723,9 @@ struct State {
       ASSERT_LE(region->free_backed(), region->backed());
       ASSERT_LE(region->backed(), region->size());
       ASSERT_LE(region->free_backed().in_pages(), region->free_pages());
-      EXPECT_EQ(region->backed().in_pages() + region->unmapped_pages(),
-                HugeRegion::size().in_pages());
+      EXPECT_EQ((region->size() - region->backed()).in_pages() +
+                    region->partial_released_pages(),
+                region->unmapped_pages());
       EXPECT_EQ(region->used_pages() + region->free_pages() +
                     region->unmapped_pages(),
                 HugeRegion::size().in_pages());
@@ -675,14 +745,21 @@ struct State {
               (HugeRegion::size() * regions.size()).in_bytes());
     EXPECT_EQ(stats.free_bytes, free.in_bytes());
     EXPECT_EQ(stats.unmapped_bytes, unmapped.in_bytes());
-    // HugeRegionSet::ReleasePages subtracts what was unbacked only after the
-    // sweep returns, whereas each region pre-decrements its own free_backed()
-    // before calling unback.
-    HugeLength pending_set_release = released_in_sweep;
-    if (in_release_pages && in_flight.has_value()) {
-      pending_set_release += HLFromPages(in_flight->n);
+    // HugeRegionSet::ReleasePages subtracts whole hugepages unbacked in Phase 1
+    // only after the Phase 1 sweep returns, whereas each region pre-decrements
+    // its own free_backed() before calling unback.  Phase 2 partial unbacks
+    // leave free_backed() unskewed.
+    if (in_release_pages && in_partial_release_call) {
+      EXPECT_GE(set.free_backed(), free_backed);
+      EXPECT_LE(set.free_backed(),
+                free_backed + release_pages_before_free_backed);
+    } else {
+      HugeLength pending_set_release = released_in_sweep;
+      if (in_release_pages && in_flight.has_value()) {
+        pending_set_release += HLFromPages(in_flight->n);
+      }
+      EXPECT_EQ(set.free_backed(), free_backed + pending_set_release);
     }
-    EXPECT_EQ(set.free_backed(), free_backed + pending_set_release);
 
     Length live;
     for (const Range& alloc : allocs) {
@@ -705,17 +782,20 @@ struct State {
   }
 
   void CheckInFlight(Range r) {
-    ASSERT_EQ(r.p, HugePageContaining(r.p).first_page());
-    ASSERT_EQ(r.n.raw_num() % kPagesPerHugePage.raw_num(), 0);
     const size_t i = RegionIndex(r.p);
     ASSERT_LT(i, regions.size());
     EXPECT_TRUE(regions[i]->contains(r.p + r.n - Length(1)));
-    for (Length offset; offset < r.n; offset += kPagesPerHugePage) {
+    PageId cur = r.p;
+    const PageId end = r.p + r.n;
+    while (cur < end) {
+      const HugePage hp = HugePageContaining(cur);
+      const PageId hp_end = std::min(end, (hp + NHugePages(1)).first_page());
       PageBitmap pages;
-      ASSERT_TRUE(
-          set.GetPageAllocationStatus(HugePageContaining(r.p + offset), pages));
-      ASSERT_EQ(pages.CountBits(0, kPagesPerHugePage.raw_num()),
-                kPagesPerHugePage.raw_num());
+      ASSERT_TRUE(set.GetPageAllocationStatus(hp, pages));
+      const size_t first_bit = (cur - hp.first_page()).raw_num();
+      const size_t count = (hp_end - cur).raw_num();
+      ASSERT_EQ(pages.CountBits(first_bit, count), count);
+      cur = hp_end;
     }
     for (const Range& a : allocs) {
       ASSERT_TRUE(a.p + a.n <= r.p || r.p + r.n <= a.p)
@@ -790,7 +870,7 @@ void ReleasePages::Perform(State& state) const {
   const Length desired = Length(length % (1 << 20));
   const HugeLength before = state.set.free_backed();
   Length to_release;
-  if (hit_limit) {
+  if (hit_limit || (partial_subrelease && is_sampled_or_cold)) {
     to_release = desired;
   } else if (use_adaptive) {
     to_release = state.lowater.in_pages();
@@ -802,23 +882,38 @@ void ReleasePages::Perform(State& state) const {
   // out of free-but-backed hugepages.
   const Length cap = std::min(to_release, before.in_pages());
 
+  const bool may_partial = partial_subrelease || state.set.HasEmptyPartial();
   state.in_release_pages = true;
+  state.in_partial_release_call = may_partial;
+  state.release_pages_before_free_backed = before;
   state.released_in_sweep = NHugePages(0);
+  const Length gap = Length(std::max<size_t>(min_free_gap % (1 << 10), 1));
   const Length released = state.set.ReleasePages(
       desired,
       use_adaptive ? HugeRegionAdaptiveRelease::kEnabled
                    : HugeRegionAdaptiveRelease::kDisabled,
-      hit_limit);
+      hit_limit,
+      HugeRegionPartialSubreleaseOptions{
+          .mode = partial_subrelease ? HugeRegionPartialSubrelease::kEnabled
+                                     : HugeRegionPartialSubrelease::kDisabled,
+          .min_free_gap = gap,
+          .demand_window = absl::ZeroDuration(),
+          .is_sampled_or_cold = is_sampled_or_cold,
+      });
   state.in_release_pages = false;
+  state.in_partial_release_call = false;
+  state.release_pages_before_free_backed = NHugePages(0);
   state.released_in_sweep = NHugePages(0);
   if (!state.unback.unback_success_) {
     EXPECT_EQ(released, Length(0));
-  } else {
+  } else if (!may_partial) {
     EXPECT_GE(released, cap);
     EXPECT_LE(released, HLFromPages(cap).in_pages());
+    EXPECT_EQ(released % kPagesPerHugePage, Length(0));
+    EXPECT_EQ(state.set.free_backed(), before - HLFromPages(released));
+  } else {
+    EXPECT_GE(released, cap);
   }
-  EXPECT_EQ(released % kPagesPerHugePage, Length(0));
-  EXPECT_EQ(state.set.free_backed(), before - HLFromPages(released));
   state.lowater = state.set.free_backed();
 }
 

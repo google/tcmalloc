@@ -199,6 +199,12 @@ void Parameters::InitializeFromExperiments() {
   }
 
   if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_HUGE_REGION_PARTIAL_SUBRELEASE)) {
+    huge_region_partial_subrelease_.store(HugeRegionPartialSubrelease::kEnabled,
+                                          std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
           Experiment::
               TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K)) {
     min_free_bytes_to_break_dense_hugepage_.store(128 * 1024,
@@ -352,6 +358,9 @@ ABSL_CONST_INIT std::atomic<size_t> Parameters::event_trace_memory_limit_(
 ABSL_CONST_INIT std::atomic<HugeRegionAdaptiveRelease>
     Parameters::huge_region_adaptive_release_(
         HugeRegionAdaptiveRelease::kEnabled);
+ABSL_CONST_INIT std::atomic<HugeRegionPartialSubrelease>
+    Parameters::huge_region_partial_subrelease_(
+        HugeRegionPartialSubrelease::kDisabled);
 ABSL_CONST_INIT std::atomic<ReleaseStalePages> Parameters::release_stale_pages_(
     ReleaseStalePages::kEnabled);
 
@@ -1001,6 +1010,20 @@ void TCMalloc_Internal_SetRoundEnormousAllocsToHugepage(bool v) {
   Parameters::round_enormous_allocs_to_hugepage_.store(
       v ? tcmalloc::tcmalloc_internal::RoundEnormousAllocsToHugepage::kEnabled
         : tcmalloc::tcmalloc_internal::RoundEnormousAllocsToHugepage::kDisabled,
+      std::memory_order_relaxed);
+}
+
+bool TCMalloc_Internal_GetHugeRegionPartialSubrelease() {
+  tc_globals.InitIfNecessary();
+  return Parameters::huge_region_partial_subrelease() ==
+         tcmalloc::tcmalloc_internal::HugeRegionPartialSubrelease::kEnabled;
+}
+
+void TCMalloc_Internal_SetHugeRegionPartialSubrelease(bool v) {
+  tc_globals.InitIfNecessary();
+  Parameters::huge_region_partial_subrelease_.store(
+      v ? tcmalloc::tcmalloc_internal::HugeRegionPartialSubrelease::kEnabled
+        : tcmalloc::tcmalloc_internal::HugeRegionPartialSubrelease::kDisabled,
       std::memory_order_relaxed);
 }
 

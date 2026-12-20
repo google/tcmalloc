@@ -3592,6 +3592,164 @@ TEST_P(HugePageAwareAllocatorTest, RoundEnormousAllocsToHugepage) {
   EXPECT_EQ(donated_huge_pages(), NHugePages(0));
 }
 
+TEST_P(HugePageAwareAllocatorTest,
+       HugeRegionPartialSubreleaseRuntimeFlipAndPolicies) {
+  constexpr SpanAllocInfo kSpanInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  const Length span_len = kPagesPerHugePage + kPagesPerHugePage / 2;
+
+  auto regions_stats = [&]() {
+    PageHeapSpinLockHolder l;
+    return allocator_->RegionsStats();
+  };
+  auto active_regions = [&]() {
+    PageHeapSpinLockHolder l;
+    return allocator_->region().ActiveRegions();
+  };
+
+  // Start disabled; drive slack past 64 MiB so HugeRegion activates, then
+  // allocate staggered 1.5-HP spans inside HugeRegion.
+  allocator_->forwarder().huge_region_partial_subrelease.set(
+      HugeRegionPartialSubrelease::kDisabled);
+  allocator_->forwarder().hpaa_subrelease.set(true);
+  allocator_->forwarder().filler_skip_subrelease_short_interval.set(
+      absl::Seconds(10));
+  allocator_->forwarder().filler_skip_subrelease_long_interval.set(
+      absl::Minutes(2));
+
+  std::vector<AllocationState> priming;
+  while (active_regions() == 0) {
+    priming.push_back(New(span_len, kSpanInfo));
+  }
+  std::vector<AllocationState> region_allocs;
+  for (int i = 0; i < 16; ++i) {
+    region_allocs.push_back(New(span_len, kSpanInfo));
+  }
+  // Free every other region span so every hugepage is pinned by a neighbor.
+  for (size_t i = 1; i < region_allocs.size(); i += 2) {
+    Delete(region_allocs[i], /*objects_per_span=*/1);
+  }
+  // Disabled: drain any whole free-backed hugepages (and filler slack) via two
+  // ticks of background release so only partially-pinned free tails remain in
+  // HugeRegion.
+  (void)ReleasePages(Length::max(),
+                     PageReleaseReason::kProcessBackgroundActions);
+  (void)ReleasePages(Length::max(),
+                     PageReleaseReason::kProcessBackgroundActions);
+  const size_t free_before = regions_stats().free_bytes;
+  ASSERT_GT(free_before, 0);
+
+  // Still disabled: another background release cannot reclaim partial tails.
+  (void)ReleasePages(Length::max(),
+                     PageReleaseReason::kProcessBackgroundActions);
+  EXPECT_EQ(regions_stats().free_bytes, free_before);
+
+  // Flip enabled at runtime across live state. Within demand window, normal
+  // background release protects the peak and does not partially subrelease.
+  allocator_->forwarder().huge_region_partial_subrelease.set(
+      HugeRegionPartialSubrelease::kEnabled);
+  allocator_->forwarder().AdvanceClock(absl::Seconds(30));
+  (void)ReleasePages(Length::max(),
+                     PageReleaseReason::kProcessBackgroundActions);
+  EXPECT_EQ(regions_stats().free_bytes, free_before);
+
+  // Past the 2-minute demand window, background release reclaims the >= 512 KiB
+  // partial gaps inside HugeRegion.
+  allocator_->forwarder().AdvanceClock(absl::Minutes(3));
+  (void)ReleasePages(Length::max(),
+                     PageReleaseReason::kProcessBackgroundActions);
+  const size_t free_after_bg = regions_stats().free_bytes;
+  EXPECT_LT(free_after_bg, free_before);
+
+  // Flip back to disabled across live partially-released state, reallocate into
+  // the gaps, and free again to verify transition safety in both directions.
+  allocator_->forwarder().huge_region_partial_subrelease.set(
+      HugeRegionPartialSubrelease::kDisabled);
+  std::vector<AllocationState> reallocated;
+  for (int i = 0; i < 4; ++i) {
+    reallocated.push_back(New(span_len, kSpanInfo));
+  }
+  for (AllocationState s : reallocated) {
+    Delete(s, /*objects_per_span=*/1);
+  }
+  const size_t free_after_re_free = regions_stats().free_bytes;
+  EXPECT_GT(free_after_re_free, 0);
+
+  // Flip back to enabled and trigger hit_limit release: must reclaim all
+  // remaining free bytes in HugeRegion immediately regardless of demand window.
+  allocator_->forwarder().huge_region_partial_subrelease.set(
+      HugeRegionPartialSubrelease::kEnabled);
+  {
+    PageHeapSpinLockHolder l;
+    (void)allocator_->ReleaseAtLeastNPagesBreakingHugepages(
+        Length::max(), PageReleaseReason::kHardLimitExceeded);
+  }
+  EXPECT_EQ(regions_stats().free_bytes, 0);
+
+  // Clean up all remaining live allocations.
+  for (size_t i = 0; i < region_allocs.size(); i += 2) {
+    Delete(region_allocs[i], /*objects_per_span=*/1);
+  }
+  for (AllocationState s : priming) {
+    Delete(s, /*objects_per_span=*/1);
+  }
+}
+
+TEST(HugePageAwareAllocatorColdPartialRegionTest,
+     SampledOrColdReclaimsImmediately) {
+  FakeHugePageAwareAllocator cold_allocator(
+      {.tag = MemoryTag::kSampledOrCold,
+       .use_huge_region_more_often =
+           HugeRegionUsageOption::kUseForAllLargeAllocs});
+  cold_allocator.forwarder().huge_region_partial_subrelease.set(
+      HugeRegionPartialSubrelease::kEnabled);
+  constexpr SpanAllocInfo kSpanInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  const Length span_len = kPagesPerHugePage + kPagesPerHugePage / 2;
+
+  std::vector<AllocationState> priming;
+  auto active_regions = [&]() {
+    PageHeapSpinLockHolder l;
+    return cold_allocator.region().ActiveRegions();
+  };
+  while (active_regions() == 0) {
+    priming.push_back(cold_allocator.New(span_len, kSpanInfo));
+  }
+  std::vector<AllocationState> allocs;
+  for (int i = 0; i < 8; ++i) {
+    allocs.push_back(cold_allocator.New(span_len, kSpanInfo));
+  }
+  for (size_t i = 1; i < allocs.size(); i += 2) {
+    PageHeapSpinLockHolder l;
+    cold_allocator.Delete(allocs[i], kSpanInfo);
+  }
+  size_t free_before = 0;
+  size_t free_after = 0;
+  {
+    PageHeapSpinLockHolder l;
+    free_before = cold_allocator.RegionsStats().free_bytes;
+    // Even with zero elapsed time and a small requested count, kSampledOrCold
+    // reclaims all partial gaps immediately.
+    (void)cold_allocator.ReleaseAtLeastNPages(
+        Length(1), PageReleaseReason::kProcessBackgroundActions);
+    free_after = cold_allocator.RegionsStats().free_bytes;
+  }
+  EXPECT_GT(free_before, 0);
+  EXPECT_EQ(free_after, 0);
+  for (size_t i = 0; i < allocs.size(); i += 2) {
+    PageHeapSpinLockHolder l;
+    cold_allocator.Delete(allocs[i], kSpanInfo);
+  }
+  for (AllocationState s : priming) {
+    PageHeapSpinLockHolder l;
+    cold_allocator.Delete(s, kSpanInfo);
+  }
+}
+
 TEST(HugePageAwareAllocatorDeathTest, DoubleFreeReportsError) {
   FakeHugePageAwareAllocator allocator({.tag = MemoryTag::kNormal});
   constexpr SpanAllocInfo kSpanInfo = {

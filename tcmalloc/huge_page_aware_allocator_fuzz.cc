@@ -111,16 +111,19 @@ class FakeStaticForwarderWithUnback : public FakeHugePageStaticForwarder {
   // operations, as another thread would while the lock is free.
   MemoryModifyStatus ReleasePages(Range r) {
     // Whole hugepages (HugeCache, HugeRegion, and the remainder of a hugepage
-    // the filler is retiring) leave the free and unmapped counts before the
-    // unback, so they read as used meanwhile.  The filler's partial releases
-    // are sub-hugepage ranges that it accounts as unmapped before the unback,
-    // so they do not affect the used count.
-    const bool whole_hugepages = r.n >= kPagesPerHugePage;
-    if (whole_hugepages) {
+    // the filler is retiring) and partial HugeRegion subreleases leave the free
+    // and unmapped counts before the unback, so they read as used meanwhile.
+    // The filler's partial releases are sub-hugepage ranges on tracked
+    // hugepages that it accounts as unmapped before the unback, so they do not
+    // affect the used count.
+    const bool reads_as_used =
+        r.n >= kPagesPerHugePage ||
+        GetHugepage(HugePageContaining(r.p)).Get() == nullptr;
+    if (reads_as_used) {
       pending_release_ += r.n;
     }
     lock_dropped_callback_();
-    if (whole_hugepages) {
+    if (reads_as_used) {
       pending_release_ -= r.n;
     }
 
@@ -466,6 +469,18 @@ struct SetHugeRegionAdaptiveRelease {
   }
 };
 
+struct SetHugeRegionPartialSubrelease {
+  bool value;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink,
+                            const SetHugeRegionPartialSubrelease& s) {
+    absl::Format(&sink, "SetHugeRegionPartialSubrelease{.value=%v}", s.value);
+  }
+};
+
 struct SetAllocateSucceeds {
   bool value;
 
@@ -704,14 +719,15 @@ using ParamOp = std::variant<
     SetFillerSkipSubreleaseColdLongInterval, SetReleasePartialAllocPages,
     SetHpaaSubrelease, SetSubreleaseUnbackedHugepages, SetTrackBrokenHugepages,
     SetPreserveDonatedOnCollapse, SetReleaseSucceeds, SetCollapseSucceeds,
-    SetHugeRegionAdaptiveRelease, SetAllocateSucceeds, SetBackAllocations,
-    SetBackSizeThresholdBytes, ReentrantSubprogram, SetEnableUnfilteredCollapse,
-    SetReleaseMaxFillerPages, SetPreferBackedFillerPages,
-    SetFillerPreferReleasedOverDonated, SetEnableReleaseStalePages,
-    SetCollapseReleasedHugepages, SetMadvNoHugepageHugeRegions,
-    SetReobserveHugepageBacked, UpdateBitmaps, SetUsageLimitPressure,
-    SetMinFreePagesToBreakDenseHugepage, SetMinFreePagesToBreakSparseHugepage,
-    SetSubreleaseOrderByAllocationTime, SetRoundEnormousAllocsToHugepage>;
+    SetHugeRegionAdaptiveRelease, SetHugeRegionPartialSubrelease,
+    SetAllocateSucceeds, SetBackAllocations, SetBackSizeThresholdBytes,
+    ReentrantSubprogram, SetEnableUnfilteredCollapse, SetReleaseMaxFillerPages,
+    SetPreferBackedFillerPages, SetFillerPreferReleasedOverDonated,
+    SetEnableReleaseStalePages, SetCollapseReleasedHugepages,
+    SetMadvNoHugepageHugeRegions, SetReobserveHugepageBacked, UpdateBitmaps,
+    SetUsageLimitPressure, SetMinFreePagesToBreakDenseHugepage,
+    SetMinFreePagesToBreakSparseHugepage, SetSubreleaseOrderByAllocationTime,
+    SetRoundEnormousAllocsToHugepage>;
 
 template <typename Sink>
 void AbslStringify(Sink& sink, const ParamOp& p) {
@@ -1352,6 +1368,12 @@ void SetHugeRegionAdaptiveRelease::Perform(State& state) const {
             : HugeRegionAdaptiveRelease::kDisabled);
 }
 
+void SetHugeRegionPartialSubrelease::Perform(State& state) const {
+  state.allocator.forwarder().huge_region_partial_subrelease.set(
+      value ? HugeRegionPartialSubrelease::kEnabled
+            : HugeRegionPartialSubrelease::kDisabled);
+}
+
 void SetAllocateSucceeds::Perform(State& state) const {
   state.allocator.forwarder().allocate_succeeds_ = value;
 }
@@ -1499,11 +1521,12 @@ PageReleaseStats RunHPAA(FuzzHugePageAwareAllocatorOptions fuzz_options,
   TC_CHECK_EQ(state.allocator.AbandonedPages(), Length(0));
   TC_CHECK_EQ(state.allocator.ReusedBrokenHugePages(), NHugePages(0));
   // Nor may any region hold a used page; with every span returned, every
-  // backed page in a region is on a free, backed hugepage.
+  // intact fully-free backed hugepage is accounted in RegionsFreeBacked, while
+  // partially-released hugepages may retain sub-hugepage backed free runs.
   const BackingStats regions = state.allocator.RegionsStats();
   TC_CHECK_EQ(regions.system_bytes,
               regions.free_bytes + regions.unmapped_bytes);
-  TC_CHECK_EQ(state.allocator.RegionsFreeBacked().in_bytes(),
+  TC_CHECK_LE(state.allocator.RegionsFreeBacked().in_bytes(),
               regions.free_bytes);
   return final_stats;
 }
@@ -1575,6 +1598,9 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
       fuzztest::Map(
           [](SetHugeRegionAdaptiveRelease s) { return ChangeParam{s}; },
           fuzztest::Arbitrary<SetHugeRegionAdaptiveRelease>()),
+      fuzztest::Map(
+          [](SetHugeRegionPartialSubrelease s) { return ChangeParam{s}; },
+          fuzztest::Arbitrary<SetHugeRegionPartialSubrelease>()),
       fuzztest::Map([](SetAllocateSucceeds s) { return ChangeParam{s}; },
                     fuzztest::Arbitrary<SetAllocateSucceeds>()),
       fuzztest::Map([](SetBackAllocations s) { return ChangeParam{s}; },

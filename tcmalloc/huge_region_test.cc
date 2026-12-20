@@ -17,6 +17,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -45,6 +47,7 @@
 #include "tcmalloc/internal/clock.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/memory_tag.h"
+#include "tcmalloc/internal/numa.h"
 #include "tcmalloc/internal/system_allocator.h"
 #include "tcmalloc/pages.h"
 #include "tcmalloc/stats.h"
@@ -1386,10 +1389,13 @@ class HugeRegionSetTest
 
   // Releases up to `desired` pages from `set_` with hit_limit=true, holding
   // pageheap_lock as HugePageAwareAllocator does.
-  [[nodiscard]] Length ReleaseAll(Length desired,
-                                  HugeRegionAdaptiveRelease adaptive) {
+  [[nodiscard]] Length ReleaseAll(
+      Length desired, HugeRegionAdaptiveRelease adaptive,
+      HugeRegionPartialSubreleaseOptions partial_options = {
+          .mode = HugeRegionPartialSubrelease::kDisabled}) {
     PageHeapSpinLockHolder l;
-    return set_.ReleasePages(desired, adaptive, /*hit_limit=*/true);
+    return set_.ReleasePages(desired, adaptive, /*hit_limit=*/true,
+                             partial_options);
   }
 
   // MaybePut may unback (unless UseHugeRegionMoreOften), so it too runs with
@@ -1447,9 +1453,9 @@ TEST_P(HugeRegionSetTest, Release) {
   // huge-region-more-often feature is enabled.
   EXPECT_EQ(r1->free_backed(),
             UseHugeRegionMoreOften() ? Region::size() : NHugePages(0));
-  Length released =
-      set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kDisabled,
-                        /*hit_limit=*/true);
+  Length released = set_.ReleasePages(
+      Length::max(), HugeRegionAdaptiveRelease::kDisabled,
+      /*hit_limit=*/true, {.mode = HugeRegionPartialSubrelease::kDisabled});
   stats = set_.stats();
   EXPECT_EQ(released.in_bytes(),
             UseHugeRegionMoreOften() ? stats.system_bytes : 0);
@@ -1481,9 +1487,9 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptive) {
   }
 
   // Adaptive release limit is 0, so ReleasePages should release nothing.
-  Length released =
-      set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/false);
+  Length released = set_.ReleasePages(
+      Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+      /*hit_limit=*/false, {.mode = HugeRegionPartialSubrelease::kDisabled});
   EXPECT_EQ(released.in_pages(), Length(0));
 
   // Adaptive release limit is now reset to free_backed_count (which is
@@ -1505,9 +1511,9 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptive) {
   // Now free_backed is back to full, but adaptive release limit is full -
   // to_alloc. Verify we release up to the adaptive release limit (low water
   // mark) when use_adaptive is enabled.
-  released =
-      set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/false);
+  released = set_.ReleasePages(
+      Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+      /*hit_limit=*/false, {.mode = HugeRegionPartialSubrelease::kDisabled});
   const Length expected_released =
       NHugePages(allocs.size() - to_alloc).in_pages();
 
@@ -1540,9 +1546,9 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptiveWithLimit) {
   }
 
   // Low water mark is 0, so ReleasePages should release nothing.
-  Length released =
-      set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/false);
+  Length released = set_.ReleasePages(
+      Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+      /*hit_limit=*/false, {.mode = HugeRegionPartialSubrelease::kDisabled});
   EXPECT_EQ(released.in_pages(), Length(0));
 
   // Adaptive release limit is now reset to free_backed_count (which is
@@ -1571,8 +1577,9 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptiveWithLimit) {
   Length limit = kPagesPerHugePage;
   ASSERT_LT(limit, expected_released);
 
-  released = set_.ReleasePages(limit, HugeRegionAdaptiveRelease::kEnabled,
-                               /*hit_limit=*/false);
+  released = set_.ReleasePages(
+      limit, HugeRegionAdaptiveRelease::kEnabled, /*hit_limit=*/false,
+      {.mode = HugeRegionPartialSubrelease::kDisabled});
 
   EXPECT_EQ(released, expected_released);
 }
@@ -1603,9 +1610,9 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptiveWithHitLimit) {
   // Low water mark is 0. If we call ReleasePages with hit_limit = false,
   // it would release nothing.
   // But with hit_limit = true, it should release everything.
-  Length released =
-      set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/true);
+  Length released = set_.ReleasePages(
+      Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+      /*hit_limit=*/true, {.mode = HugeRegionPartialSubrelease::kDisabled});
   EXPECT_EQ(released, r1->size().in_pages());
 
   // Verify everything is unmapped.
@@ -1658,9 +1665,9 @@ TEST_P(HugeRegionSetTest, ReleaseAdaptiveOrder) {
   // * Adaptive release iterates list_ in reverse, so r2 (the last region)
   //   should be released first.
   // * `hit_limit` ensures we try to release the full desired quantity.
-  Length released =
-      set_.ReleasePages(kSize, HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/true);
+  Length released = set_.ReleasePages(
+      kSize, HugeRegionAdaptiveRelease::kEnabled,
+      /*hit_limit=*/true, {.mode = HugeRegionPartialSubrelease::kDisabled});
   EXPECT_EQ(released, kSize);
 
   // r2 lost 1 hugepage of free_backed, while r1's free_backed is untouched.
@@ -1841,7 +1848,8 @@ TEST_P(HugeRegionSetTest, TimeSeriesMinMaxWindow) {
   EXPECT_FALSE(from_released);
   EXPECT_EQ(
       set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                        /*hit_limit=*/true),
+                        /*hit_limit=*/true,
+                        {.mode = HugeRegionPartialSubrelease::kDisabled}),
       NHugePages(2).in_pages());
   ASSERT_TRUE(set_.MaybePut(Range(p3, NHugePages(2).in_pages())));
 
@@ -1899,7 +1907,8 @@ TEST_P(HugeRegionSetTest, HitRateAndActivityTimeseries) {
   if (UseHugeRegionMoreOften()) {
     EXPECT_EQ(
         set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
-                          /*hit_limit=*/true),
+                          /*hit_limit=*/true,
+                          {.mode = HugeRegionPartialSubrelease::kDisabled}),
         NHugePages(2).in_pages());
   }
 
@@ -2305,6 +2314,868 @@ TEST(HugeRegionNamedVmaTest, NamedVmaCold) {
 
   HugeRegion region({p, HugeRegion::size()}, nil_unback,
                     mock_set_anon_vma_name);
+}
+
+TEST_F(HugeRegionTest, ReleasePartialBasicAndStats) {
+  const Length hp = kPagesPerHugePage;
+  ASSERT_GE(hp, Length(4));
+  const Length q = hp / 4;
+
+  // Allocate 4 quarter-hugepage spans in hugepage 0.
+  bool from_released = false;
+  Alloc a0 = Allocate(q, &from_released);
+  EXPECT_TRUE(from_released);
+  Alloc a1 = Allocate(q, &from_released);
+  EXPECT_FALSE(from_released);
+  Alloc a2 = Allocate(q, &from_released);
+  EXPECT_FALSE(from_released);
+  Alloc a3 = Allocate(hp - 3 * q, &from_released);
+  EXPECT_FALSE(from_released);
+
+  // Free the middle two spans, leaving hugepage 0 partially allocated.
+  Delete(a1);
+  Delete(a2);
+  EXPECT_EQ(region_.backed(), NHugePages(1));
+  EXPECT_EQ(region_.free_backed(), NHugePages(0));
+  EXPECT_EQ(region_.partial_released_pages(), Length(0));
+
+  // Whole-hugepage Release cannot reclaim anything.
+  EXPECT_EQ(region_.Release(hp, HugeRegionAdaptiveRelease::kDisabled, [] {}),
+            NHugePages(0));
+
+  // ReleasePartial unbacks the contiguous 2*q gap [a1.p, a1.p + 2*q).
+  EXPECT_CALL(*mock_, Unback(a1.p, 2 * q))
+      .WillOnce(Return(MemoryModifyStatus{.success = true, .error_number = 0}));
+  const auto res = region_.ReleasePartial(
+      hp, /*min_free_gap=*/Length(1), HugeRegionAdaptiveRelease::kDisabled,
+      [] {}, [](HugeLength, HugeLength) {});
+  CheckMock();
+  EXPECT_EQ(res.pages_released, 2 * q);
+  EXPECT_EQ(res.hugepages_unbacked, NHugePages(0));
+  EXPECT_EQ(region_.backed(), NHugePages(1));
+  EXPECT_EQ(region_.partial_released_pages(), 2 * q);
+  EXPECT_EQ(region_.free_pages(), Length(0));
+  EXPECT_EQ(region_.unmapped_pages(),
+            (region_.size() - NHugePages(1)).in_pages() + 2 * q);
+
+  // Verify AddSpanStats matches free_pages() and unmapped_pages() exactly.
+  SmallSpanStats small;
+  LargeSpanStats large;
+  region_.AddSpanStats(&small, &large);
+  EXPECT_EQ(
+      region_.used_pages() + region_.free_pages() + region_.unmapped_pages(),
+      region_.size().in_pages());
+
+  // Reallocating q pages from the partially-released gap clears those bits and
+  // sets from_released = true.
+  Alloc r1 = Allocate(q, &from_released);
+  EXPECT_EQ(r1.p, a1.p);
+  EXPECT_TRUE(from_released);
+  EXPECT_EQ(region_.partial_released_pages(), q);
+
+  // Freeing r1 (backed) and reallocating q pages from it keeps from_released =
+  // false because those pages were already backed.
+  Delete(r1);
+  EXPECT_EQ(region_.partial_released_pages(), q);
+  EXPECT_EQ(region_.free_pages(), q);
+  Alloc r2 = Allocate(q, &from_released);
+  EXPECT_EQ(r2.p, a1.p);
+  EXPECT_FALSE(from_released);
+  EXPECT_EQ(region_.partial_released_pages(), q);
+
+  // Reallocating the remaining q pages clears the last released bits.
+  Alloc r3 = Allocate(q, &from_released);
+  EXPECT_EQ(r3.p, a2.p);
+  EXPECT_TRUE(from_released);
+  EXPECT_EQ(region_.partial_released_pages(), Length(0));
+
+  // Free everything with eager release and verify whole hugepage unbacks.
+  DeleteUnback(a0);
+  DeleteUnback(r2);
+  DeleteUnback(r3);
+  ExpectUnback({p_, NHugePages(1)});
+  DeleteUnback(a3);
+  CheckMock();
+  EXPECT_EQ(region_.backed(), NHugePages(0));
+  EXPECT_EQ(region_.partial_released_pages(), Length(0));
+}
+
+TEST_F(HugeRegionTest, ReleasePartialMinFreeGapAndAdaptiveOrder) {
+  const Length hp = kPagesPerHugePage;
+  ASSERT_GE(hp, Length(8));
+  const Length small_gap = Length(1);
+  const Length large_gap = hp / 2;
+
+  // HP 0: small_gap free (pinned at both ends).
+  Alloc hp0_a = Allocate(Length(1));
+  Alloc hp0_mid = Allocate(small_gap);
+  Alloc hp0_b = Allocate(hp - Length(1) - small_gap);
+  // HP 1: large_gap free (pinned at both ends).
+  Alloc hp1_a = Allocate(Length(1));
+  Alloc hp1_mid = Allocate(large_gap);
+  Alloc hp1_b = Allocate(hp - Length(1) - large_gap);
+  // HP 2: large_gap free (pinned at both ends).
+  Alloc hp2_a = Allocate(Length(1));
+  Alloc hp2_mid = Allocate(large_gap);
+  Alloc hp2_b = Allocate(hp - Length(1) - large_gap);
+
+  Delete(hp0_mid);
+  Delete(hp1_mid);
+  Delete(hp2_mid);
+
+  // With min_free_gap = large_gap and adaptive (reverse) order, requesting
+  // large_gap pages must skip HP 0 and unback HP 2 first.
+  EXPECT_CALL(*mock_, Unback(hp2_mid.p, large_gap))
+      .WillOnce(Return(MemoryModifyStatus{.success = true, .error_number = 0}));
+  auto res = region_.ReleasePartial(
+      large_gap, /*min_free_gap=*/large_gap,
+      HugeRegionAdaptiveRelease::kEnabled, [] {},
+      [](HugeLength, HugeLength) {});
+  CheckMock();
+  EXPECT_EQ(res.pages_released, large_gap);
+
+  // Forward order skips HP 0 (too small) and unbacks HP 1.
+  EXPECT_CALL(*mock_, Unback(hp1_mid.p, large_gap))
+      .WillOnce(Return(MemoryModifyStatus{.success = true, .error_number = 0}));
+  res = region_.ReleasePartial(
+      large_gap, /*min_free_gap=*/large_gap,
+      HugeRegionAdaptiveRelease::kDisabled, [] {},
+      [](HugeLength, HugeLength) {});
+  CheckMock();
+  EXPECT_EQ(res.pages_released, large_gap);
+
+  // No more gaps >= large_gap remain.
+  res = region_.ReleasePartial(
+      hp, /*min_free_gap=*/large_gap, HugeRegionAdaptiveRelease::kDisabled,
+      [] {}, [](HugeLength, HugeLength) {});
+  EXPECT_EQ(res.pages_released, Length(0));
+
+  // Dropping min_free_gap to 1 releases HP 0's small gap.
+  EXPECT_CALL(*mock_, Unback(hp0_mid.p, small_gap))
+      .WillOnce(Return(MemoryModifyStatus{.success = true, .error_number = 0}));
+  res = region_.ReleasePartial(
+      hp, /*min_free_gap=*/Length(1), HugeRegionAdaptiveRelease::kDisabled,
+      [] {}, [](HugeLength, HugeLength) {});
+  CheckMock();
+  EXPECT_EQ(res.pages_released, small_gap);
+
+  Delete(hp0_a);
+  Delete(hp0_b);
+  Delete(hp1_a);
+  Delete(hp1_b);
+  Delete(hp2_a);
+  Delete(hp2_b);
+}
+
+TEST_F(HugeRegionTest, ReleasePartialSkipsIntactFreeBackedAndCollapsesEmpty) {
+  const Length hp = kPagesPerHugePage;
+  ASSERT_GE(hp, Length(4));
+  const Length half = hp / 2;
+
+  // HP 0: intact free-backed hugepage.
+  Alloc a0 = Allocate(hp);
+  // HP 1: partially allocated, then partially released, then completely freed.
+  Alloc a1_lo = Allocate(half);
+  Alloc a1_hi = Allocate(hp - half);
+  Delete(a0);
+  Delete(a1_hi);
+  ASSERT_EQ(region_.free_backed(), NHugePages(1));
+
+  // ReleasePartial must skip intact free-backed HP 0 and only unback HP 1's
+  // free tail.
+  EXPECT_CALL(*mock_, Unback(a1_hi.p, hp - half))
+      .WillOnce(Return(MemoryModifyStatus{.success = true, .error_number = 0}));
+  auto res = region_.ReleasePartial(
+      hp * 2, /*min_free_gap=*/Length(1), HugeRegionAdaptiveRelease::kDisabled,
+      [] {}, [](HugeLength, HugeLength) {});
+  CheckMock();
+  EXPECT_EQ(res.pages_released, hp - half);
+  EXPECT_EQ(res.hugepages_unbacked, NHugePages(0));
+  EXPECT_EQ(region_.free_backed(), NHugePages(1));
+
+  // Freeing a1_lo with lazy release leaves HP 1 empty with `half` backed-free
+  // pages and `hp - half` released pages; it must NOT enter free_backed().
+  Delete(a1_lo);
+  EXPECT_EQ(region_.free_backed(), NHugePages(1));
+  EXPECT_EQ(region_.backed(), NHugePages(2));
+
+  // A subsequent ReleasePartial unbacks a1_lo and collapses HP 1 to
+  // backed_[1] == false while still skipping intact free-backed HP 0.
+  EXPECT_CALL(*mock_, Unback(a1_lo.p, half))
+      .WillOnce(Return(MemoryModifyStatus{.success = true, .error_number = 0}));
+  HugeLength callback_unbacked = NHugePages(0);
+  res = region_.ReleasePartial(
+      hp * 2, /*min_free_gap=*/Length(1), HugeRegionAdaptiveRelease::kDisabled,
+      [] {},
+      [&](HugeLength unbacked, HugeLength) { callback_unbacked += unbacked; });
+  CheckMock();
+  EXPECT_EQ(res.pages_released, half);
+  EXPECT_EQ(res.hugepages_unbacked, NHugePages(1));
+  EXPECT_EQ(callback_unbacked, NHugePages(1));
+  EXPECT_EQ(region_.backed(), NHugePages(1));
+  EXPECT_EQ(region_.partial_released_pages(), Length(0));
+  EXPECT_EQ(region_.free_backed(), NHugePages(1));
+}
+
+TEST_F(HugeRegionTest, EagerPutCollapsesPartiallyReleasedHugepage) {
+  const Length hp = kPagesPerHugePage;
+  ASSERT_GE(hp, Length(4));
+  const Length half = hp / 2;
+
+  Alloc lo = Allocate(half);
+  Alloc hi = Allocate(hp - half);
+  Delete(hi);
+
+  EXPECT_CALL(*mock_, Unback(hi.p, hp - half))
+      .WillOnce(Return(MemoryModifyStatus{.success = true, .error_number = 0}));
+  const auto res = region_.ReleasePartial(
+      hp, /*min_free_gap=*/Length(1), HugeRegionAdaptiveRelease::kDisabled,
+      [] {}, [](HugeLength, HugeLength) {});
+  CheckMock();
+  EXPECT_EQ(res.pages_released, hp - half);
+  EXPECT_EQ(region_.backed(), NHugePages(1));
+
+  // Eager Put of the last live span unbacks the remaining backed portion and
+  // collapses the hugepage to unbacked.
+  EXPECT_CALL(*mock_, Unback(lo.p, half))
+      .WillOnce(Return(MemoryModifyStatus{.success = true, .error_number = 0}));
+  const auto put_res = region_.Put(Range(lo.p, lo.n), /*release=*/true, [] {});
+  CheckMock();
+  EXPECT_EQ(put_res.free_backed, NHugePages(0));
+  EXPECT_EQ(put_res.unbacked, NHugePages(1));
+  EXPECT_EQ(region_.backed(), NHugePages(0));
+  EXPECT_EQ(region_.partial_released_pages(), Length(0));
+  EXPECT_EQ(region_.unmapped_pages(), region_.size().in_pages());
+}
+
+TEST_F(HugeRegionUnbackWithoutLockTest,
+       ReleasePartialConcurrentInterleavingsAndFailure) {
+  const Length hp = kPagesPerHugePage;
+  ASSERT_GE(hp, Length(4));
+  const Length half = hp / 2;
+
+  // Case 1: Concurrent Get during ReleasePartial must avoid the in-flight
+  // range, and concurrent Put freeing the last live span on the same hugepage
+  // while unback fails must transition that hugepage cleanly into free_backed.
+  for (bool success : {true, false}) {
+    SCOPED_TRACE(testing::Message() << "success=" << success);
+    Reset();
+    unback_.success_ = success;
+
+    Alloc lo = Allocate(half);
+    Alloc hi = Allocate(hp - half);
+    Delete(hi);
+
+    Alloc concurrent_get;
+    bool concurrent_from_released = false;
+    Range hooked_range;
+    size_t bits_in_flight = 0;
+    HugeLength free_backed_after_put = NHugePages(0);
+    int hooks = 0;
+    unback_without_lock_.unlocked_hook_ = [&](Range r) {
+      if (hooks++ > 0) return;
+      hooked_range = r;
+      PageHeapSpinLockHolder l;
+      // The range in flight reads as allocated in GetPageAllocationStatus.
+      PageBitmap pages;
+      if (region_.GetPageAllocationStatus(p_, pages)) {
+        bits_in_flight = pages.CountBits(0, hp.raw_num());
+      }
+      // A concurrent Get of size hp cannot land in [hi.p, hi.p + hi.n) and
+      // fills HP 1 completely without leaving a second partial gap.
+      concurrent_get = Allocate(hp, &concurrent_from_released);
+      // Free the last live span on HP 0 while hi is in flight.
+      Delete(lo);
+      free_backed_after_put = region_.free_backed();
+    };
+
+    HugeRegion::PartialReleaseResult res;
+    HugeLength cb_unbacked = NHugePages(0);
+    HugeLength cb_free_backed = NHugePages(0);
+    {
+      PageHeapSpinLockHolder l;
+      res = region_.ReleasePartial(
+          hi.n, /*min_free_gap=*/Length(1),
+          HugeRegionAdaptiveRelease::kDisabled, [] {},
+          [&](HugeLength unbacked, HugeLength free_backed) {
+            cb_unbacked += unbacked;
+            cb_free_backed += free_backed;
+          });
+    }
+    unback_without_lock_.unlocked_hook_ = nullptr;
+
+    EXPECT_EQ(hooks, 1);
+    EXPECT_EQ(hooked_range.p, hi.p);
+    EXPECT_EQ(hooked_range.n, hi.n);
+    EXPECT_EQ(bits_in_flight, hp.raw_num());
+    EXPECT_NE(concurrent_get.p, hi.p);
+    EXPECT_TRUE(concurrent_from_released);
+    EXPECT_EQ(free_backed_after_put, NHugePages(0));
+
+    if (success) {
+      EXPECT_EQ(res.pages_released, hi.n);
+      EXPECT_EQ(res.newly_free_backed, NHugePages(0));
+      EXPECT_EQ(cb_free_backed, NHugePages(0));
+      EXPECT_EQ(region_.free_backed(), NHugePages(0));
+      EXPECT_EQ(region_.partial_released_pages(), hi.n);
+    } else {
+      EXPECT_EQ(res.pages_released, Length(0));
+      EXPECT_EQ(res.newly_free_backed, NHugePages(1));
+      EXPECT_EQ(cb_free_backed, NHugePages(1));
+      EXPECT_EQ(region_.free_backed(), NHugePages(1));
+      EXPECT_EQ(region_.partial_released_pages(), Length(0));
+    }
+    EXPECT_EQ(cb_unbacked, NHugePages(0));
+    Delete(concurrent_get);
+  }
+}
+
+TEST_F(HugeRegionTest, ReleasePartialConcurrentFuzz) {
+  absl::Mutex mu;
+  absl::FixedArray<std::atomic<int8_t>> bytes(
+      region_.size().in_pages().raw_num());
+  for (auto& b : bytes) {
+    b.store(0, std::memory_order_relaxed);
+  }
+
+  MemorySimulation simulation(mu, p_.first_page(), absl::MakeSpan(bytes));
+  ResetRegion(simulation);
+
+  const int kThreads = 10;
+  std::vector<absl::BitGen> rngs(kThreads);
+  absl::Mutex state_mu;
+  struct FuzzAlloc {
+    int owner;
+    Range r;
+  };
+  std::vector<FuzzAlloc> allocs;
+
+  ThreadManager threads;
+  threads.Start(kThreads, [&](int tid) {
+    const int owner = tid + 1;
+    switch (absl::Uniform(rngs[tid], 0, 6)) {
+      case 0: {
+        // Favor sub-hugepage to multi-hugepage allocations to stress partial
+        // hugepage occupancy.
+        const size_t max_len =
+            std::min<size_t>(kPagesPerHugePage.raw_num() * 4,
+                             region_.size().in_pages().raw_num() - 1);
+        const size_t n = absl::Uniform(rngs[tid], size_t{1}, max_len + 1);
+        FuzzAlloc f;
+        f.owner = owner;
+        f.r.n = Length(n);
+        bool from_released;
+        {
+          absl::MutexLock l(mu);
+          if (!region_.MaybeGet(f.r.n, &f.r.p, &from_released)) {
+            break;
+          }
+        }
+        const size_t base = (f.r.p - p_.first_page()).raw_num();
+        for (size_t i = 0; i < n; ++i) {
+          const int old_val = bytes[base + i].exchange(
+              static_cast<int8_t>(owner), std::memory_order_acq_rel);
+          TC_CHECK_EQ(old_val, 0);
+        }
+        {
+          absl::MutexLock l(state_mu);
+          allocs.push_back(f);
+        }
+        break;
+      }
+      case 1: {
+        FuzzAlloc f;
+        {
+          absl::MutexLock l(state_mu);
+          if (allocs.empty()) break;
+          const size_t index =
+              absl::Uniform(rngs[tid], size_t{0}, allocs.size());
+          f = allocs[index];
+          std::swap(allocs[index], allocs.back());
+          allocs.pop_back();
+        }
+        const size_t base = (f.r.p - p_.first_page()).raw_num();
+        for (size_t i = 0; i < f.r.n.raw_num(); ++i) {
+          const int old_val =
+              bytes[base + i].exchange(0, std::memory_order_acq_rel);
+          TC_CHECK_EQ(old_val, f.owner);
+        }
+        const bool release = absl::Bernoulli(rngs[tid], 0.5);
+        absl::MutexLock l(mu);
+        region_.Put(f.r, release, [] {});
+        break;
+      }
+      case 2: {
+        const Length to_release = Length(absl::Uniform(
+            rngs[tid], size_t{0}, kPagesPerHugePage.raw_num() * 8));
+        const HugeRegionAdaptiveRelease adaptive =
+            absl::Bernoulli(rngs[tid], 0.5)
+                ? HugeRegionAdaptiveRelease::kEnabled
+                : HugeRegionAdaptiveRelease::kDisabled;
+        absl::MutexLock l(mu);
+        (void)region_.Release(to_release, adaptive, [] {});
+        break;
+      }
+      case 3:
+      case 4: {
+        const Length to_release = Length(absl::Uniform(
+            rngs[tid], size_t{1}, kPagesPerHugePage.raw_num() * 8));
+        const Length gap = Length(absl::Uniform(
+            rngs[tid], size_t{1},
+            std::max<size_t>(kPagesPerHugePage.raw_num() / 2, 2)));
+        const HugeRegionAdaptiveRelease adaptive =
+            absl::Bernoulli(rngs[tid], 0.5)
+                ? HugeRegionAdaptiveRelease::kEnabled
+                : HugeRegionAdaptiveRelease::kDisabled;
+        absl::MutexLock l(mu);
+        (void)region_.ReleasePartial(
+            to_release, gap, adaptive, [] {}, [](HugeLength, HugeLength) {});
+        break;
+      }
+      case 5: {
+        simulation.set_success(absl::Bernoulli(rngs[tid], 0.75));
+        break;
+      }
+    }
+  });
+
+  absl::SleepFor(absl::Milliseconds(150));
+  threads.Stop();
+  simulation.set_success(true);
+
+  for (const FuzzAlloc& f : allocs) {
+    const size_t base = (f.r.p - p_.first_page()).raw_num();
+    for (size_t i = 0; i < f.r.n.raw_num(); ++i) {
+      const int old_val =
+          bytes[base + i].exchange(0, std::memory_order_acq_rel);
+      TC_CHECK_EQ(old_val, f.owner);
+    }
+    absl::MutexLock l(mu);
+    region_.Put(f.r, /*release=*/false, [] {});
+  }
+  {
+    absl::MutexLock l(mu);
+    (void)region_.Release(region_.size().in_pages(),
+                          HugeRegionAdaptiveRelease::kDisabled, [] {});
+    (void)region_.ReleasePartial(
+        region_.size().in_pages(), Length(1),
+        HugeRegionAdaptiveRelease::kDisabled, [] {},
+        [](HugeLength, HugeLength) {});
+  }
+  EXPECT_EQ(region_.used_pages(), Length(0));
+  EXPECT_EQ(region_.free_pages(), Length(0));
+  EXPECT_EQ(region_.partial_released_pages(), Length(0));
+  EXPECT_EQ(region_.free_backed(), NHugePages(0));
+  EXPECT_EQ(region_.backed(), NHugePages(0));
+  for (const auto& b : bytes) {
+    EXPECT_EQ(b.load(std::memory_order_relaxed), 0);
+  }
+}
+
+TEST_P(HugeRegionSetTest, PartialSubreleaseDemandWindowAndPolicies) {
+  auto r1 = GetRegion();
+  set_.Contribute(r1.get());
+
+  const Length hp = kPagesPerHugePage;
+  ASSERT_GE(hp, Length(4));
+  // Allocate 16 staggered 0.75-HP (1.5 MiB) spans (12 HP total) so freeing
+  // every other span leaves every hugepage pinned by a live neighbor with zero
+  // whole free-backed hugepages.
+  const Length span_len = (hp * 3) / 4;
+  std::vector<Alloc> allocs;
+  for (int i = 0; i < 16; ++i) {
+    PageId p;
+    bool from_released = false;
+    ASSERT_TRUE(set_.MaybeGet(span_len, &p, &from_released));
+    allocs.push_back({p, span_len});
+  }
+  for (size_t i = 1; i < allocs.size(); i += 2) {
+    ASSERT_TRUE(set_.MaybePut(Range(allocs[i].p, allocs[i].n)));
+  }
+
+  // Disabled mode: whole-hugepage release cannot reclaim partially-pinned HPs.
+  EXPECT_EQ(
+      set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+                        /*hit_limit=*/false,
+                        {.mode = HugeRegionPartialSubrelease::kDisabled}),
+      Length(0));
+
+  // Enabled mode with 2-minute demand window: within the window, peak used
+  // pages still equals mapped pages, so nothing is partially subreleased yet.
+  AdvanceClock(absl::Seconds(30));
+  EXPECT_EQ(
+      set_.ReleasePages(
+          Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+          /*hit_limit=*/false,
+          HugeRegionPartialSubreleaseOptions{
+              .mode = HugeRegionPartialSubrelease::kEnabled,
+              .min_free_gap = HugeRegion::kDefaultPartialSubreleaseMinFreeGap,
+              .demand_window = absl::Minutes(2),
+              .is_sampled_or_cold = false,
+          }),
+      Length(0));
+
+  // Past the 2-minute demand window: excess free runs >= 512 KiB are reclaimed!
+  AdvanceClock(absl::Minutes(3));
+  const Length released = set_.ReleasePages(
+      Length::max(), HugeRegionAdaptiveRelease::kEnabled, /*hit_limit=*/false,
+      HugeRegionPartialSubreleaseOptions{
+          .mode = HugeRegionPartialSubrelease::kEnabled,
+          .min_free_gap = HugeRegion::kDefaultPartialSubreleaseMinFreeGap,
+          .demand_window = absl::Minutes(2),
+          .is_sampled_or_cold = false,
+      });
+  EXPECT_GT(released, Length(0));
+  EXPECT_GE(released, span_len * 4);
+
+  // Runtime flip back to kDisabled and then to kEnabled with hit_limit /
+  // is_sampled_or_cold reclaims any remaining gaps down to 1 page.
+  EXPECT_EQ(
+      set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+                        /*hit_limit=*/true,
+                        {.mode = HugeRegionPartialSubrelease::kDisabled}),
+      Length(0));
+  (void)set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+                          /*hit_limit=*/true,
+                          HugeRegionPartialSubreleaseOptions{
+                              .mode = HugeRegionPartialSubrelease::kEnabled,
+                              .min_free_gap = Length(1),
+                              .demand_window = absl::Minutes(2),
+                              .is_sampled_or_cold = false,
+                          });
+  EXPECT_EQ(set_.stats().free_bytes, 0);
+
+  for (size_t i = 0; i < allocs.size(); i += 2) {
+    ASSERT_TRUE(set_.MaybePut(Range(allocs[i].p, allocs[i].n)));
+  }
+}
+
+TEST(HugeRegionRealMemoryTest, PartialHugepageRssReclamation) {
+#if defined(ADDRESS_SANITIZER) || defined(MEMORY_SANITIZER) || \
+    defined(THREAD_SANITIZER) || defined(HWADDRESS_SANITIZER)
+  GTEST_SKIP() << "Real-memory mmap/mincore RSS test skipped under sanitizers";
+#endif
+  // Map a 1 GiB HugeRegion aligned to kHugePageSize with real tagged OS memory.
+  const size_t kRegionBytes = HugeRegion::size().in_bytes();
+  NumaTopology<1, 1> topology;
+  topology.Init();
+  SystemAllocator<NumaTopology<1, 1>, 1> sys_allocator(topology, kHugePageSize);
+  void* base = sys_allocator.MmapAligned(kRegionBytes, kHugePageSize,
+                                         MemoryTag::kNormal);
+  ASSERT_NE(base, nullptr);
+  ASSERT_EQ(mprotect(base, kRegionBytes, PROT_READ | PROT_WRITE), 0);
+
+  // Prevent THP collapse from interfering with native-page MADV_DONTNEED
+  // residency accounting in the test VMA.
+  (void)madvise(base, kRegionBytes, MADV_NOHUGEPAGE);
+
+  class RealMadviseUnback final : public MemoryModifyFunction {
+   public:
+    MemoryModifyStatus operator()(Range r) override {
+      const int rc = madvise(r.start_addr(), r.in_bytes(), MADV_DONTNEED);
+      return {.success = rc == 0, .error_number = rc == 0 ? 0 : errno};
+    }
+  };
+  RealMadviseUnback real_unback;
+  NilMemoryTagFunction nil_tag;
+
+  const HugePage start_hp = HugePageContaining(base);
+  HugeRegion region({start_hp, HugeRegion::size()}, real_unback, nil_tag);
+
+  // Allocate 64 staggered 0.75-HP (1.5 MiB) spans (48 HP = 96 MiB) and touch
+  // every page with a unique per-span byte pattern.  Freeing every other span
+  // leaves every single hugepage pinned by a live neighbor so whole-hugepage
+  // Release() reclaims 0 bytes, while ReleasePartial() reclaims 48 MiB (~50%).
+  const Length span_len = (kPagesPerHugePage * 3) / 4;
+  constexpr int kNumSpans = 64;
+  const size_t hw_page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::vector<Range> spans;
+  spans.reserve(kNumSpans);
+  for (int i = 0; i < kNumSpans; ++i) {
+    PageId p;
+    bool from_released = false;
+    ASSERT_TRUE(region.MaybeGet(span_len, &p, &from_released));
+    spans.emplace_back(p, span_len);
+    volatile uint8_t* ptr = static_cast<volatile uint8_t*>(p.start_addr());
+    const uint8_t pattern = static_cast<uint8_t>((i % 251) + 1);
+    for (size_t off = 0; off < span_len.in_bytes(); off += hw_page) {
+      ptr[off] = pattern;
+    }
+  }
+
+  const size_t touched_bytes = (span_len * kNumSpans).in_bytes();
+  auto count_resident_bytes = [&]() -> size_t {
+    const size_t num_hw_pages = touched_bytes / hw_page;
+    std::vector<unsigned char> vec(num_hw_pages, 0);
+    if (mincore(base, touched_bytes, vec.data()) != 0) {
+      return 0;
+    }
+    size_t resident = 0;
+    for (unsigned char b : vec) {
+      if (b & 1) ++resident;
+    }
+    return resident * hw_page;
+  };
+
+  const size_t resident_peak = count_resident_bytes();
+  ASSERT_GE(resident_peak, touched_bytes * 9 / 10);
+
+  // Free every other span (32 spans = 24 HP = 48 MiB freed). Because every
+  // hugepage overlaps a live even-indexed span, whole-hugepage Release()
+  // reclaims 0 bytes!
+  for (int i = 1; i < kNumSpans; i += 2) {
+    region.Put(spans[i], /*release=*/false, [] {});
+  }
+  EXPECT_EQ(region.Release(region.size().in_pages(),
+                           HugeRegionAdaptiveRelease::kEnabled, [] {}),
+            NHugePages(0));
+  const size_t resident_after_whole = count_resident_bytes();
+  EXPECT_GE(resident_after_whole, resident_peak * 9 / 10);
+
+  // ReleasePartial reclaims the freed 1.5-MiB gaps inside the pinned hugepages.
+  const auto res = region.ReleasePartial(
+      region.size().in_pages(), HugeRegion::kDefaultPartialSubreleaseMinFreeGap,
+      HugeRegionAdaptiveRelease::kEnabled, [] {},
+      [](HugeLength, HugeLength) {});
+  EXPECT_EQ(res.pages_released, span_len * (kNumSpans / 2));
+
+  const size_t resident_after_partial = count_resident_bytes();
+  // Physical residency must drop by ~50% (all 32 freed spans reclaimed!).
+  EXPECT_LT(resident_after_partial, resident_peak * 6 / 10);
+  EXPECT_GE(resident_after_partial, (touched_bytes / 2) * 9 / 10);
+
+  // Verify every surviving live span still holds its exact byte pattern.
+  for (int i = 0; i < kNumSpans; i += 2) {
+    const uint8_t* ptr = static_cast<const uint8_t*>(spans[i].start_addr());
+    const uint8_t pattern = static_cast<uint8_t>((i % 251) + 1);
+    for (size_t off = 0; off < spans[i].in_bytes(); off += hw_page) {
+      ASSERT_EQ(ptr[off], pattern);
+    }
+    region.Put(spans[i], /*release=*/false, [] {});
+  }
+
+  ASSERT_EQ(munmap(base, kRegionBytes), 0);
+}
+
+TEST_F(HugeRegionTest, ReleasePartialStopsOnPersistentUnbackFailure) {
+  const Length hp = kPagesPerHugePage;
+  ASSERT_GE(hp, Length(4));
+  const Length q = hp / 4;
+
+  std::vector<Alloc> pinned;
+  std::vector<Alloc> mids;
+  for (int i = 0; i < 16; ++i) {
+    pinned.push_back(Allocate(q));
+    mids.push_back(Allocate(2 * q));
+    pinned.push_back(Allocate(hp - 3 * q));
+  }
+  for (const Alloc& mid : mids) {
+    Delete(mid);
+  }
+
+  // Persistent failure (e.g. ENOMEM / vm.max_map_count) must stop after a
+  // single failed unback attempt rather than retrying all 16 hugepages.
+  EXPECT_CALL(*mock_, Unback(testing::_, testing::_))
+      .Times(1)
+      .WillOnce(
+          Return(MemoryModifyStatus{.success = false, .error_number = ENOMEM}));
+  const auto res = region_.ReleasePartial(
+      hp * 16, /*min_free_gap=*/Length(1), HugeRegionAdaptiveRelease::kDisabled,
+      [] {}, [](HugeLength, HugeLength) {});
+  CheckMock();
+  EXPECT_EQ(res.pages_released, Length(0));
+
+  for (const Alloc& a : pinned) {
+    Delete(a);
+  }
+}
+
+TEST_P(HugeRegionSetTest, PutEmptyingIntactAndPartialHpWhenUnbackFails) {
+  if (UseHugeRegionMoreOften()) {
+    GTEST_SKIP() << "Eager Put unback only runs in kDefault mode";
+  }
+  auto r1 = GetRegion(unback_without_lock_);
+  set_.Contribute(r1.get());
+
+  const Length hp = kPagesPerHugePage;
+  ASSERT_GE(hp, Length(4));
+  const Length half = hp / 2;
+
+  // Allocate `a` spanning all of HP 0 + first half of HP 1, and `b` spanning
+  // the second half of HP 1.
+  PageId pa, pb;
+  bool from_released = false;
+  ASSERT_TRUE(set_.MaybeGet(hp + half, &pa, &from_released));
+  ASSERT_TRUE(set_.MaybeGet(hp - half, &pb, &from_released));
+
+  // Free `b` and partially release HP 1's second half so HP 0 is intact-full
+  // and HP 1 is half-live / half-released.
+  PutUnderLock({Range(pb, hp - half)});
+  ASSERT_EQ(ReleaseAll(hp, HugeRegionAdaptiveRelease::kDisabled,
+                       {.mode = HugeRegionPartialSubrelease::kEnabled,
+                        .min_free_gap = Length(1)}),
+            hp - half);
+  ASSERT_EQ(r1->partial_released_pages(), hp - half);
+  ASSERT_EQ(set_.free_backed(), NHugePages(0));
+
+  // Now fail UnbackHugepages on HP 0 while Put(a) empties BOTH intact HP 0 and
+  // partially-released HP 1. During HP 1's subsequent UnbackPartialRange lock
+  // drop, a concurrent MaybeGet must see HP 0 already committed into
+  // set_.free_backed() and allocate it without underflowing.
+  unback_.success_ = false;
+  int hooks = 0;
+  PageId concurrent_p;
+  bool concurrent_from_released = true;
+  bool concurrent_got = false;
+  HugeLength set_fb_before_concurrent = NHugePages(0);
+  HugeLength reg_fb_before_concurrent = NHugePages(0);
+  unback_without_lock_.unlocked_hook_ = [&](Range) {
+    ++hooks;
+    if (hooks == 1) {
+      // Inside UnbackHugepages for HP 0: HP 0 is reserved in flight.
+      PageHeapSpinLockHolder l;
+      EXPECT_EQ(set_.free_backed(), NHugePages(0));
+      EXPECT_EQ(r1->free_backed(), NHugePages(0));
+    } else if (hooks == 2) {
+      // Inside UnbackPartialRange for HP 1: failed HP 0 must already be
+      // committed to set_.free_backed().
+      PageHeapSpinLockHolder l;
+      set_fb_before_concurrent = set_.free_backed();
+      reg_fb_before_concurrent = r1->free_backed();
+      concurrent_got =
+          set_.MaybeGet(hp, &concurrent_p, &concurrent_from_released);
+    }
+  };
+
+  PutUnderLock({Range(pa, hp + half)});
+  unback_without_lock_.unlocked_hook_ = nullptr;
+  unback_.success_ = true;
+
+  EXPECT_EQ(hooks, 2);
+  EXPECT_EQ(set_fb_before_concurrent, NHugePages(1));
+  EXPECT_EQ(reg_fb_before_concurrent, NHugePages(1));
+  EXPECT_TRUE(concurrent_got);
+  EXPECT_FALSE(concurrent_from_released);
+  EXPECT_EQ(set_.free_backed(), NHugePages(0));
+  EXPECT_EQ(r1->free_backed(), NHugePages(0));
+  EXPECT_EQ(r1->empty_partial_count(), NHugePages(1));
+
+  // Clean up both the concurrent allocation and the empty partial HP 1.
+  PutUnderLock({Range(concurrent_p, hp)});
+  EXPECT_EQ(ReleaseAll(Length::max(), HugeRegionAdaptiveRelease::kDisabled,
+                       {.mode = HugeRegionPartialSubrelease::kDisabled}),
+            half);
+  EXPECT_EQ(r1->backed(), NHugePages(0));
+  EXPECT_EQ(r1->empty_partial_count(), NHugePages(0));
+}
+
+TEST_P(HugeRegionSetTest, EmptyPartialHugepageNotStrandedWhenFlagDisabled) {
+  auto r1 = GetRegion(unback_without_lock_);
+  set_.Contribute(r1.get());
+
+  const Length hp = kPagesPerHugePage;
+  ASSERT_GE(hp, Length(4));
+
+  // Pin HP 0 with a tiny 1-page live span (< 512 KiB min_free_gap) and free +
+  // partially release the rest of HP 0.
+  PageId p_small, p_tail;
+  bool from_released = false;
+  ASSERT_TRUE(set_.MaybeGet(Length(1), &p_small, &from_released));
+  ASSERT_TRUE(set_.MaybeGet(hp - Length(1), &p_tail, &from_released));
+  PutUnderLock({Range(p_tail, hp - Length(1))});
+  ASSERT_EQ(ReleaseAll(hp, HugeRegionAdaptiveRelease::kDisabled,
+                       {.mode = HugeRegionPartialSubrelease::kEnabled,
+                        .min_free_gap = Length(1)}),
+            hp - Length(1));
+  ASSERT_EQ(r1->partial_released_pages(), hp - Length(1));
+
+  // Free the final 1-page live span. In kUseForAllLargeAllocs mode (lazy),
+  // HP 0 becomes completely empty with only 1 backed page (< 512 KiB).
+  PutUnderLock({Range(p_small, Length(1))});
+
+  if (UseHugeRegionMoreOften()) {
+    EXPECT_EQ(r1->empty_partial_count(), NHugePages(1));
+    EXPECT_TRUE(set_.HasEmptyPartial());
+    // Even with partial_subrelease flipped to kDisabled and hit_limit=false,
+    // ReleasePages must reclaim the empty partial hugepage so it is never
+    // stranded.
+    Length released;
+    {
+      PageHeapSpinLockHolder l;
+      released =
+          set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+                            /*hit_limit=*/false,
+                            {.mode = HugeRegionPartialSubrelease::kDisabled});
+    }
+    EXPECT_EQ(released, Length(1));
+  }
+  EXPECT_EQ(r1->backed(), NHugePages(0));
+  EXPECT_EQ(r1->partial_released_pages(), Length(0));
+  EXPECT_EQ(r1->empty_partial_count(), NHugePages(0));
+  EXPECT_FALSE(set_.HasEmptyPartial());
+  EXPECT_EQ(set_.stats().free_bytes, 0);
+}
+
+TEST_P(HugeRegionSetTest, LowaterFreeBackedNotCorruptedByPhase2LockDrop) {
+  if (!UseHugeRegionMoreOften()) {
+    GTEST_SKIP() << "Adaptive lowater_free_backed_ applies to lazy release";
+  }
+  auto r1 = GetRegion(unback_without_lock_);
+  set_.Contribute(r1.get());
+
+  const Length hp = kPagesPerHugePage;
+  ASSERT_GE(hp, Length(4));
+  const Length half = hp / 2;
+
+  // HP 0: whole live span `a0`. HP 1: two half-HP spans `lo` and `hi`.
+  PageId p0, p_lo, p_hi;
+  bool from_released = false;
+  ASSERT_TRUE(set_.MaybeGet(hp, &p0, &from_released));
+  ASSERT_TRUE(set_.MaybeGet(half, &p_lo, &from_released));
+  ASSERT_TRUE(set_.MaybeGet(hp - half, &p_hi, &from_released));
+  PutUnderLock({Range(p_hi, hp - half)});
+  ASSERT_EQ(set_.free_backed(), NHugePages(0));
+
+  // During Phase 2's partial unback lock drop on HP 1, concurrently free HP 0
+  // so free_backed_count_ jumps 0 -> 1 while lowater_free_backed_ was 0.
+  int hooks = 0;
+  unback_without_lock_.unlocked_hook_ = [&](Range) {
+    if (hooks++ > 0) return;
+    PageHeapSpinLockHolder l;
+    EXPECT_TRUE(set_.MaybePut(Range(p0, hp)));
+  };
+
+  Length released;
+  {
+    PageHeapSpinLockHolder l;
+    released = set_.ReleasePages(
+        Length::max(), HugeRegionAdaptiveRelease::kEnabled, /*hit_limit=*/false,
+        HugeRegionPartialSubreleaseOptions{
+            .mode = HugeRegionPartialSubrelease::kEnabled,
+            .min_free_gap = Length(1),
+            .demand_window = absl::ZeroDuration(),
+            .is_sampled_or_cold = false,
+        });
+  }
+  unback_without_lock_.unlocked_hook_ = nullptr;
+  EXPECT_EQ(hooks, 1);
+  EXPECT_EQ(released, hp - half);
+  EXPECT_EQ(set_.free_backed(), NHugePages(1));
+
+  // A subsequent adaptive ReleasePages(hit_limit=false) must see lowater == 0
+  // and release 0 whole hugepages, proving Phase 2 did not overwrite lowater
+  // upward to free_backed_count_ (1).
+  {
+    PageHeapSpinLockHolder l;
+    EXPECT_EQ(
+        set_.ReleasePages(Length::max(), HugeRegionAdaptiveRelease::kEnabled,
+                          /*hit_limit=*/false,
+                          {.mode = HugeRegionPartialSubrelease::kDisabled}),
+        Length(0));
+  }
+  EXPECT_EQ(set_.free_backed(), NHugePages(1));
+
+  PutUnderLock({Range(p_lo, half)});
 }
 
 INSTANTIATE_TEST_SUITE_P(
