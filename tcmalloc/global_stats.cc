@@ -41,6 +41,7 @@
 #include "tcmalloc/internal/pageflags.h"
 #include "tcmalloc/internal/percpu.h"
 #include "tcmalloc/internal/system_allocator.h"
+#include "tcmalloc/malloc_extension.h"
 #include "tcmalloc/malloc_hook_invoke.h"
 #include "tcmalloc/metadata_object_allocator.h"
 #include "tcmalloc/page_allocator.h"
@@ -123,7 +124,7 @@ void ExtractStats(TCMallocStats& r, uint64_t* absl_nullable class_count,
 
   r.span_stats = tc_globals.span_allocator().stats();
   r.stack_stats = tc_globals.sampledallocation_allocator().stats();
-  r.linked_sample_stats = tc_globals.linked_sample_allocator().stats();
+  r.linked_sample_stats = StackTraceTable::GetStats();
   r.tc_stats = ThreadCache::GetStats(&r.thread_bytes, class_count);
 
   {  // scope
@@ -406,7 +407,7 @@ void DumpStats(Printer& out, int level) {
       (stats.stack_stats.total * sizeof(StackTrace)) / MiB,
       uint64_t(stats.linked_sample_stats.in_use),
       uint64_t(stats.linked_sample_stats.total),
-      (stats.linked_sample_stats.total * sizeof(StackTraceTable::LinkedSample)) / MiB,
+      (stats.linked_sample_stats.total * sizeof(Profile::Sample)) / MiB,
       uint64_t(stats.pagemap_bytes),
       stats.pagemap_bytes / MiB,
       stats.pagemap_root_bytes_res, stats.pagemap_root_bytes_res / MiB,

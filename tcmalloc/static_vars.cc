@@ -140,7 +140,6 @@ ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void Static::SlowInitIfNecessary() {
     sampledallocation_allocator_.Init(arena_);
     span_allocator_.Init(arena_);
     threadcache_allocator_.Init(arena_);
-    linked_sample_allocator_.Init(arena_);
     sampled_allocation_recorder_.Init(sampledallocation_allocator_);
     peak_heap_tracker_.Init(sampledallocation_allocator_);
 

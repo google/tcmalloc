@@ -17,12 +17,20 @@
 #ifndef TCMALLOC_STACK_TRACE_TABLE_H_
 #define TCMALLOC_STACK_TRACE_TABLE_H_
 
+#include <stddef.h>
+
+#include <atomic>
+#include <optional>
+
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/functional/function_ref.h"
 #include "absl/time/time.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/malloc_extension.h"
+#include "tcmalloc/metadata_object_allocator.h"
 
 GOOGLE_MALLOC_SECTION_BEGIN
 namespace tcmalloc {
@@ -30,9 +38,12 @@ namespace tcmalloc_internal {
 
 class StackTraceTable final : public ProfileBase {
  public:
-  StackTraceTable(ProfileType type) ABSL_LOCKS_EXCLUDED(pageheap_lock);
+  explicit StackTraceTable(ProfileType type) ABSL_LOCKS_EXCLUDED(pageheap_lock);
 
   ~StackTraceTable() override ABSL_LOCKS_EXCLUDED(pageheap_lock);
+
+  StackTraceTable(const StackTraceTable&) = delete;
+  StackTraceTable& operator=(const StackTraceTable&) = delete;
 
   // base::Profile methods.
   void Iterate(
@@ -50,26 +61,62 @@ class StackTraceTable final : public ProfileBase {
 
   // Adds stack trace "t" of the sample to table with the given weight of the
   // sample. `sample_weight` is a floating point value used to calculate the
-  // the expected number of objects allocated (might be fractional considering
+  // expected number of objects allocated (might be fractional considering
   // fragmentation) corresponding to a given sample.
   void AddTrace(double sample_weight, const StackTrace& t)
       ABSL_LOCKS_EXCLUDED(pageheap_lock);
 
-  // Exposed for PageHeapAllocator
-  struct LinkedSample {
-    Profile::Sample sample;
-    LinkedSample* next;
-  };
+  // Returns live and cumulative sample counts across all StackTraceTables.
+  [[nodiscard]] static AllocatorStats GetStats();
 
   // For testing
   [[nodiscard]] int depth_total() const { return depth_total_; }
 
  private:
+  friend class StackTraceTableTestPeer;
+
+  struct Chunk {
+    Chunk* absl_nullable next;
+    size_t count;
+    size_t capacity;
+    size_t size;
+  };
+
+  static constexpr size_t kInitialChunkSize = 64 << 10;
+  static constexpr size_t kMaxChunkSize = 2 << 20;
+  static constexpr size_t kChunkHeaderSize =
+      ((sizeof(Chunk) + alignof(Profile::Sample) - 1) /
+       alignof(Profile::Sample)) *
+      alignof(Profile::Sample);
+
+  static_assert(kChunkHeaderSize >= sizeof(Chunk));
+  static_assert(kChunkHeaderSize % alignof(Profile::Sample) == 0);
+  static_assert(kInitialChunkSize >=
+                kChunkHeaderSize + sizeof(Profile::Sample));
+  static_assert(kMaxChunkSize >= kInitialChunkSize);
+
+  [[nodiscard]] static Profile::Sample* absl_nonnull ChunkSamples(
+      Chunk* absl_nonnull chunk) {
+    return reinterpret_cast<Profile::Sample*>(reinterpret_cast<char*>(chunk) +
+                                              kChunkHeaderSize);
+  }
+  [[nodiscard]] static const Profile::Sample* absl_nonnull ChunkSamples(
+      const Chunk* absl_nonnull chunk) {
+    return reinterpret_cast<const Profile::Sample*>(
+        reinterpret_cast<const char*>(chunk) + kChunkHeaderSize);
+  }
+
+  [[nodiscard]] Chunk* absl_nonnull AllocateChunk();
+  [[nodiscard]] Profile::Sample* absl_nonnull AllocateSample();
+
+  static std::atomic<size_t> samples_in_use_;
+  static std::atomic<size_t> samples_created_;
+
   ProfileType type_;
   absl::Duration duration_ = absl::ZeroDuration();
   absl::Time start_time_;
   int depth_total_;
-  LinkedSample* all_;
+  Chunk* absl_nullable chunks_;
 };
 
 }  // namespace tcmalloc_internal

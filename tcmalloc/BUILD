@@ -1421,7 +1421,10 @@ create_tcmalloc_testsuite(
     deps = [
         ":malloc_extension",
         ":malloc_hook",
+        "//tcmalloc/internal:allocation_guard",
         "//tcmalloc/internal:logging",
+        "//tcmalloc/internal:page_size",
+        "//tcmalloc/testing:thread_manager",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
