@@ -95,6 +95,8 @@ class FakeHugePageStaticForwarder : private Parameters {
       Parameters::track_broken_hugepages()};
   FakeParameter<HugeRegionAdaptiveRelease> huge_region_adaptive_release{
       Parameters::huge_region_adaptive_release()};
+  FakeParameter<HugeRegionPartialSubrelease> huge_region_partial_subrelease{
+      Parameters::huge_region_partial_subrelease()};
   FakeParameter<MallocExtension::BytesPerSecond> background_release_rate{
       Parameters::background_release_rate()};
   FakeParameter<bool> release_max_filler_pages{

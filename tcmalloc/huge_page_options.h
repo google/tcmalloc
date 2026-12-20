@@ -183,6 +183,27 @@ enum class HugeRegionAdaptiveRelease : bool {
   kEnabled = true,
 };
 
+// Controls whether HugeRegionSet::ReleasePages subreleases contiguous
+// free-and-backed page runs inside partially-allocated hugepages (breaking
+// hugepages when hit_limit is true, for sampled/cold memory, or for runs at
+// least min_free_gap pages past the demand window).
+enum class HugeRegionPartialSubrelease : bool {
+  kDisabled = false,
+  kEnabled = true,
+};
+
+template <typename Sink>
+inline void AbslStringify(Sink& sink, HugeRegionPartialSubrelease v) {
+  switch (v) {
+    case HugeRegionPartialSubrelease::kDisabled:
+      sink.Append("false");
+      return;
+    case HugeRegionPartialSubrelease::kEnabled:
+      sink.Append("true");
+      return;
+  }
+}
+
 enum class ReobserveHugepageBacked : bool {
   kDisabled = false,
   kEnabled = true,

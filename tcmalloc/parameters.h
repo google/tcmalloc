@@ -157,6 +157,15 @@ class Parameters {
     return huge_region_adaptive_release_.load(std::memory_order_relaxed);
   }
 
+  [[nodiscard]] static HugeRegionPartialSubrelease
+  huge_region_partial_subrelease() {
+    return huge_region_partial_subrelease_.load(std::memory_order_relaxed);
+  }
+
+  static void set_huge_region_partial_subrelease(bool value) {
+    TCMalloc_Internal_SetHugeRegionPartialSubrelease(value);
+  }
+
   [[nodiscard]] static HugeRegionUsageOption huge_region_option();
 
   [[nodiscard]] static bool release_max_filler_pages() {
@@ -408,6 +417,7 @@ class Parameters {
   friend void ::TCMalloc_Internal_SetBackSizeThresholdBytes(int32_t v);
   friend void ::TCMalloc_Internal_SetEnableUnfilteredCollapse(bool v);
   friend void ::TCMalloc_Internal_SetHugeRegionAdaptiveReleaseEnabled(bool v);
+  friend void ::TCMalloc_Internal_SetHugeRegionPartialSubrelease(bool v);
   friend void ::TCMalloc_Internal_SetReleaseMaxFillerPages(bool v);
   friend void ::TCMalloc_Internal_SetMinFreeBytesToBreakDenseHugepage(size_t v);
   friend void ::TCMalloc_Internal_SetMinFreeBytesToBreakSparseHugepage(
@@ -452,6 +462,8 @@ class Parameters {
   static std::atomic<MadviseSampledAllocations> madvise_sampled_allocations_;
   static std::atomic<size_t> event_trace_memory_limit_;
   static std::atomic<HugeRegionAdaptiveRelease> huge_region_adaptive_release_;
+  static std::atomic<HugeRegionPartialSubrelease>
+      huge_region_partial_subrelease_;
   static std::atomic<ReleaseStalePages> release_stale_pages_;
   static std::atomic<MallocExtension::BytesPerSecond> background_release_rate_;
   static std::atomic<int64_t> skip_subrelease_short_interval_ns_;

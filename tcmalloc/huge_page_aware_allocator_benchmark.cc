@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -20,6 +21,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <vector>
 
 #include "absl/base/attributes.h"
@@ -30,12 +33,17 @@
 #include "benchmark/benchmark.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/huge_page_aware_allocator.h"
+#include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_pages.h"
+#include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/allocation_guard.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/logging.h"
+#include "tcmalloc/internal/memory_tag.h"
+#include "tcmalloc/internal/numa.h"
 #include "tcmalloc/internal/page_size.h"
 #include "tcmalloc/internal/sysinfo.h"
+#include "tcmalloc/internal/system_allocator.h"
 #include "tcmalloc/page_allocator_interface.h"
 #include "tcmalloc/pages.h"
 #include "tcmalloc/span.h"
@@ -295,6 +303,168 @@ static void BM_ContendedSmallAllocFree(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations());
 }
 BENCHMARK(BM_ContendedSmallAllocFree)->ThreadRange(1, 16)->UseRealTime();
+
+class BenchmarkNoopUnback final : public MemoryModifyFunction {
+ public:
+  MemoryModifyStatus operator()(Range r) override {
+    return {.success = true, .error_number = 0};
+  }
+};
+
+class BenchmarkNoopTag final : public MemoryTagFunction {
+ public:
+  void operator()(Range r, std::optional<absl::string_view> name) override {}
+};
+
+// Benchmarks HugeRegion MaybeGet + Put hot-path latency for 1.5 MiB spans with
+// partial subrelease disabled (arg=0) vs enabled (arg=1, with prior partial
+// holes present in the region).
+static void BM_HugeRegionAllocFree(benchmark::State& state) {
+  const bool partial_enabled = state.range(0) != 0;
+  BenchmarkNoopUnback unback;
+  BenchmarkNoopTag tag;
+  const HugePage base = HugePageContaining(reinterpret_cast<void*>(
+      uintptr_t{static_cast<uint8_t>(MemoryTag::kNormal)} << kTagShift));
+  auto region = std::make_unique<HugeRegion>(
+      HugeRange{base, HugeRegion::size()}, unback, tag);
+
+  const Length span_len = (kPagesPerHugePage * 3) / 4;  // 1.5 MiB
+  constexpr int kSpans = 64;
+  std::vector<Range> spans;
+  spans.reserve(kSpans);
+  for (int i = 0; i < kSpans; ++i) {
+    PageId p;
+    bool from_released = false;
+    TC_CHECK(region->MaybeGet(span_len, &p, &from_released));
+    spans.emplace_back(p, span_len);
+  }
+  for (int i = 1; i < kSpans; i += 2) {
+    region->Put(spans[i], /*release=*/false, [] {});
+  }
+  if (partial_enabled) {
+    (void)region->ReleasePartial(
+        region->size().in_pages(),
+        HugeRegion::kDefaultPartialSubreleaseMinFreeGap,
+        HugeRegionAdaptiveRelease::kEnabled, [] {},
+        [](HugeLength, HugeLength) {});
+  }
+
+  for (auto _ : state) {
+    PageId p;
+    bool from_released = false;
+    TC_CHECK(region->MaybeGet(span_len, &p, &from_released));
+    benchmark::DoNotOptimize(p);
+    benchmark::DoNotOptimize(from_released);
+    region->Put(Range(p, span_len), /*release=*/false, [] {});
+  }
+
+  for (int i = 0; i < kSpans; i += 2) {
+    region->Put(spans[i], /*release=*/false, [] {});
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_HugeRegionAllocFree)->Arg(0)->Arg(1);
+
+// Measures real-memory partial-hugepage RSS reclamation (MADV_DONTNEED +
+// mincore) for staggered 1.5 MiB spans with partial subrelease disabled (arg=0)
+// vs enabled (arg=1).
+static void BM_HugeRegionPartialRss(benchmark::State& state) {
+  const bool partial_enabled = state.range(0) != 0;
+  const size_t kRegionBytes = HugeRegion::size().in_bytes();
+  NumaTopology<1, 1> topology;
+  topology.Init();
+  SystemAllocator<NumaTopology<1, 1>, 1> sys_allocator(topology, kHugePageSize);
+  void* base = sys_allocator.MmapAligned(kRegionBytes, kHugePageSize,
+                                         MemoryTag::kNormal);
+  TC_CHECK_NE(base, nullptr);
+  TC_CHECK_EQ(mprotect(base, kRegionBytes, PROT_READ | PROT_WRITE), 0);
+  (void)madvise(base, kRegionBytes, MADV_NOHUGEPAGE);
+
+  class RealUnback final : public MemoryModifyFunction {
+   public:
+    MemoryModifyStatus operator()(Range r) override {
+      const int rc = madvise(r.start_addr(), r.in_bytes(), MADV_DONTNEED);
+      return {.success = rc == 0, .error_number = rc == 0 ? 0 : errno};
+    }
+  };
+  RealUnback unback;
+  BenchmarkNoopTag tag;
+
+  const Length span_len = (kPagesPerHugePage * 3) / 4;  // 1.5 MiB
+  constexpr int kSpans = 64;                            // 96 MiB total
+  const size_t touched_bytes = (span_len * kSpans).in_bytes();
+  const size_t hw_page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::vector<unsigned char> mincore_vec(touched_bytes / hw_page, 0);
+
+  auto count_resident_bytes = [&]() -> double {
+    TC_CHECK_EQ(mincore(base, touched_bytes, mincore_vec.data()), 0);
+    size_t resident = 0;
+    for (unsigned char b : mincore_vec) {
+      if (b & 1) ++resident;
+    }
+    return static_cast<double>(resident * hw_page);
+  };
+
+  double last_rss_before = 0.0;
+  double last_rss_after = 0.0;
+  for (auto _ : state) {
+    state.PauseTiming();
+    auto region = std::make_unique<HugeRegion>(
+        HugeRange{HugePageContaining(base), HugeRegion::size()}, unback, tag);
+    std::vector<Range> spans;
+    spans.reserve(kSpans);
+    for (int i = 0; i < kSpans; ++i) {
+      PageId p;
+      bool from_released = false;
+      TC_CHECK(region->MaybeGet(span_len, &p, &from_released));
+      spans.emplace_back(p, span_len);
+      uint8_t* ptr = static_cast<uint8_t*>(p.start_addr());
+      for (size_t off = 0; off < span_len.in_bytes(); off += hw_page) {
+        ptr[off] = 1;
+      }
+    }
+    for (int i = 1; i < kSpans; i += 2) {
+      region->Put(spans[i], /*release=*/false, [] {});
+    }
+    last_rss_before = count_resident_bytes();
+    state.ResumeTiming();
+
+    Length released = region
+                          ->Release(region->size().in_pages(),
+                                    HugeRegionAdaptiveRelease::kEnabled, [] {})
+                          .in_pages();
+    if (partial_enabled) {
+      released += region
+                      ->ReleasePartial(
+                          region->size().in_pages(),
+                          HugeRegion::kDefaultPartialSubreleaseMinFreeGap,
+                          HugeRegionAdaptiveRelease::kEnabled, [] {},
+                          [](HugeLength, HugeLength) {})
+                      .pages_released;
+    }
+    benchmark::DoNotOptimize(released);
+
+    state.PauseTiming();
+    last_rss_after = count_resident_bytes();
+    for (int i = 0; i < kSpans; i += 2) {
+      region->Put(spans[i], /*release=*/false, [] {});
+    }
+    (void)madvise(base, touched_bytes, MADV_DONTNEED);
+    state.ResumeTiming();
+  }
+
+  state.counters["rss_before_mib"] = last_rss_before / (1024.0 * 1024.0);
+  state.counters["rss_after_mib"] = last_rss_after / (1024.0 * 1024.0);
+  state.counters["rss_drop_mib"] =
+      (last_rss_before - last_rss_after) / (1024.0 * 1024.0);
+  state.counters["rss_drop_pct"] =
+      last_rss_before > 0
+          ? 100.0 * (last_rss_before - last_rss_after) / last_rss_before
+          : 0.0;
+
+  TC_CHECK_EQ(munmap(base, kRegionBytes), 0);
+}
+BENCHMARK(BM_HugeRegionPartialRss)->Arg(0)->Arg(1)->Iterations(5);
 
 }  // namespace
 }  // namespace tcmalloc_internal
