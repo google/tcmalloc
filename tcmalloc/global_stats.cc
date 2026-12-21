@@ -26,6 +26,7 @@
 #include "absl/time/time.h"
 #include "tcmalloc/arena.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
 #include "tcmalloc/experiment.h"
@@ -737,6 +738,12 @@ void DumpStats(Printer& out, int level) {
 
     out.printf("PARAMETER tcmalloc_fix_max_capacity_bug %d\n",
                Parameters::fix_max_capacity_bug());
+    out.printf("PARAMETER tcmalloc_cfl_hugepage_occupancy_prioritization %d\n",
+               Parameters::cfl_hugepage_occupancy_prioritization() ==
+                       central_freelist_internal::
+                           CflHugepageOccupancyPrioritization::kEnabled
+                   ? 1
+                   : 0);
   }
 }
 
@@ -1022,6 +1029,10 @@ void DumpStatsInPbtxt(Printer& out, int level) {
 
   region.PrintBool("tcmalloc_fix_max_capacity_bug",
                    Parameters::fix_max_capacity_bug());
+  region.PrintBool("tcmalloc_cfl_hugepage_occupancy_prioritization",
+                   Parameters::cfl_hugepage_occupancy_prioritization() ==
+                       central_freelist_internal::
+                           CflHugepageOccupancyPrioritization::kEnabled);
 }
 
 bool GetNumericProperty(const char* name_data, size_t name_size,

@@ -21,6 +21,7 @@
 #include <cstdint>
 
 #include "absl/time/time.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/logging.h"
@@ -355,6 +356,16 @@ class Parameters {
 
   [[nodiscard]] static bool fix_max_capacity_bug();
 
+  // NOTE: There is no setter, as this is read once during CentralFreeList::Init
+  // and can only be activated through experiments.
+  // TODO: b/598219559 - Remove this function once the experiment is cleaned up.
+  [[nodiscard]] static central_freelist_internal::
+      CflHugepageOccupancyPrioritization
+      cfl_hugepage_occupancy_prioritization() {
+    return cfl_hugepage_occupancy_prioritization_.load(
+        std::memory_order_relaxed);
+  }
+
   [[nodiscard]] static HeapPartitioningMode heap_partitioning_mode();
 
   // TODO: b/527473378 - Remove this function once the experiment is cleaned up.
@@ -475,6 +486,9 @@ class Parameters {
   static std::atomic<CapacityControlMode> capacity_pi_;
   static std::atomic<float> capacity_multi_span_lambda_;
   static std::atomic<float> capacity_single_span_lambda_;
+  static std::atomic<
+      central_freelist_internal::CflHugepageOccupancyPrioritization>
+      cfl_hugepage_occupancy_prioritization_;
 };
 
 }  // namespace tcmalloc_internal

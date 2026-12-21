@@ -25,6 +25,7 @@
 #include "absl/base/internal/spinlock.h"
 #include "absl/time/time.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
 #include "tcmalloc/experiment.h"
@@ -199,6 +200,13 @@ void Parameters::InitializeFromExperiments() {
   }
 
   if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_CFL_HUGEPAGE_OCCUPANCY_PRIORITIZATION)) {
+    cfl_hugepage_occupancy_prioritization_.store(
+        central_freelist_internal::CflHugepageOccupancyPrioritization::kEnabled,
+        std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
           Experiment::
               TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K)) {
     min_free_bytes_to_break_dense_hugepage_.store(128 * 1024,
@@ -361,6 +369,11 @@ ABSL_CONST_INIT std::atomic<float> Parameters::capacity_multi_span_lambda_(
     0.17f);
 ABSL_CONST_INIT std::atomic<float> Parameters::capacity_single_span_lambda_(
     1.0f);
+ABSL_CONST_INIT
+std::atomic<central_freelist_internal::CflHugepageOccupancyPrioritization>
+    Parameters::cfl_hugepage_occupancy_prioritization_(
+        central_freelist_internal::CflHugepageOccupancyPrioritization::
+            kDisabled);
 
 static std::atomic<bool>& fix_max_capacity_bug_enabled() {
   ABSL_CONST_INIT static absl::once_flag flag;

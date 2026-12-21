@@ -575,8 +575,7 @@ class ABSL_CACHELINE_ALIGNED TransferCacheManagerBase {
     for (int i = 0; i < kNumClasses; ++i) {
       new (&cache_[i].freelist) FreeList();
       cache_[i].freelist.Init(
-          i, central_freelist_internal::CflHugepageOccupancyPrioritization::
-                 kDisabled);
+          i, Parameters::cfl_hugepage_occupancy_prioritization());
     }
   }
 

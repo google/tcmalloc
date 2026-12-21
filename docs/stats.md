@@ -974,6 +974,7 @@ PARAMETER tcmalloc_cpu_cache_touched 16
 PARAMETER max_tcmalloc_cpu_cache_touched 31
 PARAMETER tcmalloc_enable_unfiltered_collapse 0
 PARAMETER tcmalloc_release_stale_pages 0
+PARAMETER tcmalloc_cfl_hugepage_occupancy_prioritization 0
 ```
 
 *   **Configured limits and related statistics:** Shows the configured soft and

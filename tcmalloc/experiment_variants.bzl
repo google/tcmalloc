@@ -23,6 +23,12 @@ experiment_variants = [
         "env": {"BORG_EXPERIMENTS": "TCMALLOC_PGHO_EXPERIMENT"},
     },
     {
+        "name": "tcmalloc_cfl_hugepage_occupancy_prioritization",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_CFL_HUGEPAGE_OCCUPANCY_PRIORITIZATION"},
+    },
+    {
         "name": "tcmalloc_demand_cycle_60s",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],

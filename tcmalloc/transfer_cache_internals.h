@@ -105,8 +105,7 @@ class ABSL_CACHELINE_ALIGNED TransferCache {
         forwarder_(),
         max_capacity_(capacity.max_capacity) {
     freelist().Init(size_class,
-                    central_freelist_internal::
-                        CflHugepageOccupancyPrioritization::kDisabled);
+                    Parameters::cfl_hugepage_occupancy_prioritization());
     slots_ = max_capacity_ != 0
                  ? reinterpret_cast<void**>(forwarder_.Alloc(
                        ArenaAlloc::kTransferCache,
