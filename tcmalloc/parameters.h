@@ -63,8 +63,6 @@ class Parameters {
   [[nodiscard]] static bool hpaa_subrelease();
   static void set_hpaa_subrelease(bool value);
 
-  [[nodiscard]] static bool use_all_buckets_for_few_object_spans_in_cfl();
-
   [[nodiscard]] static int64_t guarded_sampling_interval() {
     return guarded_sampling_interval_.load(std::memory_order_relaxed);
   }
