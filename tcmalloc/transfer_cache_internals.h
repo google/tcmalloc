@@ -104,8 +104,15 @@ class ABSL_CACHELINE_ALIGNED TransferCache {
         slots_(nullptr),
         forwarder_(),
         max_capacity_(capacity.max_capacity) {
-    freelist().Init(size_class,
-                    Parameters::cfl_hugepage_occupancy_prioritization());
+    // Cold size classes are backed by MADV_NOHUGEPAGE (4 KiB) pages, where
+    // returning any span already allows subrelease without draining a 2 MiB
+    // hugepage, so keep pure span-utilization prioritization.
+    const auto prioritization =
+        IsColdSizeClass(size_class)
+            ? central_freelist_internal::CflHugepageOccupancyPrioritization::
+                  kDisabled
+            : Parameters::cfl_hugepage_occupancy_prioritization();
+    freelist().Init(size_class, prioritization);
     slots_ = max_capacity_ != 0
                  ? reinterpret_cast<void**>(forwarder_.Alloc(
                        ArenaAlloc::kTransferCache,

@@ -509,6 +509,9 @@ inline void CentralFreeList<Forwarder>::Init(
       objects_per_span_ <= 2 * SpanPriority::kNumLists;
 
   TC_ASSERT_LE(absl::bit_width(objects_per_span_), kSpanUtilBucketCapacity);
+  TC_ASSERT(!IsColdSizeClass(size_class) ||
+            cfl_hugepage_occupancy_prioritization ==
+                CflHugepageOccupancyPrioritization::kDisabled);
   cfl_hugepage_occupancy_prioritization_ =
       cfl_hugepage_occupancy_prioritization;
 }

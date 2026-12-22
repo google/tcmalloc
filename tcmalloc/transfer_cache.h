@@ -574,8 +574,14 @@ class ABSL_CACHELINE_ALIGNED TransferCacheManagerBase {
   void Init() {
     for (int i = 0; i < kNumClasses; ++i) {
       new (&cache_[i].freelist) FreeList();
-      cache_[i].freelist.Init(
-          i, Parameters::cfl_hugepage_occupancy_prioritization());
+      // Cold size classes use MADV_NOHUGEPAGE (4 KiB) pages, so keep pure
+      // span-utilization prioritization.
+      const auto prioritization =
+          IsColdSizeClass(i)
+              ? central_freelist_internal::CflHugepageOccupancyPrioritization::
+                    kDisabled
+              : Parameters::cfl_hugepage_occupancy_prioritization();
+      cache_[i].freelist.Init(i, prioritization);
     }
   }
 
