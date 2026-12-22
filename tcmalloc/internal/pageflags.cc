@@ -122,10 +122,10 @@ void UpdateBitmapRun(bool cond, int i, int& run_start,
 }  // namespace
 
 PageFlags::PageFlags()
-    : fd_(signal_safe_open("/proc/self/pageflags", O_RDONLY)) {}
+    : fd_(signal_safe_open("/proc/self/pageflags", O_RDONLY | O_CLOEXEC)) {}
 
 PageFlags::PageFlags(const char* const alternate_filename)
-    : fd_(signal_safe_open(alternate_filename, O_RDONLY)) {
+    : fd_(signal_safe_open(alternate_filename, O_RDONLY | O_CLOEXEC)) {
   if (fd_ == -1) {
     TC_LOG("Could not open %s (errno %d)", alternate_filename, errno);
   }
@@ -352,7 +352,7 @@ PageFlagsBase::PageFlagsBitmaps PageFlags::GetSinglePageBitmaps(
 uint64_t PageFlags::MaybeReadStaleScanSeconds(const char* filename) {
   if (cached_scan_seconds_ != 0) return cached_scan_seconds_;
 
-  int fd = signal_safe_open(filename, O_RDONLY);
+  int fd = signal_safe_open(filename, O_RDONLY | O_CLOEXEC);
   if (fd == -1) {
     TC_LOG("could not open %s (errno %d)", filename, errno);
     return 0;

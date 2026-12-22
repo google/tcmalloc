@@ -137,7 +137,7 @@ void Update(const uint64_t input, const size_t size, const size_t page_index,
 }  // namespace
 
 ResidencyPageMap::ResidencyPageMap()
-    : fd_(signal_safe_open("/proc/self/pagemap", O_RDONLY)) {
+    : fd_(signal_safe_open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC)) {
   TC_CHECK_GE(sizeof(buf_), kSizeOfHugepageInPagemap,
               "Buffer size is not large enough to hold the pagemap entries");
   TC_CHECK_LE(kHardwarePagesInHugePage, kMaxResidencyBits,
@@ -146,7 +146,7 @@ ResidencyPageMap::ResidencyPageMap()
 }
 
 ResidencyPageMap::ResidencyPageMap(const char* const alternate_filename)
-    : fd_(signal_safe_open(alternate_filename, O_RDONLY)) {
+    : fd_(signal_safe_open(alternate_filename, O_RDONLY | O_CLOEXEC)) {
   TC_CHECK_GE(sizeof(buf_), kSizeOfHugepageInPagemap,
               "Buffer size is not large enough to hold the pagemap entries");
   TC_CHECK_LE(kHardwarePagesInHugePage, kMaxResidencyBits,
