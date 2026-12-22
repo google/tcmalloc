@@ -107,12 +107,6 @@ experiment_variants = [
         "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_SUBRELEASE_ORDER_BY_ALLOCATION_TIME"},
     },
     {
-        "name": "tcmalloc_track_broken_hugepages",
-        "malloc": "//tcmalloc",
-        "deps": ["//tcmalloc:common_8k_pages"],
-        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_TRACK_BROKEN_HUGEPAGES"},
-    },
-    {
         "name": "tcmalloc_capacity_pi",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],
