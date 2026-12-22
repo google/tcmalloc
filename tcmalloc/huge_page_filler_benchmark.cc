@@ -154,11 +154,11 @@ class FillerHeap {
 
   void Treat(ReobserveHugepageBacked reobserve) ABSL_NO_THREAD_SAFETY_ANALYSIS {
     pageheap_lock.lock();
-    filler_.TreatHugepageTrackers(
-        EnableCollapse::kDisabled, EnableUnfilteredCollapse::kDisabled,
-        ReleaseStalePages::kDisabled, PreserveDonatedOnCollapse::kDisabled,
-        CollapseReleasedHugePages::kDisabled, reobserve, &pageflags_,
-        &residency_);
+    filler_.TreatHugepageTrackers(EnableCollapse::kDisabled,
+                                  EnableUnfilteredCollapse::kDisabled,
+                                  PreserveDonatedOnCollapse::kDisabled,
+                                  CollapseReleasedHugePages::kDisabled,
+                                  reobserve, &pageflags_, &residency_);
     pageheap_lock.unlock();
   }
 

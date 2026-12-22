@@ -213,13 +213,6 @@ TEST_F(GetStatsTest, Pbtxt) {
     EXPECT_THAT(buf, ContainsRegex("max_cpu_cache_touched: [0-9]+"));
   }
 
-  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                       "tcmalloc_release_stale_pages: ",
-                       Parameters::release_stale_pages() ==
-                               tcmalloc_internal::ReleaseStalePages::kEnabled
-                           ? "true"
-                           : "false")));
-
   EXPECT_THAT(buf, HasSubstr("tcmalloc_reobserve_hugepage_backed: false"));
 
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
@@ -480,12 +473,6 @@ TEST_F(GetStatsTest, Parameters) {
                     "min_hot_access_hint: ",
                     static_cast<int>(Parameters::min_hot_access_hint()))));
 
-    EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                         "PARAMETER tcmalloc_release_stale_pages ",
-                         Parameters::release_stale_pages() ==
-                                 tcmalloc_internal::ReleaseStalePages::kEnabled
-                             ? 1
-                             : 0)));
     EXPECT_THAT(buf,
                 HasSubstr(R"(PARAMETER tcmalloc_reobserve_hugepage_backed 0)"));
 

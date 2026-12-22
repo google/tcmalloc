@@ -366,11 +366,6 @@ class Parameters {
 
   [[nodiscard]] static HeapPartitioningMode heap_partitioning_mode();
 
-  // TODO: b/527473378 - Remove this function once the experiment is cleaned up.
-  [[nodiscard]] static ReleaseStalePages release_stale_pages() {
-    return release_stale_pages_.load(std::memory_order_relaxed);
-  }
-
   // NOTE: There is no setter, as we cannot change to and from PI mode at
   // runtime; this can only be activated through experiments.
   [[nodiscard]] static CapacityControlMode capacity_pi() {
@@ -461,7 +456,6 @@ class Parameters {
   static std::atomic<MadviseSampledAllocations> madvise_sampled_allocations_;
   static std::atomic<size_t> event_trace_memory_limit_;
   static std::atomic<HugeRegionAdaptiveRelease> huge_region_adaptive_release_;
-  static std::atomic<ReleaseStalePages> release_stale_pages_;
   static std::atomic<MallocExtension::BytesPerSecond> background_release_rate_;
   static std::atomic<int64_t> skip_subrelease_short_interval_ns_;
   static std::atomic<int64_t> skip_subrelease_long_interval_ns_;

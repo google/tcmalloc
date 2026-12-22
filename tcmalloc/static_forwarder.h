@@ -95,7 +95,6 @@ class StaticForwarder : private Parameters {
   using Parameters::preserve_donated_on_collapse;
   using Parameters::release_max_filler_pages;
   using Parameters::release_partial_alloc_pages;
-  using Parameters::release_stale_pages;
   using Parameters::reobserve_hugepage_backed;
   using Parameters::round_enormous_allocs_to_hugepage;
   using Parameters::subrelease_order_by_allocation_time;

@@ -554,17 +554,6 @@ struct SetFillerPreferReleasedOverDonated {
   }
 };
 
-struct SetEnableReleaseStalePages {
-  bool value;
-
-  void Perform(State& state) const;
-
-  template <typename Sink>
-  friend void AbslStringify(Sink& sink, const SetEnableReleaseStalePages& s) {
-    absl::Format(&sink, "SetEnableReleaseStalePages{.value=%v}", s.value);
-  }
-};
-
 struct SetCollapseReleasedHugepages {
   bool value;
 
@@ -707,11 +696,11 @@ using ParamOp = std::variant<
     SetHugeRegionAdaptiveRelease, SetAllocateSucceeds, SetBackAllocations,
     SetBackSizeThresholdBytes, ReentrantSubprogram, SetEnableUnfilteredCollapse,
     SetReleaseMaxFillerPages, SetPreferBackedFillerPages,
-    SetFillerPreferReleasedOverDonated, SetEnableReleaseStalePages,
-    SetCollapseReleasedHugepages, SetMadvNoHugepageHugeRegions,
-    SetReobserveHugepageBacked, UpdateBitmaps, SetUsageLimitPressure,
-    SetMinFreePagesToBreakDenseHugepage, SetMinFreePagesToBreakSparseHugepage,
-    SetSubreleaseOrderByAllocationTime, SetRoundEnormousAllocsToHugepage>;
+    SetFillerPreferReleasedOverDonated, SetCollapseReleasedHugepages,
+    SetMadvNoHugepageHugeRegions, SetReobserveHugepageBacked, UpdateBitmaps,
+    SetUsageLimitPressure, SetMinFreePagesToBreakDenseHugepage,
+    SetMinFreePagesToBreakSparseHugepage, SetSubreleaseOrderByAllocationTime,
+    SetRoundEnormousAllocsToHugepage>;
 
 template <typename Sink>
 void AbslStringify(Sink& sink, const ParamOp& p) {
@@ -1389,11 +1378,6 @@ void SetFillerPreferReleasedOverDonated::Perform(State& state) const {
             : PreferReleasedOverDonated::kDisabled);
 }
 
-void SetEnableReleaseStalePages::Perform(State& state) const {
-  state.allocator.forwarder().release_stale_pages.set(
-      value ? ReleaseStalePages::kEnabled : ReleaseStalePages::kDisabled);
-}
-
 void SetCollapseReleasedHugepages::Perform(State& state) const {
   state.allocator.forwarder().collapse_released_hugepages.set(
       value ? CollapseReleasedHugePages::kEnabled
@@ -1591,8 +1575,6 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
       fuzztest::Map(
           [](SetFillerPreferReleasedOverDonated s) { return ChangeParam{s}; },
           fuzztest::Arbitrary<SetFillerPreferReleasedOverDonated>()),
-      fuzztest::Map([](SetEnableReleaseStalePages s) { return ChangeParam{s}; },
-                    fuzztest::Arbitrary<SetEnableReleaseStalePages>()),
       fuzztest::Map(
           [](SetCollapseReleasedHugepages s) { return ChangeParam{s}; },
           fuzztest::Arbitrary<SetCollapseReleasedHugepages>()),

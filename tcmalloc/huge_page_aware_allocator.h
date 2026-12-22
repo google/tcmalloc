@@ -1036,8 +1036,6 @@ inline void HugePageAwareAllocator<Forwarder>::TreatHugepageTrackers(
     Residency* residency) {
   const EnableUnfilteredCollapse enable_unfiltered_collapse =
       forwarder_.enable_unfiltered_collapse();
-  const ReleaseStalePages release_stale_pages =
-      forwarder_.release_stale_pages();
   const PreserveDonatedOnCollapse preserve_donated_on_collapse =
       forwarder_.preserve_donated_on_collapse();
   const CollapseReleasedHugePages collapse_released =
@@ -1046,9 +1044,8 @@ inline void HugePageAwareAllocator<Forwarder>::TreatHugepageTrackers(
       forwarder_.reobserve_hugepage_backed();
   PageHeapSpinLockHolder l;
   filler_.TreatHugepageTrackers(
-      enable_collapse, enable_unfiltered_collapse, release_stale_pages,
-      preserve_donated_on_collapse, collapse_released,
-      reobserve_hugepage_backed, pageflags, residency);
+      enable_collapse, enable_unfiltered_collapse, preserve_donated_on_collapse,
+      collapse_released, reobserve_hugepage_backed, pageflags, residency);
   DrainFreedTrackers();
 }
 

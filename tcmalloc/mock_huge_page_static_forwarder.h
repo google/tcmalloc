@@ -112,8 +112,6 @@ class FakeHugePageStaticForwarder : private Parameters {
   FakeParameter<SubreleaseOrderByAllocationTime>
       subrelease_order_by_allocation_time{
           Parameters::subrelease_order_by_allocation_time()};
-  FakeParameter<ReleaseStalePages> release_stale_pages{
-      Parameters::release_stale_pages()};
   FakeParameter<MadviseRegionsNoHugepage> madvise_cold_regions_nohugepage{
       Parameters::madvise_cold_regions_nohugepage()};
   FakeParameter<ReobserveHugepageBacked> reobserve_hugepage_backed{

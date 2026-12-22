@@ -425,7 +425,6 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
       EnableCollapse enable_collapse,
       SubreleaseUnbackedMode subrelease_unbacked_mode,
       EnableUnfilteredCollapse enable_unfiltered_collapse,
-      ReleaseStalePages release_stale_pages,
       PreserveDonatedOnCollapse preserve_donated_on_collapse,
       CollapseReleasedHugePages collapse_released,
       ReobserveHugepageBacked reobserve_hugepage_backed)
@@ -437,7 +436,6 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
         enable_collapse_(enable_collapse),
         subrelease_unbacked_mode_(subrelease_unbacked_mode),
         enable_unfiltered_collapse_(enable_unfiltered_collapse),
-        release_stale_pages_(release_stale_pages),
         preserve_donated_on_collapse_(preserve_donated_on_collapse),
         collapse_released_(collapse_released),
         reobserve_hugepage_backed_(reobserve_hugepage_backed),
@@ -766,8 +764,7 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
       if (released_length > Length(0)) {
         treatment_stats_.treated_pages_subreleased += released_length;
       }
-    } else if (release_stale_pages_ == ReleaseStalePages::kEnabled &&
-               !state.stale.IsZero()) {
+    } else if (!state.stale.IsZero()) {
       Length released_length = page_filler_.HandleReleaseFree(&tracker);
       if (released_length > Length(0)) {
         treatment_stats_.treated_pages_stale_subreleased += released_length;
@@ -847,7 +844,6 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
   SubreleaseUnbackedMode subrelease_unbacked_mode_;
 
   EnableUnfilteredCollapse enable_unfiltered_collapse_;
-  ReleaseStalePages release_stale_pages_;
   PreserveDonatedOnCollapse preserve_donated_on_collapse_;
   CollapseReleasedHugePages collapse_released_;
   ReobserveHugepageBacked reobserve_hugepage_backed_;

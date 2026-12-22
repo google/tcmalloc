@@ -277,8 +277,6 @@ TEST(StaticForwarderTest, Parameters) {
             Parameters::release_max_filler_pages());
   EXPECT_EQ(ProdForwarder::release_partial_alloc_pages(),
             Parameters::release_partial_alloc_pages());
-  EXPECT_EQ(ProdForwarder::release_stale_pages(),
-            Parameters::release_stale_pages());
   EXPECT_EQ(ProdForwarder::subrelease_order_by_allocation_time(),
             Parameters::subrelease_order_by_allocation_time());
   EXPECT_EQ(ProdForwarder::subrelease_unbacked_hugepages(),

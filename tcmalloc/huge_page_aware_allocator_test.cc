@@ -1851,9 +1851,6 @@ TEST_P(HugePageAwareAllocatorTest, StressCollapse) {
       allocator_->forwarder().enable_unfiltered_collapse.set(
           absl::Bernoulli(rng, 0.5) ? EnableUnfilteredCollapse::kEnabled
                                     : EnableUnfilteredCollapse::kDisabled);
-      allocator_->forwarder().release_stale_pages.set(
-          absl::Bernoulli(rng, 0.5) ? ReleaseStalePages::kEnabled
-                                    : ReleaseStalePages::kDisabled);
       allocator_->forwarder().preserve_donated_on_collapse.set(
           absl::Bernoulli(rng, 0.5) ? PreserveDonatedOnCollapse::kEnabled
                                     : PreserveDonatedOnCollapse::kDisabled);

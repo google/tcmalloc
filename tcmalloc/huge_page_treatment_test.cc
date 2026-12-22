@@ -353,7 +353,7 @@ TEST_F(HugePageTreatmentRealMemoryTest,
     PageHeapSpinLockHolder l;
     filler_.TreatHugepageTrackers(
         EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-        ReleaseStalePages::kDisabled, PreserveDonatedOnCollapse::kDisabled,
+        PreserveDonatedOnCollapse::kDisabled,
         CollapseReleasedHugePages::kDisabled,
         ReobserveHugepageBacked::kDisabled, &pageflags_, &residency_);
     EXPECT_EQ(filler_.GetHugePageTreatmentStats().collapse_succeeded,
@@ -378,7 +378,7 @@ TEST_F(HugePageTreatmentRealMemoryTest,
     ASSERT_EQ(madvise(backing_.ptr, kHugePageSize, MADV_HUGEPAGE), 0) << errno;
     filler_.TreatHugepageTrackers(
         EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-        ReleaseStalePages::kDisabled, PreserveDonatedOnCollapse::kDisabled,
+        PreserveDonatedOnCollapse::kDisabled,
         CollapseReleasedHugePages::kEnabled, ReobserveHugepageBacked::kDisabled,
         &pageflags_, &residency_);
   }
@@ -452,7 +452,7 @@ TEST_F(HugePageTreatmentRealMemoryTest,
     PageHeapSpinLockHolder l;
     filler_.TreatHugepageTrackers(
         EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-        ReleaseStalePages::kDisabled, PreserveDonatedOnCollapse::kDisabled,
+        PreserveDonatedOnCollapse::kDisabled,
         CollapseReleasedHugePages::kDisabled,
         ReobserveHugepageBacked::kDisabled, &pageflags_, &residency_);
     EXPECT_EQ(filler_.GetHugePageTreatmentStats().collapse_attempted,
@@ -472,7 +472,7 @@ TEST_F(HugePageTreatmentRealMemoryTest,
     ASSERT_EQ(madvise(backing_.ptr, kHugePageSize, MADV_HUGEPAGE), 0) << errno;
     filler_.TreatHugepageTrackers(
         EnableCollapse::kEnabled, EnableUnfilteredCollapse::kEnabled,
-        ReleaseStalePages::kDisabled, PreserveDonatedOnCollapse::kDisabled,
+        PreserveDonatedOnCollapse::kDisabled,
         CollapseReleasedHugePages::kDisabled,
         ReobserveHugepageBacked::kDisabled, &pageflags_, &residency_);
   }

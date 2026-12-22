@@ -54,11 +54,6 @@ enum class CollapseReleasedHugePages : bool {
   kEnabled = true,
 };
 
-enum class ReleaseStalePages : bool {
-  kDisabled = false,
-  kEnabled = true,
-};
-
 enum class MadviseRegionsNoHugepage : bool {
   kDisabled = false,
   kEnabled = true,

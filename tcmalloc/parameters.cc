@@ -126,26 +126,6 @@ static std::atomic<bool>& hpaa_subrelease_ptr() {
   return v;
 }
 
-extern "C" ABSL_ATTRIBUTE_WEAK bool default_want_disable_release_stale_pages();
-
-static ReleaseStalePages want_release_stale_pages() {
-  if (default_want_disable_release_stale_pages != nullptr) {
-    return ReleaseStalePages::kDisabled;
-  }
-  const char* e = thread_safe_getenv("TCMALLOC_DISABLE_RELEASE_STALE_PAGES");
-  if (e) {
-    switch (e[0]) {
-      case '0':
-        return ReleaseStalePages::kEnabled;
-      case '1':
-        return ReleaseStalePages::kDisabled;
-      default:
-        TC_BUG("bad env var '%s'", e);
-    }
-  }
-  return ReleaseStalePages::kEnabled;
-}
-
 void Parameters::InitializeFromExperiments() {
   // TCMALLOC_INTERNAL_SMALL_BUT_SLOW disables skip-subrelease by setting all
   // intervals to zero to minimize memory footprint; avoid re-enabling it here.
@@ -237,9 +217,6 @@ void Parameters::InitializeFromExperiments() {
   if (IsExperimentActive(Experiment::TEST_ONLY_TCMALLOC_CAPACITY_PI)) {
     capacity_pi_.store(CapacityControlMode::kPI, std::memory_order_relaxed);
   }
-
-  release_stale_pages_.store(want_release_stale_pages(),
-                             std::memory_order_relaxed);
 }
 
 uint64_t Parameters::heap_size_hard_limit() {
@@ -359,8 +336,6 @@ ABSL_CONST_INIT std::atomic<size_t> Parameters::event_trace_memory_limit_(
 ABSL_CONST_INIT std::atomic<HugeRegionAdaptiveRelease>
     Parameters::huge_region_adaptive_release_(
         HugeRegionAdaptiveRelease::kEnabled);
-ABSL_CONST_INIT std::atomic<ReleaseStalePages> Parameters::release_stale_pages_(
-    ReleaseStalePages::kEnabled);
 
 ABSL_CONST_INIT std::atomic<CapacityControlMode> Parameters::capacity_pi_(
     CapacityControlMode::kClassic);

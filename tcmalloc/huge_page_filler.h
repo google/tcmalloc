@@ -707,7 +707,6 @@ class HugePageFiller {
   void TreatHugepageTrackers(
       EnableCollapse enable_collapse,
       EnableUnfilteredCollapse enable_unfiltered_collapse,
-      ReleaseStalePages release_stale_pages,
       PreserveDonatedOnCollapse preserve_donated_on_collapse,
       CollapseReleasedHugePages collapse_released,
       ReobserveHugepageBacked reobserve_hugepage_backed,
@@ -1820,7 +1819,6 @@ template <class TrackerType>
 inline void HugePageFiller<TrackerType>::TreatHugepageTrackers(
     EnableCollapse enable_collapse,
     EnableUnfilteredCollapse enable_unfiltered_collapse,
-    ReleaseStalePages release_stale_pages,
     PreserveDonatedOnCollapse preserve_donated_on_collapse,
     CollapseReleasedHugePages collapse_released,
     ReobserveHugepageBacked reobserve_hugepage_backed, PageFlagsBase* pageflags,
@@ -1836,7 +1834,7 @@ inline void HugePageFiller<TrackerType>::TreatHugepageTrackers(
   HugePageUnbackedTrackerTreatment<TrackerType> unbacked_tracker_treatment(
       clock_, pageflags, residency, collapse_, *this, enable_collapse,
       subrelease_unbacked_mode_, enable_unfiltered_collapse,
-      release_stale_pages, preserve_donated_on_collapse, collapse_released,
+      preserve_donated_on_collapse, collapse_released,
       reobserve_hugepage_backed);
 
   // Collect up to kTotalTrackersToScan trackers from our lists.
