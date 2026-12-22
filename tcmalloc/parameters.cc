@@ -277,6 +277,10 @@ static SubreleaseUnbackedMode want_subrelease_unbacked_hugepages() {
         TC_BUG("bad env var '%s'", e);
     }
   }
+  if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_SUBRELEASE_UNBACKED_PAGES_HOLDBACK)) {
+    return SubreleaseUnbackedMode::kDisabled;
+  }
   return SubreleaseUnbackedMode::kEnabled;
 }
 
