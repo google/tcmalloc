@@ -60,6 +60,8 @@ static size_t SanitizerStackSizeMultiplier() { return 4; }
 #endif
 
 #if defined(ABSL_HAVE_THREAD_SANITIZER)
+extern "C" void __tsan_on_thread_idle();
+
 static size_t SanitizerVirtualMemoryOverhead() { return 98 * kTerabyte; }
 
 static size_t SanitizerMemoryUsageMultiplier() { return 5; }
@@ -323,15 +325,13 @@ MallocExtension::AllocationProfilingToken MallocExtension::StartEventTracing() {
 
 void MallocExtension::MarkThreadIdle() {
 #if ABSL_INTERNAL_HAVE_WEAK_MALLOCEXTENSION_STUBS
-  if (&MallocExtension_Internal_MarkThreadIdle == nullptr) {
-    return;
+  if (&MallocExtension_Internal_MarkThreadIdle != nullptr) {
+    MallocExtension_Internal_MarkThreadIdle();
   }
-
-  MallocExtension_Internal_MarkThreadIdle();
 #endif
-  // TODO(b/273799005) -  move __tsan_on_thread_idle call here from
-  // testing/tsan/v2/allocator.cconce we have it available in shared tsan
-  // libraries.
+#if defined(ABSL_HAVE_THREAD_SANITIZER)
+  __tsan_on_thread_idle();
+#endif
 }
 
 void MallocExtension::MarkThreadBusy() {
