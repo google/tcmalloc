@@ -949,6 +949,13 @@ class HugePageFiller {
   LifetimeHistogram lifetime_histo_[AccessDensityPrediction::kPredictionCounts];
   PageHistogram<uint64_t, /*kOffset=*/1> broken_hugepage_freed_pages_histo_
       ABSL_GUARDED_BY(pageheap_lock);
+  PageHistogram<uint64_t, /*kOffset=*/0>
+      collapsed_hugepage_released_pages_histo_
+          [AccessDensityPrediction::kPredictionCounts] ABSL_GUARDED_BY(
+              pageheap_lock);
+  PageHistogram<uint64_t, /*kOffset=*/0> collapsed_hugepage_free_pages_histo_
+      [AccessDensityPrediction::kPredictionCounts] ABSL_GUARDED_BY(
+          pageheap_lock);
 
   Clock clock_;
   const double ms_per_cycle_;
@@ -1945,6 +1952,9 @@ template <class TrackerType>
 inline MemoryModifyStatus HugePageFiller<TrackerType>::Collapse(
     TrackerType* pt, PreserveDonatedOnCollapse preserve_donated_on_collapse,
     CollapseReleasedHugePages collapse_released) {
+  Length released_pages;
+  Length free_pages;
+  AccessDensityPrediction density;
   {
     PageHeapSpinLockHolder l;
     if (pt->fully_freed() || pt->BeingReleased() ||
@@ -1953,6 +1963,12 @@ inline MemoryModifyStatus HugePageFiller<TrackerType>::Collapse(
       return {.success = false, .error_number = 0};
     }
     TC_ASSERT(!pt->BeingCollapsed());
+    released_pages = pt->released_pages();
+    free_pages = pt->free_pages();
+    density = pt->HasDenseSpans() ? AccessDensityPrediction::kDense
+                                  : AccessDensityPrediction::kSparse;
+    TC_ASSERT_LT(free_pages, kPagesPerHugePage);
+    TC_ASSERT_LE(released_pages, free_pages);
     pt->SetBeingCollapsed(/*value=*/true);
   }
 
@@ -1965,6 +1981,14 @@ inline MemoryModifyStatus HugePageFiller<TrackerType>::Collapse(
       TC_ASSERT(!pt->released());
     }
     if (status.success) {
+      // Record the pre-collapse snapshot taken before dropping pageheap_lock.
+      // Concurrent Get()/Put() can change free_pages() (and Get() can consume
+      // released_pages()) while collapse_() runs unlocked, so these histogram
+      // counts are approximate; BeingCollapsed() blocks new subreleases.
+      collapsed_hugepage_released_pages_histo_[density].Record(
+          released_pages.raw_num());
+      collapsed_hugepage_free_pages_histo_[density].Record(
+          free_pages.raw_num());
       // MADV_COLLAPSE re-backs the whole hugepage, holes included, so update
       // tracker state and filler lists under pageheap_lock before dropping
       // BeingCollapsed:
@@ -2274,6 +2298,16 @@ inline void HugePageFiller<TrackerType>::Print(Printer& out, bool everything,
       out, "sparsely-accessed", "hps with completed lifetime a <= # hps < b");
   broken_hugepage_freed_pages_histo_.Print(
       out, "broken hps with a <= # of freed pages < b");
+  collapsed_hugepage_released_pages_histo_[AccessDensityPrediction::kDense]
+      .Print(out, "densely-accessed",
+             "collapsed hps with a <= # of released pages < b");
+  collapsed_hugepage_released_pages_histo_[AccessDensityPrediction::kSparse]
+      .Print(out, "sparsely-accessed",
+             "collapsed hps with a <= # of released pages < b");
+  collapsed_hugepage_free_pages_histo_[AccessDensityPrediction::kDense].Print(
+      out, "densely-accessed", "collapsed hps with a <= # of free pages < b");
+  collapsed_hugepage_free_pages_histo_[AccessDensityPrediction::kSparse].Print(
+      out, "sparsely-accessed", "collapsed hps with a <= # of free pages < b");
   out.printf("\n");
   fillerstats_tracker_.Print(out, "HugePageFiller");
 }
@@ -2473,6 +2507,18 @@ inline void HugePageFiller<TrackerType>::PrintInPbtxt(
     huge_page_treatment_region.PrintI64(
         "treated_pages_stale_subreleased",
         treatment_stats_.treated_pages_stale_subreleased.raw_num());
+    collapsed_hugepage_released_pages_histo_[AccessDensityPrediction::kDense]
+        .PrintInPbtxt(huge_page_treatment_region,
+                      "collapse_dense_released_pages_histogram");
+    collapsed_hugepage_released_pages_histo_[AccessDensityPrediction::kSparse]
+        .PrintInPbtxt(huge_page_treatment_region,
+                      "collapse_sparse_released_pages_histogram");
+    collapsed_hugepage_free_pages_histo_[AccessDensityPrediction::kDense]
+        .PrintInPbtxt(huge_page_treatment_region,
+                      "collapse_dense_free_pages_histogram");
+    collapsed_hugepage_free_pages_histo_[AccessDensityPrediction::kSparse]
+        .PrintInPbtxt(huge_page_treatment_region,
+                      "collapse_sparse_free_pages_histogram");
   }
   lifetime_histo_[AccessDensityPrediction::kDense].PrintInPbtxt(
       hpaa, "densely_accessed_completed_lifetime_histogram");
