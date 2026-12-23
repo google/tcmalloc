@@ -813,6 +813,15 @@ class FillerTest : public testing::Test {
     pageflags.MarkHugePageBacked(addr, /*is_hugepage_backed=*/true);
   }
 
+  void MarkCollapsibleInResidency(const PageTracker& pt,
+                                  FakePageFlags& pageflags,
+                                  FakeResidency& residency) {
+    void* addr = pt.location().start_addr();
+    residency.SetUnbackedAndSwappedBitmaps(addr, {}, {});
+    pageflags.SetStaleBitmap(addr, {});
+    pageflags.MarkHugePageBacked(addr, /*is_hugepage_backed=*/false);
+  }
+
   void ExpectTrackerReleaseState(
       const PageTracker* pt,
       const ExpectedTrackerReleaseState& expected) const {
@@ -8576,6 +8585,38 @@ HugePageFiller: <161<=     0 <177<=     0 <193<=     0 <209<=     0 <225<=     0
 HugePageFiller: <249<=     0 <250<=     0 <251<=     0 <252<=     0 <253<=     0 <254<=     0
 HugePageFiller: <255<=     1 <256<=     0
 
+HugePageFiller: # of densely-accessed collapsed hps with a <= # of released pages < b
+HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     0 <  3<=     0 <  4<=     0 <  5<=     0
+HugePageFiller: <  6<=     0 <  7<=     0 <  8<=     0 < 16<=     0 < 32<=     0 < 48<=     0
+HugePageFiller: < 64<=     0 < 80<=     0 < 96<=     0 <112<=     0 <128<=     0 <144<=     0
+HugePageFiller: <160<=     0 <176<=     0 <192<=     0 <208<=     0 <224<=     0 <240<=     0
+HugePageFiller: <248<=     0 <249<=     0 <250<=     0 <251<=     0 <252<=     0 <253<=     0
+HugePageFiller: <254<=     0 <255<=     0
+
+HugePageFiller: # of sparsely-accessed collapsed hps with a <= # of released pages < b
+HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     0 <  3<=     0 <  4<=     0 <  5<=     0
+HugePageFiller: <  6<=     0 <  7<=     0 <  8<=     0 < 16<=     0 < 32<=     0 < 48<=     0
+HugePageFiller: < 64<=     0 < 80<=     0 < 96<=     0 <112<=     0 <128<=     0 <144<=     0
+HugePageFiller: <160<=     0 <176<=     0 <192<=     0 <208<=     0 <224<=     0 <240<=     0
+HugePageFiller: <248<=     0 <249<=     0 <250<=     0 <251<=     0 <252<=     0 <253<=     0
+HugePageFiller: <254<=     0 <255<=     0
+
+HugePageFiller: # of densely-accessed collapsed hps with a <= # of free pages < b
+HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     0 <  3<=     0 <  4<=     0 <  5<=     0
+HugePageFiller: <  6<=     0 <  7<=     0 <  8<=     0 < 16<=     0 < 32<=     0 < 48<=     0
+HugePageFiller: < 64<=     0 < 80<=     0 < 96<=     0 <112<=     0 <128<=     0 <144<=     0
+HugePageFiller: <160<=     0 <176<=     0 <192<=     0 <208<=     0 <224<=     0 <240<=     0
+HugePageFiller: <248<=     0 <249<=     0 <250<=     0 <251<=     0 <252<=     0 <253<=     0
+HugePageFiller: <254<=     0 <255<=     0
+
+HugePageFiller: # of sparsely-accessed collapsed hps with a <= # of free pages < b
+HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     0 <  3<=     0 <  4<=     0 <  5<=     0
+HugePageFiller: <  6<=     0 <  7<=     0 <  8<=     0 < 16<=     0 < 32<=     0 < 48<=     0
+HugePageFiller: < 64<=     0 < 80<=     0 < 96<=     0 <112<=     0 <128<=     0 <144<=     0
+HugePageFiller: <160<=     0 <176<=     0 <192<=     0 <208<=     0 <224<=     0 <240<=     0
+HugePageFiller: <248<=     0 <249<=     0 <250<=     0 <251<=     0 <252<=     0 <253<=     0
+HugePageFiller: <254<=     0 <255<=     0
+
 HugePageFiller: time series over 5 min interval
 
 HugePageFiller: realized fragmentation: 0.0 MiB
@@ -8708,6 +8749,75 @@ TEST_F(FillerTest, BrokenHugePageFreedPagesTextHistogram) {
           "HugePageFiller: <  1<=     0 <  2<=     1"));
 
   Delete(keep);
+}
+
+TEST_F(FillerTest, CollapsedHugePagePagesTextHistogram) {
+  randomize_density_ = false;
+  collapse_released_ = CollapseReleasedHugePages::kEnabled;
+  const SpanAllocInfo sparse = {1, AccessDensityPrediction::kSparse};
+  const SpanAllocInfo dense = {kMaxValidPages.raw_num(),
+                               AccessDensityPrediction::kDense};
+
+  FakePageFlags pageflags;
+  FakeResidency residency;
+
+  // Dense tracker with 1 released page and 2 free pages (1 released + 1 backed
+  // free).
+  std::vector<PAlloc> dense_allocs =
+      AllocateVectorWithSpanAllocInfo(kPagesPerHugePage - Length(1), dense);
+  PageTracker* dense_pt = dense_allocs.front().pt;
+  ASSERT_EQ(dense_allocs.back().pt, dense_pt);
+  ASSERT_EQ(ReleasePages(Length(1)), Length(1));
+  PAlloc dense_freed = dense_allocs.back();
+  dense_allocs.pop_back();
+  Delete(dense_freed);
+  ASSERT_EQ(dense_pt->released_pages(), Length(1));
+  ASSERT_EQ(dense_pt->free_pages(), Length(2));
+  MarkCollapsibleInResidency(*dense_pt, pageflags, residency);
+
+  // Unbroken sparse tracker with 0 released pages and 1 free page.
+  PAlloc sparse_keep =
+      AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(1), sparse);
+  ASSERT_TRUE(sparse_keep.pt->unbroken());
+  ASSERT_EQ(sparse_keep.pt->released_pages(), Length(0));
+  ASSERT_EQ(sparse_keep.pt->free_pages(), Length(1));
+  MarkCollapsibleInResidency(*sparse_keep.pt, pageflags, residency);
+
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+
+  std::string text = PrintToString(1024 * 1024, [&](Printer& printer) {
+    PageHeapSpinLockHolder l;
+    filler_.Print(printer, /*everything=*/true, pageflags);
+  });
+  EXPECT_THAT(
+      text,
+      testing::HasSubstr(
+          "HugePageFiller: # of densely-accessed collapsed hps with a <= # of "
+          "released pages < b\n"
+          "HugePageFiller: <  0<=     0 <  1<=     1"));
+  EXPECT_THAT(
+      text,
+      testing::HasSubstr(
+          "HugePageFiller: # of densely-accessed collapsed hps with a <= # of "
+          "free pages < b\n"
+          "HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     1"));
+  EXPECT_THAT(
+      text,
+      testing::HasSubstr(
+          "HugePageFiller: # of sparsely-accessed collapsed hps with a <= # of "
+          "released pages < b\n"
+          "HugePageFiller: <  0<=     1"));
+  EXPECT_THAT(
+      text,
+      testing::HasSubstr(
+          "HugePageFiller: # of sparsely-accessed collapsed hps with a <= # of "
+          "free pages < b\n"
+          "HugePageFiller: <  0<=     0 <  1<=     1"));
+
+  Delete(sparse_keep);
+  DeleteVector(dense_allocs);
 }
 
 // Test Get and Put operations on the filler work correctly when number of
