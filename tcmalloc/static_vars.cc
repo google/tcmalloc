@@ -20,6 +20,7 @@
 #include <cstring>
 
 #include "absl/base/attributes.h"
+#include "absl/base/call_once.h"
 #include "absl/base/internal/spinlock.h"
 #include "absl/base/optimization.h"
 #include "absl/types/span.h"
@@ -81,17 +82,10 @@ size_t Static::pagemap_residence() {
   return MInCore::residence(&pagemap_, sizeof(pagemap_));
 }
 
-SizeClassConfiguration Static::size_class_configuration() {
-  if (IsExperimentActive(Experiment::TEST_ONLY_TCMALLOC_POW2_SIZECLASS)) {
-    return SizeClassConfiguration::kPow2Only;
-  }
-  return SizeClassConfiguration::kReuseRelaxedBelow64;
-}
-
 namespace {
 
-bool DeferPerCpuCaches() {
-  const char* e = thread_safe_getenv("TCMALLOC_DEFER_PER_CPU_CACHES");
+bool GetBoolEnvVar(const char* name) {
+  const char* e = thread_safe_getenv(name);
   if (e != nullptr) {
     if (e[0] == '\0' || (e[0] == '0' && e[1] == '\0')) {
       return false;
@@ -105,7 +99,29 @@ bool DeferPerCpuCaches() {
   return false;
 }
 
+bool DeferPerCpuCaches() {
+  return GetBoolEnvVar("TCMALLOC_DEFER_PER_CPU_CACHES");
+}
+
+bool NonFlexibleSizeClasses() {
+  ABSL_CONST_INIT static absl::once_flag flag;
+  ABSL_CONST_INIT static bool v = false;
+  absl::base_internal::LowLevelCallOnce(
+      &flag, []() { v = GetBoolEnvVar("TCMALLOC_NON_FLEXIBLE_SIZE_CLASSES"); });
+  return v;
+}
+
 }  // namespace
+
+SizeClassConfiguration Static::size_class_configuration() {
+  if (IsExperimentActive(Experiment::TEST_ONLY_TCMALLOC_POW2_SIZECLASS)) {
+    return SizeClassConfiguration::kPow2Only;
+  }
+  if (NonFlexibleSizeClasses()) {
+    return SizeClassConfiguration::kReuseRelaxedBelow64;
+  }
+  return SizeClassConfiguration::kFlexibleNoReuse;
+}
 
 void Static::ActivateCpuCacheIfNecessary() {
   InitIfNecessary();

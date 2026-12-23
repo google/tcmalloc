@@ -279,12 +279,8 @@ static absl::string_view SizeClassConfigurationString(
       return "SIZE_CLASS_POW2_ONLY";
     case SizeClassConfiguration::kReuseRelaxedBelow64:
       return "SIZE_CLASS_REUSE_RELAXED_BELOW_64";
-    case SizeClassConfiguration::kFlexible:
-      return "SIZE_CLASS_FLEXIBLE";
     case SizeClassConfiguration::kFlexibleNoReuse:
       return "SIZE_CLASS_FLEXIBLE_NO_REUSE";
-    case SizeClassConfiguration::kFlexibleNoReuseNo4056:
-      return "SIZE_CLASS_FLEXIBLE_NO_REUSE_NO_40_56";
   }
 
   ASSUME(false);
