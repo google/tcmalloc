@@ -1126,9 +1126,9 @@ HugePageFiller<TrackerType>::TryGet(
     TC_ASSERT_GE(pt->longest_free_range(), n);
   }
 #endif
-  // type == AccessDensityPrediction::kDense => pt->HasDenseSpans(). This
-  // also verifies we do not end up with a donated pt on the kDense path.
-  TC_ASSERT(type == AccessDensityPrediction::kSparse || pt->HasDenseSpans());
+  // Verify the tracker matches the requested density. This also verifies we do
+  // not end up with a donated pt on the kDense path.
+  TC_ASSERT_EQ(pt->Density(), type);
 
   // Log previous features before modifying the page tracker.
   const int64_t now = clock_.now();
@@ -1163,11 +1163,7 @@ void HugePageFiller<TrackerType>::RecordLifetime(const TrackerType* pt,
                                                  int64_t now) {
   const double elapsed = std::max<double>(0.0, now - pt->alloctime());
   const absl::Duration duration = absl::Milliseconds(elapsed * ms_per_cycle_);
-  if (pt->HasDenseSpans()) {
-    lifetime_histo_[AccessDensityPrediction::kDense].Record(duration);
-  } else {
-    lifetime_histo_[AccessDensityPrediction::kSparse].Record(duration);
-  }
+  lifetime_histo_[pt->Density()].Record(duration);
 }
 
 template <class TrackerType>
@@ -1176,11 +1172,7 @@ inline void HugePageFiller<TrackerType>::ClearWasReleased(TrackerType* pt) {
     return;
   }
   pt->set_was_released(/*status=*/false);
-  if (pt->HasDenseSpans()) {
-    --n_was_released_[AccessDensityPrediction::kDense];
-  } else {
-    --n_was_released_[AccessDensityPrediction::kSparse];
-  }
+  --n_was_released_[pt->Density()];
 }
 
 // Marks r as usable by new allocations into *pt; returns pt if that hugepage is
@@ -1194,13 +1186,9 @@ inline TrackerType* HugePageFiller<TrackerType>::Put(
   const int64_t now = clock_.now();
   RemoveFromFillerList(pt);
   pt->Put(r, span_alloc_info);
-  if (pt->HasDenseSpans()) {
-    TC_ASSERT_GE(pages_allocated_[AccessDensityPrediction::kDense], r.n);
-    pages_allocated_[AccessDensityPrediction::kDense] -= r.n;
-  } else {
-    TC_ASSERT_GE(pages_allocated_[AccessDensityPrediction::kSparse], r.n);
-    pages_allocated_[AccessDensityPrediction::kSparse] -= r.n;
-  }
+  const AccessDensityPrediction type = pt->Density();
+  TC_ASSERT_GE(pages_allocated_[type], r.n);
+  pages_allocated_[type] -= r.n;
 
   // If ReleaseFreeFromTracker is unbacking pt's free pages with pageheap_lock
   // dropped, pt stays in flight even though it is now empty; the releasing
@@ -2549,9 +2537,7 @@ inline size_t HugePageFiller<TrackerType>::ListFor(
 template <class TrackerType>
 inline void HugePageFiller<TrackerType>::RemoveFromFillerList(TrackerType* pt) {
   if (ABSL_PREDICT_FALSE(pt->BeingReleased())) {
-    const AccessDensityPrediction type = pt->HasDenseSpans()
-                                             ? AccessDensityPrediction::kDense
-                                             : AccessDensityPrediction::kSparse;
+    const AccessDensityPrediction type = pt->Density();
     TC_ASSERT_GT(n_in_flight_release_[type], NHugePages(0));
     --n_in_flight_release_[type];
     TC_ASSERT_GE(n_used_partial_released_[type], pt->used_pages());
@@ -2566,9 +2552,7 @@ inline void HugePageFiller<TrackerType>::RemoveFromFillerList(TrackerType* pt) {
     return;
   }
 
-  const AccessDensityPrediction type = pt->HasDenseSpans()
-                                           ? AccessDensityPrediction::kDense
-                                           : AccessDensityPrediction::kSparse;
+  const AccessDensityPrediction type = pt->Density();
   size_t i = ListFor(*pt);
 
   if (!pt->released() &&
@@ -2618,9 +2602,7 @@ inline void HugePageFiller<TrackerType>::AddToFillerList(TrackerType* pt) {
   if (ABSL_PREDICT_FALSE(pt->BeingReleased())) {
     // In flight in ReleaseFreeFromTracker: stays off the lists, but counts as
     // a partially released hugepage.
-    const AccessDensityPrediction type = pt->HasDenseSpans()
-                                             ? AccessDensityPrediction::kDense
-                                             : AccessDensityPrediction::kSparse;
+    const AccessDensityPrediction type = pt->Density();
     ++n_in_flight_release_[type];
     n_used_partial_released_[type] += pt->used_pages();
     return;
@@ -2643,9 +2625,7 @@ inline void HugePageFiller<TrackerType>::AddToFillerList(TrackerType* pt) {
   // donated allocs.
   pt->set_donated(false);
 
-  const AccessDensityPrediction type = pt->HasDenseSpans()
-                                           ? AccessDensityPrediction::kDense
-                                           : AccessDensityPrediction::kSparse;
+  const AccessDensityPrediction type = pt->Density();
   size_t i = ListFor(*pt);
 
   if (!pt->released() &&
