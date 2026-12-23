@@ -261,6 +261,12 @@ class PageTracker : public TList<PageTracker>::Elem {
   void AddSpanStats(SmallSpanStats* absl_nullable small,
                     LargeSpanStats* absl_nullable large) const;
   [[nodiscard]] bool HasDenseSpans() const { return has_dense_spans_; }
+  // Returns kDense if this hugepage holds densely-accessed spans and kSparse
+  // otherwise (including for donated hugepages).
+  [[nodiscard]] AccessDensityPrediction Density() const {
+    return has_dense_spans_ ? AccessDensityPrediction::kDense
+                            : AccessDensityPrediction::kSparse;
+  }
   void SetHasDenseSpans() { has_dense_spans_ = true; }
 
   struct HugePageResidencyState {

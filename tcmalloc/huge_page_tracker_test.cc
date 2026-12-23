@@ -845,6 +845,15 @@ TEST_F(PageTrackerTest, PreferBackedFreePages) {
   }
 }
 
+TEST_F(PageTrackerTest, Density) {
+  EXPECT_FALSE(tracker_.HasDenseSpans());
+  EXPECT_EQ(tracker_.Density(), AccessDensityPrediction::kSparse);
+
+  tracker_.SetHasDenseSpans();
+  EXPECT_TRUE(tracker_.HasDenseSpans());
+  EXPECT_EQ(tracker_.Density(), AccessDensityPrediction::kDense);
+}
+
 TEST_F(PageTrackerTest, DenseFastPath) {
   tracker_.SetHasDenseSpans();
   SpanAllocInfo info = {64, AccessDensityPrediction::kDense};
