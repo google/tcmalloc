@@ -89,6 +89,7 @@ const SizeClasses* const kAllSizeClassesConfigs[] = {
     &kFlexibleSizeClasses,
     &kFlexibleNoReuseSizeClasses,
     &kFlexibleNoReuseNo4056SizeClasses,
+    &kAlignAwareSizeClasses,
 };
 
 TEST(SizeMapTest, NumBaseClasses) {
