@@ -30,6 +30,7 @@
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memset.h"
 #include "tcmalloc/internal/page_size.h"
 #include "tcmalloc/internal/range_tracker.h"
 #include "tcmalloc/internal/residency.h"
@@ -112,7 +113,7 @@ TEST(CompressibilityTest, AllZeroes) {
 TEST(CompressibilityTest, PartialZeroes) {
   CompressionAnalyzer analyzer;
   std::vector<char> buf(8199, 0);
-  std::memset(buf.data() + 100, 0x42, 100);
+  gtl::c_memset_n(absl::MakeSpan(buf).subspan(100), 0x42, 100);
   auto res = analyzer.Analyze(absl::MakeConstSpan(buf),
                               MakeResidencyInfo(buf.data(), buf.size(), "R"));
   ABSL_ASSERT_OK(res);

@@ -30,6 +30,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memset.h"
 #include "tcmalloc/central_freelist.h"
 #include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
@@ -256,8 +257,7 @@ TYPED_TEST_P(TransferCacheTest, PartialFetchFromFreelist) {
                     0, std::min<size_t>(batch_size / 2, batch.size())));
         // Overwrite the elements of batch that were not populated by
         // RemoveRange.
-        memset(batch.data() + returned, 0x3f,
-               sizeof(void*) * (batch.size() - returned));
+        gtl::c_memset(batch.subspan(returned), 0x3f);
         return returned;
       });
   e.Remove(batch_size);
