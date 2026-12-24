@@ -89,8 +89,19 @@ class CpuCachePeer {
   }
 
   template <typename CpuCache>
-  static size_t ResizeInfoSize() {
+  [[nodiscard]] static size_t ResizeInfoSize() {
     return sizeof(typename CpuCache::ResizeInfo);
+  }
+
+  template <typename CpuCache>
+  [[nodiscard]] static size_t PerCpuResizeDataSize() {
+    return sizeof(typename CpuCache::PerCpuResizeData);
+  }
+
+  template <typename CpuCache>
+  [[nodiscard]] static bool HasResizeData(const CpuCache& cpu_cache, int cpu) {
+    return cpu_cache.resize_[cpu].data.load(std::memory_order_acquire) !=
+           nullptr;
   }
 
   template <typename CpuCache>
