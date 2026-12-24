@@ -1054,6 +1054,7 @@ cc_test(
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@do_not_use_for_gloop_visibility_only//gloop/util/gtl:c_memset",
     ],
 )
 
