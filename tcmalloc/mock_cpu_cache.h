@@ -67,6 +67,34 @@ class CpuCachePeer {
     cpu_cache.RecordCacheMissStat(/*cpu=*/0, /*is_alloc=*/false);
   }
 
+  template <typename CpuCache>
+  static void RecordUnderflow(CpuCache& cpu_cache, int cpu) {
+    cpu_cache.RecordCacheMissStat(cpu, /*is_alloc=*/true);
+  }
+
+  template <typename CpuCache>
+  static void RecordOverflow(CpuCache& cpu_cache, int cpu) {
+    cpu_cache.RecordCacheMissStat(cpu, /*is_alloc=*/false);
+  }
+
+  template <typename CpuCache>
+  [[nodiscard]] static size_t GetDynamicSlabGrowCount(const CpuCache& cpu_cache,
+                                                      uint8_t shift) {
+    const SlabShiftBounds bounds = cpu_cache.GetPerCpuSlabShiftBounds();
+    return cpu_cache.dynamic_slab_info_
+        .grow_count[ShiftOffset(shift, bounds.initial_shift)]
+        .load(std::memory_order_relaxed);
+  }
+
+  template <typename CpuCache>
+  [[nodiscard]] static size_t GetDynamicSlabShrinkCount(
+      const CpuCache& cpu_cache, uint8_t shift) {
+    const SlabShiftBounds bounds = cpu_cache.GetPerCpuSlabShiftBounds();
+    return cpu_cache.dynamic_slab_info_
+        .shrink_count[ShiftOffset(shift, bounds.initial_shift)]
+        .load(std::memory_order_relaxed);
+  }
+
   // Validate that we're using >99% of the available slab bytes.
   template <typename CpuCache>
   static void ValidateSlabBytes(CpuCache& cpu_cache) {
