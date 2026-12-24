@@ -55,13 +55,16 @@
 #include "absl/time/time.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/huge_page_filler.h"
+#include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_page_tracker.h"
 #include "tcmalloc/huge_page_treatment.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/config.h"
+#include "tcmalloc/internal/fake_residency.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/memory_tag.h"
+#include "tcmalloc/internal/page_allocation_status.h"
 #include "tcmalloc/internal/page_size.h"
 #include "tcmalloc/internal/pageflags.h"
 #include "tcmalloc/internal/system_allocator.h"
@@ -115,8 +118,14 @@ class HugePageAwareAllocatorTest
     void Back(Range r) {
       ASSERT_TRUE(back_small_allocations());
       TC_CHECK_LE(r.in_bytes(), back_size_threshold_bytes());
+      back_calls_.fetch_add(1, std::memory_order_relaxed);
       huge_page_allocator_internal::FakeHugePageStaticForwarder::Back(r);
     }
+
+    [[nodiscard]] size_t back_calls() const {
+      return back_calls_.load(std::memory_order_relaxed);
+    }
+    void clear_back_calls() { back_calls_.store(0, std::memory_order_relaxed); }
 
     void RecordAllocation(uintptr_t start_addr) {
       absl::base_internal::SpinLockHolder h(lock_);
@@ -134,6 +143,7 @@ class HugePageAwareAllocatorTest
 
    private:
     std::vector<uintptr_t> allocations_;
+    std::atomic<size_t> back_calls_{0};
     absl::base_internal::SpinLock lock_;
   };
   using MockedHugePageAwareAllocator =
@@ -210,12 +220,17 @@ class HugePageAwareAllocatorTest
     return s;
   }
 
-  void AllocatorDelete(AllocationState s, size_t objects_per_span) {
+  void AllocatorDeleteWithInfo(AllocationState s,
+                               SpanAllocInfo span_alloc_info) {
     uintptr_t start = reinterpret_cast<uintptr_t>(s.r.start_addr());
     allocator_->forwarder().RecordDeallocation(start);
     PageHeapSpinLockHolder l;
-    allocator_->Delete(s, {.objects_per_span = objects_per_span,
-                           .density = AccessDensityPrediction::kSparse});
+    allocator_->Delete(s, span_alloc_info);
+  }
+
+  void AllocatorDelete(AllocationState s, size_t objects_per_span) {
+    AllocatorDeleteWithInfo(s, {.objects_per_span = objects_per_span,
+                                .density = AccessDensityPrediction::kSparse});
   }
 
   AllocationState New(Length n, SpanAllocInfo span_alloc_info) {
@@ -226,7 +241,7 @@ class HugePageAwareAllocatorTest
     const PageId p = span.r.p;
     const PageId end = p + span.r.n;
     const size_t id = next_id_++;
-    total_ += n;
+    total_ += span.r.n;
     CheckStats();
     // Ensure all live allocations get distinct
     // ranges, without touching the memory itself
@@ -237,7 +252,7 @@ class HugePageAwareAllocatorTest
     return span;
   }
 
-  void Delete(AllocationState span, size_t objects_per_span) {
+  void DeleteWithInfo(AllocationState span, SpanAllocInfo span_alloc_info) {
     Length n = span.r.n;
     {
       absl::base_internal::SpinLockHolder h(lock_);
@@ -253,10 +268,15 @@ class HugePageAwareAllocatorTest
       ASSERT_EQ(it->second.first, end);
       ASSERT_EQ(it->second.second, id);
       present_.erase(it);
-      AllocatorDelete(span, objects_per_span);
+      AllocatorDeleteWithInfo(span, span_alloc_info);
       total_ -= n;
       CheckStats();
     }
+  }
+
+  void Delete(AllocationState span, size_t objects_per_span) {
+    DeleteWithInfo(span, {.objects_per_span = objects_per_span,
+                          .density = AccessDensityPrediction::kSparse});
   }
 
   // Returns true if no live allocation overlaps [p, end).
@@ -316,6 +336,8 @@ class HugePageAwareAllocatorTest
     uint64_t bits = 0;
     bool unbroken = false;
     bool donated = false;
+    bool released = false;
+    bool was_released = false;
     Length released_pages;
   };
 
@@ -328,6 +350,8 @@ class HugePageAwareAllocatorTest
     if (state.tracker != nullptr) {
       state.unbroken = state.tracker->unbroken();
       state.donated = state.tracker->donated();
+      state.released = state.tracker->released();
+      state.was_released = state.tracker->was_released();
       state.released_pages = state.tracker->released_pages();
     }
     return state;
@@ -1353,7 +1377,7 @@ TEST_P(HugePageAwareAllocatorTest, LargeSmall) {
   // to account for bytes tied up in the cache.
   EXPECT_LE(stats.free_bytes - allocator_->cache()->size().in_bytes(),
             kSmallPages.in_bytes() * kIters)
-      << buffer;
+      << printer.view();
 
   for (AllocationState small : small_allocs) {
     Delete(small, kSpanInfo.objects_per_span);
@@ -1827,9 +1851,6 @@ TEST_P(HugePageAwareAllocatorTest, StressCollapse) {
       allocator_->forwarder().enable_unfiltered_collapse.set(
           absl::Bernoulli(rng, 0.5) ? EnableUnfilteredCollapse::kEnabled
                                     : EnableUnfilteredCollapse::kDisabled);
-      allocator_->forwarder().release_stale_pages.set(
-          absl::Bernoulli(rng, 0.5) ? ReleaseStalePages::kEnabled
-                                    : ReleaseStalePages::kDisabled);
       allocator_->forwarder().preserve_donated_on_collapse.set(
           absl::Bernoulli(rng, 0.5) ? PreserveDonatedOnCollapse::kEnabled
                                     : PreserveDonatedOnCollapse::kDisabled);
@@ -2532,80 +2553,135 @@ TEST(HugePageAwareAllocatorTest, ColdHeapSkipSubreleaseIntervals) {
 
 TEST_P(HugePageAwareAllocatorTest, GetPageAllocationStatus) {
   const SpanAllocInfo kSpanInfo = {1, AccessDensityPrediction::kSparse};
-  PageBitmap pages;
+  const SpanAllocInfo kDenseInfo = {64, AccessDensityPrediction::kDense};
+  auto get_status = [&](HugePage hp) {
+    PageHeapSpinLockHolder l;
+    return allocator_->GetPageAllocationStatus(hp);
+  };
 
-  // 1. Small allocation in PageTracker (filler).
+  // 1. Small sparse allocation in PageTracker (filler).
   AllocationState small1 = New(Length(1), kSpanInfo);
   ASSERT_TRUE(small1);
   HugePage small_hp = HugePageContaining(small1.r.p);
-
-  {
-    PageHeapSpinLockHolder l;
-    EXPECT_TRUE(allocator_->GetPageAllocationStatus(small_hp, pages));
-  }
   const size_t page_idx1 = (small1.r.p - small_hp.first_page()).raw_num();
 
-  EXPECT_EQ(pages.CountBits(0, kPagesPerHugePage.raw_num()), 1);
-  EXPECT_TRUE(pages.GetBit(page_idx1));
+  HugePageAllocationStatus status = get_status(small_hp);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kFillerSparse);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()), 1);
+  EXPECT_TRUE(status.allocated.GetBit(page_idx1));
 
   // Allocate another small span and verify combined exact bitmask.
   AllocationState small2 = New(Length(2), kSpanInfo);
   ASSERT_TRUE(small2);
   ASSERT_EQ(HugePageContaining(small2.r.p), small_hp);
-  {
-    PageHeapSpinLockHolder l;
-    EXPECT_TRUE(allocator_->GetPageAllocationStatus(small_hp, pages));
-  }
   const size_t page_idx2 = (small2.r.p - small_hp.first_page()).raw_num();
 
-  EXPECT_EQ(pages.CountBits(0, kPagesPerHugePage.raw_num()), 3);
-  EXPECT_TRUE(pages.GetBit(page_idx1));
-  EXPECT_TRUE(pages.GetBit(page_idx2));
-  EXPECT_TRUE(pages.GetBit(page_idx2 + 1));
+  status = get_status(small_hp);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kFillerSparse);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()), 3);
+  EXPECT_TRUE(status.allocated.GetBit(page_idx1));
+  EXPECT_TRUE(status.allocated.GetBit(page_idx2));
+  EXPECT_TRUE(status.allocated.GetBit(page_idx2 + 1));
 
   Delete(small1, 1);
-  {
-    PageHeapSpinLockHolder l;
-    EXPECT_TRUE(allocator_->GetPageAllocationStatus(small_hp, pages));
-  }
-  EXPECT_EQ(pages.CountBits(0, kPagesPerHugePage.raw_num()), 2);
-  EXPECT_TRUE(pages.GetBit(page_idx2));
-  EXPECT_TRUE(pages.GetBit(page_idx2 + 1));
+  status = get_status(small_hp);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kFillerSparse);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()), 2);
+  EXPECT_TRUE(status.allocated.GetBit(page_idx2));
+  EXPECT_TRUE(status.allocated.GetBit(page_idx2 + 1));
 
   Delete(small2, 1);
+  // After deleting all small spans, the huge page returns to HugeCache.
+  status = get_status(small_hp);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kHugeCacheOrAlloc);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()), 0);
 
-  {
-    PageHeapSpinLockHolder l;
-    EXPECT_TRUE(allocator_->GetPageAllocationStatus(small_hp, pages));
-  }
-  // After deleting all small spans, the huge page has 0 allocated pages.
-  EXPECT_EQ(pages.CountBits(0, kPagesPerHugePage.raw_num()), 0);
+  // 2. Small dense allocation in PageTracker (filler).
+  AllocationState dense = New(Length(1), kDenseInfo);
+  ASSERT_TRUE(dense);
+  HugePage dense_hp = HugePageContaining(dense.r.p);
+  status = get_status(dense_hp);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kFillerDense);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()), 1);
+  Delete(dense, kDenseInfo.objects_per_span);
 
-  // 2. Raw huge page allocation straight from HugeCache.
+  // 3. Raw huge page allocation straight from HugeCache.
   AllocationState large = New(kPagesPerHugePage * 2, kSpanInfo);
   ASSERT_TRUE(large);
   HugePage hp0 = HugePageContaining(large.r.p);
   HugePage hp1 = hp0 + NHugePages(1);
 
-  {
-    PageHeapSpinLockHolder l;
-    EXPECT_TRUE(allocator_->GetPageAllocationStatus(hp0, pages));
-    EXPECT_EQ(pages.CountBits(0, kPagesPerHugePage.raw_num()),
-              kPagesPerHugePage.raw_num());
+  status = get_status(hp0);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kRawHugepages);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()),
+            kPagesPerHugePage.raw_num());
 
-    EXPECT_TRUE(allocator_->GetPageAllocationStatus(hp1, pages));
-    EXPECT_EQ(pages.CountBits(0, kPagesPerHugePage.raw_num()),
-              kPagesPerHugePage.raw_num());
-  }
+  status = get_status(hp1);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kRawHugepages);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()),
+            kPagesPerHugePage.raw_num());
 
   Delete(large, 1);
+  status = get_status(hp0);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kHugeCacheOrAlloc);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()), 0);
+
+  status = get_status(hp1);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kHugeCacheOrAlloc);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()), 0);
+
+  // 4. Donated tail hugepage and HugeRegion allocation once slack >= 64 MiB.
+  std::vector<AllocationState> donated_spans;
+  const Length kSloppyLen = kPagesPerHugePage + Length(1);
+  AllocationState first_donated = New(kSloppyLen, kSpanInfo);
+  ASSERT_TRUE(first_donated);
+  ASSERT_TRUE(first_donated.donated);
+  donated_spans.push_back(first_donated);
+
+  HugePage donated_head = HugePageContaining(first_donated.r.p);
+  HugePage donated_tail = donated_head + NHugePages(1);
+  status = get_status(donated_head);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kRawHugepages);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()),
+            kPagesPerHugePage.raw_num());
+
+  status = get_status(donated_tail);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kFillerDonated);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()), 1);
+
+  while (true) {
+    Length slack;
+    {
+      PageHeapSpinLockHolder l;
+      slack = allocator_->info().slack();
+    }
+    if (slack >= HLFromBytes(64 * 1024 * 1024).in_pages()) {
+      break;
+    }
+    donated_spans.push_back(New(kSloppyLen, kSpanInfo));
+  }
+
+  AllocationState region_alloc = New(kSloppyLen, kSpanInfo);
+  ASSERT_TRUE(region_alloc);
+  ASSERT_FALSE(region_alloc.donated);
+  HugePage region_hp0 = HugePageContaining(region_alloc.r.p);
+  HugePage region_hp1 = region_hp0 + NHugePages(1);
   {
     PageHeapSpinLockHolder l;
-    EXPECT_TRUE(allocator_->GetPageAllocationStatus(hp0, pages));
-    EXPECT_EQ(pages.CountBits(0, kPagesPerHugePage.raw_num()), 0);
+    EXPECT_EQ(allocator_->region().ActiveRegions(), 1);
+  }
+  status = get_status(region_hp0);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kHugeRegion);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()),
+            kPagesPerHugePage.raw_num());
 
-    EXPECT_TRUE(allocator_->GetPageAllocationStatus(hp1, pages));
-    EXPECT_EQ(pages.CountBits(0, kPagesPerHugePage.raw_num()), 0);
+  status = get_status(region_hp1);
+  EXPECT_EQ(status.suballocator, PageSuballocator::kHugeRegion);
+  EXPECT_EQ(status.allocated.CountBits(0, kPagesPerHugePage.raw_num()), 1);
+
+  Delete(region_alloc, 1);
+  for (const AllocationState& s : donated_spans) {
+    Delete(s, 1);
   }
 }
 
@@ -2617,6 +2693,9 @@ TEST_P(HugePageAwareAllocatorTest, BrokenHugepageStatePersistsAcrossReuse) {
       absl::ZeroDuration());
   allocator_->forwarder().filler_skip_subrelease_long_interval.set(
       absl::ZeroDuration());
+  allocator_->forwarder().min_free_pages_to_break_dense_hugepage.set(Length(1));
+  allocator_->forwarder().min_free_pages_to_break_sparse_hugepage.set(
+      Length(1));
 
   const SpanAllocInfo kSpanInfo = {1, AccessDensityPrediction::kSparse};
   std::vector<AllocationState> keep_alive;
@@ -2764,39 +2843,36 @@ TEST_P(HugePageAwareAllocatorTest, BrokenHugepageStatePersistsAcrossReuse) {
   ExpectReusedBrokenHugePages(NHugePages(0));
 }
 
+class StubPageFlags final : public PageFlagsBase {
+ public:
+  std::optional<PageStats> Get(const void* addr, size_t size) override {
+    return PageStats{};
+  }
+  PageFlagsBitmaps GetSinglePageBitmaps(const void* addr) override {
+    return {.status = absl::StatusCode::kOk};
+  }
+  std::optional<bool> IsHugepageBacked(const void* addr) override {
+    return false;
+  }
+};
+
+class StubResidency final : public NoopResidency {
+ public:
+  SinglePageBitmaps GetUnbackedAndSwappedBitmaps(const void* addr) override {
+    return {unbacked_, {}, absl::StatusCode::kOk};
+  }
+  Bitmap<kMaxResidencyBits> unbacked_;
+};
+
 TEST_P(HugePageAwareAllocatorTest, PreserveDonatedOnCollapse) {
   if (allocator_->forwarder().subrelease_unbacked_hugepages() ==
       SubreleaseUnbackedMode::kDisabled) {
     GTEST_SKIP() << "Requires subrelease_unbacked_hugepages enabled";
   }
-  class StubPageFlags final : public PageFlagsBase {
-   public:
-    std::optional<PageStats> Get(const void* addr, size_t size) override {
-      return PageStats{};
-    }
-    PageFlagsBitmaps GetSinglePageBitmaps(const void* addr) override {
-      return {.status = absl::StatusCode::kOk};
-    }
-    std::optional<bool> IsHugepageBacked(const void* addr) override {
-      return false;
-    }
-  };
-  class StubResidency final : public Residency {
-   public:
-    std::optional<Info> Get(const void* addr, size_t size) override {
-      return std::nullopt;
-    }
-    SinglePageBitmaps GetUnbackedAndSwappedBitmaps(const void* addr) override {
-      return {{}, {}, absl::StatusCode::kOk};
-    }
-    size_t GetHardwarePagesInHugePage() const override {
-      return kHugePageSize / kPageSize;
-    }
-  };
 
   const SpanAllocInfo kSpanInfo = {1, AccessDensityPrediction::kSparse};
   StubPageFlags pageflags;
-  StubResidency residency;
+  NoopResidency residency;
   allocator_->forwarder().hpaa_subrelease.set(true);
   allocator_->forwarder().release_partial_alloc_pages.set(
       ReleasePartialAllocPages::kEnabled);
@@ -2862,6 +2938,655 @@ TEST_P(HugePageAwareAllocatorTest, PreserveDonatedOnCollapse) {
 
     Delete(donated, 1);
   }
+}
+
+// When treatment observes a hugepage that is no longer hugepage-backed, but
+// whose pages are still backed:
+// 1. We touch/allocate a piece of memory and get a hugepage, so everything is
+//    backed.
+// 2. We treat the tracker and observe that it is no longer a hugepage (e.g.,
+//    the kernel swapped/unswapped or split it) and collapse fails. Because it
+//    is no longer a hugepage, MarkSubreleased puts the broken tracker on the
+//    released list (regular_alloc_partial_released_).
+// 3. Because the free pages are still backed (empty unbacked bitmap),
+//    allocating from that tracker on the released list does not call Back()
+//    and must not mark the tracker as was_released.
+TEST_P(HugePageAwareAllocatorTest,
+       TreatBrokenBackedHugepageDoesNotBackOrMarkPreviouslyReleased) {
+  if (allocator_->forwarder().subrelease_unbacked_hugepages() ==
+      SubreleaseUnbackedMode::kDisabled) {
+    GTEST_SKIP() << "Requires subrelease_unbacked_hugepages enabled";
+  }
+
+  const SpanAllocInfo kSpanInfo = {1, AccessDensityPrediction::kSparse};
+  StubPageFlags pageflags;
+  NoopResidency residency;
+  allocator_->forwarder().back_size_threshold_bytes.set(kHugePageSize);
+  allocator_->forwarder().set_collapse_succeeds(false);
+  allocator_->forwarder().set_error_number(EINVAL);
+
+  AllocationState a1 = New(kPagesPerHugePage - Length(1), kSpanInfo);
+  ASSERT_TRUE(a1);
+  const HugePage hp = HugePageContaining(a1.r.p);
+
+  allocator_->TreatHugepageTrackers(EnableCollapse::kEnabled, &pageflags,
+                                    &residency);
+  HugepageEntryState state = GetHugepageState(hp);
+  ASSERT_NE(state.tracker, nullptr);
+  EXPECT_FALSE(state.unbroken);
+  EXPECT_FALSE(state.released);
+  EXPECT_EQ(state.released_pages, Length(0));
+
+  allocator_->forwarder().clear_back_calls();
+  AllocationState a2 = New(Length(1), kSpanInfo);
+  ASSERT_TRUE(a2);
+  ASSERT_EQ(HugePageContaining(a2.r.p), hp);
+  EXPECT_EQ(allocator_->forwarder().back_calls(), 0);
+  state = GetHugepageState(hp);
+  EXPECT_FALSE(state.released);
+  EXPECT_FALSE(state.was_released);
+  EXPECT_THAT(PrintInPbtxt(),
+              HasSubstr("filler_previously_released_huge_pages: 0"));
+
+  Delete(a2, 1);
+  Delete(a1, 1);
+}
+
+// When treatment observes a hugepage that is no longer hugepage-backed and has
+// unbacked free pages:
+// 1. We touch/allocate a piece of memory and get a hugepage.
+// 2. We treat the tracker and observe that it is no longer a hugepage, its
+//    free page is unbacked, and collapse fails. MarkSubreleased records the
+//    released page and puts the broken tracker on the released list
+//    (regular_alloc_released_).
+// 3. Because the free page is unbacked, allocating from that tracker fires
+//    Back() (when back_small_allocations is enabled) and marks the tracker as
+//    was_released.
+TEST_P(HugePageAwareAllocatorTest,
+       TreatBrokenUnbackedHugepageBacksAndMarksPreviouslyReleased) {
+  if (allocator_->forwarder().subrelease_unbacked_hugepages() ==
+      SubreleaseUnbackedMode::kDisabled) {
+    GTEST_SKIP() << "Requires subrelease_unbacked_hugepages enabled";
+  }
+
+  const SpanAllocInfo kSpanInfo = {1, AccessDensityPrediction::kSparse};
+  StubPageFlags pageflags;
+  StubResidency residency;
+  residency.unbacked_.SetRange(0, kMaxResidencyBits);
+  allocator_->forwarder().back_size_threshold_bytes.set(kHugePageSize);
+  allocator_->forwarder().set_collapse_succeeds(false);
+  allocator_->forwarder().set_error_number(EINVAL);
+
+  AllocationState a1 = New(kPagesPerHugePage - Length(1), kSpanInfo);
+  ASSERT_TRUE(a1);
+  const HugePage hp = HugePageContaining(a1.r.p);
+
+  allocator_->TreatHugepageTrackers(EnableCollapse::kEnabled, &pageflags,
+                                    &residency);
+  HugepageEntryState state = GetHugepageState(hp);
+  ASSERT_NE(state.tracker, nullptr);
+  EXPECT_FALSE(state.unbroken);
+  EXPECT_TRUE(state.released);
+  EXPECT_EQ(state.released_pages, Length(1));
+
+  allocator_->forwarder().clear_back_calls();
+  AllocationState a2 = New(Length(1), kSpanInfo);
+  ASSERT_TRUE(a2);
+  ASSERT_EQ(HugePageContaining(a2.r.p), hp);
+  EXPECT_EQ(allocator_->forwarder().back_calls(),
+            allocator_->forwarder().back_small_allocations() ? 1 : 0);
+  state = GetHugepageState(hp);
+  EXPECT_FALSE(state.released);
+  EXPECT_TRUE(state.was_released);
+  EXPECT_THAT(PrintInPbtxt(),
+              HasSubstr("filler_previously_released_huge_pages: 1"));
+
+  Delete(a2, 1);
+  Delete(a1, 1);
+}
+
+TEST_P(HugePageAwareAllocatorTest, PreferBackedFillerPages) {
+  allocator_->forwarder().hpaa_subrelease.set(true);
+  allocator_->forwarder().release_partial_alloc_pages.set(
+      ReleasePartialAllocPages::kEnabled);
+  allocator_->forwarder().filler_skip_subrelease_short_interval.set(
+      absl::ZeroDuration());
+  allocator_->forwarder().filler_skip_subrelease_long_interval.set(
+      absl::ZeroDuration());
+  allocator_->forwarder().min_free_pages_to_break_dense_hugepage.set(Length(1));
+  allocator_->forwarder().min_free_pages_to_break_sparse_hugepage.set(
+      Length(1));
+
+  const SpanAllocInfo kSpanInfo = {1, AccessDensityPrediction::kSparse};
+
+  // 1. Small allocations (`AllocSmall`): partition `hp` into a tighter
+  //    unbacked hole of length `kTightHole` and a wider backed hole of length
+  //    `kWiderBackedHole`, then flip `prefer_backed_filler_pages` between
+  //    `kDisabled`, `kEnabled`, and `kDisabled` on the live tracker.
+  {
+    constexpr Length kTightHole = Length(2);
+    constexpr Length kWiderBackedHole = Length(3);
+    AllocationState pin0 = New(Length(1), kSpanInfo);
+    AllocationState unbacked_hole = New(kTightHole, kSpanInfo);
+    AllocationState pin1 = New(Length(1), kSpanInfo);
+    AllocationState backed_hole = New(kWiderBackedHole, kSpanInfo);
+    AllocationState pin2 =
+        New(kPagesPerHugePage - Length(2) - kTightHole - kWiderBackedHole,
+            kSpanInfo);
+    const HugePage hp = HugePageContaining(pin0.r.p);
+    ASSERT_EQ(HugePageContaining(unbacked_hole.r.p), hp);
+    ASSERT_EQ(HugePageContaining(pin1.r.p), hp);
+    ASSERT_EQ(HugePageContaining(backed_hole.r.p), hp);
+    ASSERT_EQ(HugePageContaining(pin2.r.p), hp);
+
+    const PageId unbacked_start = unbacked_hole.r.p;
+    const PageId backed_start = backed_hole.r.p;
+
+    Delete(unbacked_hole, 1);
+    ReleasePages(kTightHole, PageReleaseReason::kProcessBackgroundActions);
+    ASSERT_EQ(GetHugepageState(hp).released_pages, kTightHole);
+    Delete(backed_hole, 1);
+
+    // Initially disabled: standard best-fit chooses the tighter unbacked hole.
+    allocator_->forwarder().prefer_backed_filler_pages.set(
+        PreferBackedPages::kDisabled);
+    AllocationState s_disabled = New(kTightHole, kSpanInfo);
+    EXPECT_EQ(s_disabled.r.p, unbacked_start);
+    EXPECT_EQ(GetHugepageState(hp).released_pages, Length(0));
+
+    // Re-subrelease `unbacked_hole` while holding `backed_hole` allocated.
+    AllocationState hold_backed = New(kWiderBackedHole, kSpanInfo);
+    ASSERT_EQ(hold_backed.r.p, backed_start);
+    Delete(s_disabled, 1);
+    ReleasePages(kTightHole, PageReleaseReason::kProcessBackgroundActions);
+    ASSERT_EQ(GetHugepageState(hp).released_pages, kTightHole);
+    Delete(hold_backed, 1);
+
+    // Flip to enabled at runtime: chooses the backed hole and preserves the
+    // unbacked hole until no backed hole is large enough.
+    allocator_->forwarder().prefer_backed_filler_pages.set(
+        PreferBackedPages::kEnabled);
+    AllocationState s_enabled = New(kTightHole, kSpanInfo);
+    EXPECT_EQ(s_enabled.r.p, backed_start);
+    EXPECT_EQ(GetHugepageState(hp).released_pages, kTightHole);
+
+    AllocationState s_fallback = New(kTightHole, kSpanInfo);
+    EXPECT_EQ(s_fallback.r.p, unbacked_start);
+    EXPECT_EQ(GetHugepageState(hp).released_pages, Length(0));
+
+    AllocationState hold_rem = New(kWiderBackedHole - kTightHole, kSpanInfo);
+    Delete(s_fallback, 1);
+    ReleasePages(kTightHole, PageReleaseReason::kProcessBackgroundActions);
+    ASSERT_EQ(GetHugepageState(hp).released_pages, kTightHole);
+    Delete(s_enabled, 1);
+    Delete(hold_rem, 1);
+
+    // Flip back to disabled at runtime: reverts to choosing the tighter
+    // unbacked hole.
+    allocator_->forwarder().prefer_backed_filler_pages.set(
+        PreferBackedPages::kDisabled);
+    AllocationState s_reverted = New(kTightHole, kSpanInfo);
+    EXPECT_EQ(s_reverted.r.p, unbacked_start);
+    EXPECT_EQ(GetHugepageState(hp).released_pages, Length(0));
+
+    Delete(s_reverted, 1);
+    Delete(pin0, 1);
+    Delete(pin1, 1);
+    Delete(pin2, 1);
+  }
+
+  // 2. Large sub-hugepage allocations (`AllocLarge`, `n > kPagesPerHugePage /
+  // 2`):
+  //    create a free range of length `n + 1` whose first page is unbacked and
+  //    trailing `n` pages are backed, and flip `prefer_backed_filler_pages`.
+  {
+    constexpr Length kLargeAlloc = kPagesPerHugePage / 2 + Length(1);
+    AllocationState unbacked_prefix = New(Length(1), kSpanInfo);
+    AllocationState backed_suffix = New(kLargeAlloc, kSpanInfo);
+    AllocationState pin =
+        New(kPagesPerHugePage - Length(1) - kLargeAlloc, kSpanInfo);
+    const HugePage hp = HugePageContaining(unbacked_prefix.r.p);
+    ASSERT_EQ(HugePageContaining(backed_suffix.r.p), hp);
+    ASSERT_EQ(HugePageContaining(pin.r.p), hp);
+
+    const PageId prefix_start = unbacked_prefix.r.p;
+    const PageId suffix_start = backed_suffix.r.p;
+
+    Delete(unbacked_prefix, 1);
+    ReleasePages(Length(1), PageReleaseReason::kProcessBackgroundActions);
+    ASSERT_EQ(GetHugepageState(hp).released_pages, Length(1));
+    Delete(backed_suffix, 1);
+
+    allocator_->forwarder().prefer_backed_filler_pages.set(
+        PreferBackedPages::kEnabled);
+    AllocationState s_enabled = New(kLargeAlloc, kSpanInfo);
+    EXPECT_EQ(s_enabled.r.p, suffix_start);
+    EXPECT_EQ(GetHugepageState(hp).released_pages, Length(1));
+    Delete(s_enabled, 1);
+    ASSERT_EQ(GetHugepageState(hp).released_pages, Length(1));
+
+    allocator_->forwarder().prefer_backed_filler_pages.set(
+        PreferBackedPages::kDisabled);
+    AllocationState s_disabled = New(kLargeAlloc, kSpanInfo);
+    EXPECT_EQ(s_disabled.r.p, prefix_start);
+    EXPECT_EQ(GetHugepageState(hp).released_pages, Length(0));
+
+    Delete(s_disabled, 1);
+    Delete(pin, 1);
+  }
+}
+
+TEST_P(HugePageAwareAllocatorTest, MinFreePagesToBreakHugepage) {
+  if (kPagesPerHugePage < Length(32)) {
+    GTEST_SKIP() << "Requires at least 32 pages per hugepage.";
+  }
+
+  constexpr SpanAllocInfo kDenseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kDense,
+  };
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+
+  allocator_->forwarder().hpaa_subrelease.set(true);
+  allocator_->forwarder().filler_skip_subrelease_short_interval.set(
+      absl::ZeroDuration());
+  allocator_->forwarder().filler_skip_subrelease_long_interval.set(
+      absl::ZeroDuration());
+  allocator_->forwarder().release_max_filler_pages.set(false);
+
+  // Fill one dense hugepage (kPagesPerHugePage 1-page spans) and one sparse
+  // hugepage (all spans <= kPagesPerHugePage / 2 so they stay in the filler
+  // regardless of HugeRegionUsageOption).
+  std::vector<AllocationState> dense_spans;
+  dense_spans.reserve(kPagesPerHugePage.raw_num());
+  for (size_t i = 0; i < kPagesPerHugePage.raw_num(); ++i) {
+    dense_spans.push_back(New(Length(1), kDenseInfo));
+  }
+  const HugePage hp_dense = HugePageContaining(dense_spans.front().r.p);
+  for (const AllocationState& span : dense_spans) {
+    ASSERT_EQ(HugePageContaining(span.r.p), hp_dense);
+  }
+
+  AllocationState sparse_keep1 = New(kPagesPerHugePage / 2, kSparseInfo);
+  AllocationState sparse_keep2 =
+      New(kPagesPerHugePage / 2 - Length(10), kSparseInfo);
+  AllocationState sparse_free = New(Length(10), kSparseInfo);
+  const HugePage hp_sparse = HugePageContaining(sparse_keep1.r.p);
+  ASSERT_EQ(HugePageContaining(sparse_keep2.r.p), hp_sparse);
+  ASSERT_EQ(HugePageContaining(sparse_free.r.p), hp_sparse);
+
+  // Free 12 pages on hp_dense and 10 pages on hp_sparse.
+  for (size_t i = 0; i < 12; ++i) {
+    DeleteWithInfo(dense_spans.back(), kDenseInfo);
+    dense_spans.pop_back();
+  }
+  DeleteWithInfo(sparse_free, kSparseInfo);
+
+  // Set asymmetric page floors (16 dense pages and 8 sparse pages): hp_sparse
+  // (10 >= 8) breaks while hp_dense (12 < 16) stays unbroken.
+  allocator_->forwarder().min_free_pages_to_break_dense_hugepage.set(
+      Length(16));
+  allocator_->forwarder().min_free_pages_to_break_sparse_hugepage.set(
+      Length(8));
+  EXPECT_EQ(
+      ReleasePages(Length(32), PageReleaseReason::kProcessBackgroundActions),
+      Length(10));
+  EXPECT_TRUE(GetHugepageState(hp_dense).unbroken);
+  EXPECT_EQ(GetHugepageState(hp_dense).released_pages, Length(0));
+  EXPECT_FALSE(GetHugepageState(hp_sparse).unbroken);
+  EXPECT_EQ(GetHugepageState(hp_sparse).released_pages, Length(10));
+
+  // Lowering the dense floor at runtime to 8 pages breaks live hp_dense.
+  allocator_->forwarder().min_free_pages_to_break_dense_hugepage.set(Length(8));
+  allocator_->forwarder().min_free_pages_to_break_sparse_hugepage.set(
+      Length(16));
+  EXPECT_EQ(
+      ReleasePages(Length(32), PageReleaseReason::kProcessBackgroundActions),
+      Length(12));
+  EXPECT_FALSE(GetHugepageState(hp_dense).unbroken);
+  EXPECT_EQ(GetHugepageState(hp_dense).released_pages, Length(12));
+
+  for (const AllocationState& span : dense_spans) {
+    DeleteWithInfo(span, kDenseInfo);
+  }
+  DeleteWithInfo(sparse_keep1, kSparseInfo);
+  DeleteWithInfo(sparse_keep2, kSparseInfo);
+
+  // Sampled/cold partitions ignore both break floors and keep a 1-page floor
+  // because their backing VMAs are marked MADV_NOHUGEPAGE.
+  FakeHugePageAwareAllocator cold_allocator({.tag = MemoryTag::kSampledOrCold});
+  cold_allocator.forwarder().filler_skip_subrelease_cold_short_interval.set(
+      absl::ZeroDuration());
+  cold_allocator.forwarder().filler_skip_subrelease_cold_long_interval.set(
+      absl::ZeroDuration());
+  cold_allocator.forwarder().min_free_pages_to_break_dense_hugepage.set(
+      kPagesPerHugePage);
+  cold_allocator.forwarder().min_free_pages_to_break_sparse_hugepage.set(
+      kPagesPerHugePage);
+
+  std::vector<AllocationState> cold_dense_spans;
+  cold_dense_spans.reserve(kPagesPerHugePage.raw_num());
+  for (size_t i = 0; i < kPagesPerHugePage.raw_num(); ++i) {
+    cold_dense_spans.push_back(cold_allocator.New(Length(1), kDenseInfo));
+  }
+  const HugePage hp_cold_dense =
+      HugePageContaining(cold_dense_spans.front().r.p);
+
+  AllocationState cold_sparse_keep1 =
+      cold_allocator.New(kPagesPerHugePage / 2, kSparseInfo);
+  AllocationState cold_sparse_keep2 =
+      cold_allocator.New(kPagesPerHugePage / 2 - Length(2), kSparseInfo);
+  AllocationState cold_sparse_free = cold_allocator.New(Length(2), kSparseInfo);
+  const HugePage hp_cold_sparse = HugePageContaining(cold_sparse_keep1.r.p);
+
+  {
+    PageHeapSpinLockHolder l;
+    for (int i = 0; i < 2; ++i) {
+      cold_allocator.Delete(cold_dense_spans.back(), kDenseInfo);
+      cold_dense_spans.pop_back();
+    }
+    cold_allocator.Delete(cold_sparse_free, kSparseInfo);
+  }
+
+  Length cold_released;
+  bool cold_dense_unbroken = true;
+  bool cold_sparse_unbroken = true;
+  {
+    PageHeapSpinLockHolder l;
+    cold_released = cold_allocator.ReleaseAtLeastNPages(
+        Length(4), PageReleaseReason::kProcessBackgroundActions);
+    cold_dense_unbroken =
+        cold_allocator.forwarder().GetHugepage(hp_cold_dense).Get()->unbroken();
+    cold_sparse_unbroken = cold_allocator.forwarder()
+                               .GetHugepage(hp_cold_sparse)
+                               .Get()
+                               ->unbroken();
+  }
+  EXPECT_EQ(cold_released, Length(4));
+  EXPECT_FALSE(cold_dense_unbroken);
+  EXPECT_FALSE(cold_sparse_unbroken);
+
+  {
+    PageHeapSpinLockHolder l;
+    for (const AllocationState& span : cold_dense_spans) {
+      cold_allocator.Delete(span, kDenseInfo);
+    }
+    cold_allocator.Delete(cold_sparse_keep1, kSparseInfo);
+    cold_allocator.Delete(cold_sparse_keep2, kSparseInfo);
+  }
+}
+
+TEST_P(HugePageAwareAllocatorTest, FillerPreferReleasedOverDonated) {
+  if (kPagesPerHugePage < Length(8)) {
+    GTEST_SKIP() << "Requires at least 8 pages per hugepage.";
+  }
+
+  allocator_->forwarder().hpaa_subrelease.set(true);
+  allocator_->forwarder().filler_skip_subrelease_short_interval.set(
+      absl::ZeroDuration());
+  allocator_->forwarder().filler_skip_subrelease_long_interval.set(
+      absl::ZeroDuration());
+  allocator_->forwarder().release_max_filler_pages.set(true);
+  allocator_->forwarder().min_free_pages_to_break_dense_hugepage.set(Length(1));
+  allocator_->forwarder().min_free_pages_to_break_sparse_hugepage.set(
+      Length(1));
+
+  constexpr SpanAllocInfo kSpanInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  const Length kLargeWithTail = 2 * kPagesPerHugePage + Length(1);
+
+  auto donated_and_abandoned = [&]() {
+    PageHeapSpinLockHolder l;
+    return std::pair<HugeLength, Length>(allocator_->DonatedHugePages(),
+                                         allocator_->AbandonedPages());
+  };
+
+  // Pin a regular filler hugepage and drain all its free backed pages onto
+  // regular_alloc_released_ via release_max_filler_pages.
+  AllocationState pin = New(Length(1), kSpanInfo);
+  const HugePage regular_hp = HugePageContaining(pin.r.p);
+  ReleasePages(Length(1), PageReleaseReason::kProcessBackgroundActions);
+  ASSERT_EQ(GetHugepageState(regular_hp).released_pages,
+            kPagesPerHugePage - Length(1));
+
+  // 1. Enabled: small allocations prefer the subreleased regular hugepage
+  //    ahead of a freshly donated tail, so freeing the large allocation
+  //    reassembles the tail without abandoning pages.
+  allocator_->forwarder().filler_prefer_released_over_donated.set(
+      PreferReleasedOverDonated::kEnabled);
+  AllocationState large1 = New(kLargeWithTail, kSpanInfo);
+  ASSERT_TRUE(large1.donated);
+  const HugePage donated_hp1 = HugePageContaining(large1.r.p) + NHugePages(2);
+
+  AllocationState small1 = New(Length(1), kSpanInfo);
+  EXPECT_EQ(HugePageContaining(small1.r.p), regular_hp);
+  EXPECT_NE(HugePageContaining(small1.r.p), donated_hp1);
+
+  Delete(large1, 1);
+  EXPECT_EQ(donated_and_abandoned(), std::make_pair(NHugePages(0), Length(0)));
+
+  // 2. Flip to disabled mid-run while live spans remain: a small allocation
+  //    now carves into the donated tail ahead of regular_alloc_released_,
+  //    pinning the tail hugepage when the large allocation is freed.
+  allocator_->forwarder().filler_prefer_released_over_donated.set(
+      PreferReleasedOverDonated::kDisabled);
+  AllocationState large2 = New(kLargeWithTail, kSpanInfo);
+  ASSERT_TRUE(large2.donated);
+  const HugePage donated_hp2 = HugePageContaining(large2.r.p) + NHugePages(2);
+
+  AllocationState small2 = New(Length(1), kSpanInfo);
+  EXPECT_EQ(HugePageContaining(small2.r.p), donated_hp2);
+
+  Delete(large2, 1);
+  EXPECT_EQ(donated_and_abandoned(), std::make_pair(NHugePages(1), Length(1)));
+
+  // 3. Flip back to enabled mid-run: drain regular_alloc_ (which now holds
+  //    donated_hp2) and confirm a new donated tail is once again protected.
+  allocator_->forwarder().filler_prefer_released_over_donated.set(
+      PreferReleasedOverDonated::kEnabled);
+  ReleasePages(Length(1), PageReleaseReason::kProcessBackgroundActions);
+
+  AllocationState large3 = New(kLargeWithTail, kSpanInfo);
+  ASSERT_TRUE(large3.donated);
+  const HugePage donated_hp3 = HugePageContaining(large3.r.p) + NHugePages(2);
+
+  AllocationState small3 = New(Length(1), kSpanInfo);
+  EXPECT_NE(HugePageContaining(small3.r.p), donated_hp3);
+
+  Delete(large3, 1);
+  EXPECT_EQ(donated_and_abandoned(), std::make_pair(NHugePages(1), Length(1)));
+
+  // Release small2 and small3 so donated_hp2 returns to HugeCache and only
+  // regular_hp remains in the filler with `pin` and `small1` (2 pages used).
+  Delete(small3, 1);
+  Delete(small2, 1);
+  EXPECT_EQ(donated_and_abandoned(), std::make_pair(NHugePages(0), Length(0)));
+
+  // 4. Enabled fallback: once regular and subreleased hugepages have no space,
+  //    small allocations still fall back to donated tail hugepages.
+  AllocationState large4 = New(kLargeWithTail, kSpanInfo);
+  ASSERT_TRUE(large4.donated);
+  const HugePage donated_hp4 = HugePageContaining(large4.r.p) + NHugePages(2);
+
+  AllocationState fill_regular = New(kPagesPerHugePage - Length(2), kSpanInfo);
+  EXPECT_EQ(HugePageContaining(fill_regular.r.p), regular_hp);
+
+  AllocationState small4 = New(Length(1), kSpanInfo);
+  EXPECT_EQ(HugePageContaining(small4.r.p), donated_hp4);
+
+  Delete(large4, 1);
+  EXPECT_EQ(donated_and_abandoned(), std::make_pair(NHugePages(1), Length(1)));
+
+  Delete(small4, 1);
+  EXPECT_EQ(donated_and_abandoned(), std::make_pair(NHugePages(0), Length(0)));
+  Delete(fill_regular, 1);
+  Delete(small1, 1);
+  Delete(pin, 1);
+}
+
+TEST_P(HugePageAwareAllocatorTest, SubreleaseOrderByAllocationTime) {
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  constexpr Length kBand = BytesToLengthCeil(kHugePageSize / 16);
+
+  allocator_->forwarder().hpaa_subrelease.set(true);
+  allocator_->forwarder().filler_skip_subrelease_short_interval.set(
+      absl::ZeroDuration());
+  allocator_->forwarder().filler_skip_subrelease_long_interval.set(
+      absl::ZeroDuration());
+  allocator_->forwarder().release_max_filler_pages.set(false);
+  allocator_->forwarder().min_free_pages_to_break_sparse_hugepage.set(
+      Length(1));
+
+  struct TrackedPage {
+    AllocationState keep;
+    AllocationState fill1;
+    AllocationState fill2;
+    HugePage hp;
+    Length free_pages;
+  };
+  // Populate four sparse hugepages in band 1 from oldest (most used pages) to
+  // newest (fewest used pages, placed at the front of the filler freelist).
+  std::array<TrackedPage, 4> pages;
+  for (int i = 0; i < 4; ++i) {
+    if (i > 0) {
+      huge_page_allocator_internal::FakeHugePageStaticForwarder::AdvanceClock(
+          absl::Seconds(120));
+    }
+    Length used = Length(1);
+    if constexpr (kBand >= Length(4)) {
+      used = kBand + Length(3 - i);
+    }
+    const Length rem = kPagesPerHugePage - used;
+    pages[i].keep = New(used, kSparseInfo);
+    pages[i].fill1 = New(rem / 2, kSparseInfo);
+    pages[i].fill2 = New(rem - rem / 2, kSparseInfo);
+    pages[i].hp = HugePageContaining(pages[i].keep.r.p);
+    pages[i].free_pages = rem;
+    ASSERT_EQ(HugePageContaining(pages[i].fill1.r.p), pages[i].hp);
+    ASSERT_EQ(HugePageContaining(pages[i].fill2.r.p), pages[i].hp);
+  }
+  for (TrackedPage& page : pages) {
+    DeleteWithInfo(page.fill1, kSparseInfo);
+    DeleteWithInfo(page.fill2, kSparseInfo);
+  }
+
+  // Flip back and forth between modes with live trackers in flight:
+  //   kEnabled  -> oldest pages[0] (background release)
+  //   kDisabled -> emptiest/MRU pages[3] (background release)
+  //   kEnabled  -> oldest remaining pages[1] (hard-limit release)
+  //   kDisabled -> remaining pages[2] (background release)
+  allocator_->forwarder().subrelease_order_by_allocation_time.set(
+      SubreleaseOrderByAllocationTime::kEnabled);
+  EXPECT_EQ(
+      ReleasePages(Length(1), PageReleaseReason::kProcessBackgroundActions),
+      pages[0].free_pages);
+  EXPECT_FALSE(GetHugepageState(pages[0].hp).unbroken);
+  EXPECT_TRUE(GetHugepageState(pages[3].hp).unbroken);
+
+  allocator_->forwarder().subrelease_order_by_allocation_time.set(
+      SubreleaseOrderByAllocationTime::kDisabled);
+  EXPECT_EQ(
+      ReleasePages(Length(1), PageReleaseReason::kProcessBackgroundActions),
+      pages[3].free_pages);
+  EXPECT_FALSE(GetHugepageState(pages[3].hp).unbroken);
+  EXPECT_TRUE(GetHugepageState(pages[1].hp).unbroken);
+
+  allocator_->forwarder().subrelease_order_by_allocation_time.set(
+      SubreleaseOrderByAllocationTime::kEnabled);
+  {
+    PageHeapSpinLockHolder l;
+    EXPECT_EQ(allocator_->ReleaseAtLeastNPagesBreakingHugepages(
+                  Length(1), PageReleaseReason::kSoftLimitExceeded),
+              pages[1].free_pages);
+  }
+  EXPECT_FALSE(GetHugepageState(pages[1].hp).unbroken);
+  EXPECT_TRUE(GetHugepageState(pages[2].hp).unbroken);
+
+  allocator_->forwarder().subrelease_order_by_allocation_time.set(
+      SubreleaseOrderByAllocationTime::kDisabled);
+  EXPECT_EQ(
+      ReleasePages(Length(1), PageReleaseReason::kProcessBackgroundActions),
+      pages[2].free_pages);
+  EXPECT_FALSE(GetHugepageState(pages[2].hp).unbroken);
+
+  for (TrackedPage& page : pages) {
+    DeleteWithInfo(page.keep, kSparseInfo);
+  }
+}
+
+TEST_P(HugePageAwareAllocatorTest, RoundEnormousAllocsToHugepage) {
+  constexpr Length kRegionPages = HugeRegion::size().in_pages();
+  constexpr Length kOneOverRegion = kRegionPages + Length(1);
+  constexpr Length kRoundedOverRegion =
+      (HugeRegion::size() + NHugePages(1)).in_pages();
+  constexpr Length kMaxRounded = HugeLength::max().in_pages();
+  constexpr SpanAllocInfo kSpanInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+
+  auto donated_huge_pages = [&]() {
+    PageHeapSpinLockHolder l;
+    return allocator_->DonatedHugePages();
+  };
+
+  // Disabled: enormous allocations keep their exact page count and donate the
+  // trailing partial hugepage.
+  allocator_->forwarder().round_enormous_allocs_to_hugepage.set(
+      RoundEnormousAllocsToHugepage::kDisabled);
+  EXPECT_EQ(allocator_->AllocatedPages(kRegionPages), kRegionPages);
+  EXPECT_EQ(allocator_->AllocatedPages(kOneOverRegion), kOneOverRegion);
+  EXPECT_EQ(allocator_->AllocatedPages(kMaxRounded - Length(1)),
+            kMaxRounded - Length(1));
+  EXPECT_EQ(allocator_->AllocatedPages(Length::max()), Length::max());
+
+  AllocationState unrounded = New(kOneOverRegion, kSpanInfo);
+  EXPECT_EQ(unrounded.r.n, kOneOverRegion);
+  EXPECT_TRUE(unrounded.donated);
+  EXPECT_EQ(donated_huge_pages(), NHugePages(1));
+  Delete(unrounded, /*objects_per_span=*/1);
+  EXPECT_EQ(donated_huge_pages(), NHugePages(0));
+
+  // Enabled: requests > HugeRegion::size() round up to whole hugepages (unless
+  // rounding would overflow HugeLength::max()), avoiding donated tails.
+  allocator_->forwarder().round_enormous_allocs_to_hugepage.set(
+      RoundEnormousAllocsToHugepage::kEnabled);
+  EXPECT_EQ(allocator_->AllocatedPages(kRegionPages), kRegionPages);
+  EXPECT_EQ(allocator_->AllocatedPages(kOneOverRegion), kRoundedOverRegion);
+  EXPECT_EQ(allocator_->AllocatedPages(kRoundedOverRegion), kRoundedOverRegion);
+  EXPECT_EQ(allocator_->AllocatedPages(kMaxRounded - Length(1)), kMaxRounded);
+  EXPECT_EQ(allocator_->AllocatedPages(kMaxRounded), kMaxRounded);
+  EXPECT_EQ(allocator_->AllocatedPages(kMaxRounded + Length(1)),
+            kMaxRounded + Length(1));
+  EXPECT_EQ(allocator_->AllocatedPages(Length::max()), Length::max());
+
+  AllocationState rounded = New(kOneOverRegion, kSpanInfo);
+  EXPECT_EQ(rounded.r.n, kRoundedOverRegion);
+  EXPECT_FALSE(rounded.donated);
+  EXPECT_EQ(donated_huge_pages(), NHugePages(0));
+  Delete(rounded, /*objects_per_span=*/1);
+
+  // NewAligned also rounds enormous requests so overaligned allocations do not
+  // donate a partial tail hugepage.
+  AllocationState aligned =
+      allocator_->NewAligned(kOneOverRegion, Length(2), kSpanInfo);
+  ASSERT_TRUE(aligned);
+  EXPECT_EQ(aligned.r.n, kRoundedOverRegion);
+  EXPECT_FALSE(aligned.donated);
+  EXPECT_EQ(donated_huge_pages(), NHugePages(0));
+  {
+    PageHeapSpinLockHolder l;
+    allocator_->Delete(aligned, kSpanInfo);
+  }
+  EXPECT_EQ(donated_huge_pages(), NHugePages(0));
 }
 
 TEST(HugePageAwareAllocatorDeathTest, DoubleFreeReportsError) {

@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <new>
 #include <optional>
 
@@ -33,6 +34,7 @@
 #include "tcmalloc/error_reporting.h"
 #include "tcmalloc/experiment.h"
 #include "tcmalloc/experiment_config.h"
+#include "tcmalloc/huge_page_tracker.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/central_freelist_hooks.h"
 #include "tcmalloc/internal/clock.h"
@@ -54,9 +56,8 @@ GOOGLE_MALLOC_SECTION_BEGIN
 namespace tcmalloc {
 namespace tcmalloc_internal {
 
-class PageTracker;
 class Static;
-extern Static tc_globals;
+extern Static tc_globals TCMALLOC_SMALL_MODEL;
 
 // StaticForwarder provides the caches and page allocator with access to the
 // global allocator state, `state`.
@@ -71,26 +72,47 @@ class StaticForwarder : private Parameters {
  public:
   using Parameters::back_size_threshold_bytes;
   using Parameters::back_small_allocations;
+  using Parameters::background_process_sleep_interval;
   using Parameters::background_release_rate;
+  using Parameters::capacity_multi_span_lambda;
+  using Parameters::capacity_pi;
+  using Parameters::capacity_single_span_lambda;
   using Parameters::collapse_released_hugepages;
   using Parameters::enable_unfiltered_collapse;
+  using Parameters::filler_prefer_released_over_donated;
   using Parameters::filler_skip_subrelease_cold_long_interval;
   using Parameters::filler_skip_subrelease_cold_short_interval;
   using Parameters::filler_skip_subrelease_long_interval;
   using Parameters::filler_skip_subrelease_short_interval;
+  using Parameters::fix_max_capacity_bug;
   using Parameters::hpaa_subrelease;
   using Parameters::huge_region_adaptive_release;
   using Parameters::madvise_cold_regions_nohugepage;
   using Parameters::per_cpu_caches_dynamic_slab_enabled;
   using Parameters::per_cpu_caches_dynamic_slab_grow_threshold;
   using Parameters::per_cpu_caches_dynamic_slab_shrink_threshold;
+  using Parameters::prefer_backed_filler_pages;
   using Parameters::preserve_donated_on_collapse;
-  using Parameters::release_drained_slab_metadata;
   using Parameters::release_max_filler_pages;
   using Parameters::release_partial_alloc_pages;
-  using Parameters::release_stale_pages;
+  using Parameters::reobserve_hugepage_backed;
+  using Parameters::round_enormous_allocs_to_hugepage;
+  using Parameters::subrelease_order_by_allocation_time;
   using Parameters::subrelease_unbacked_hugepages;
   using Parameters::track_broken_hugepages;
+
+  [[nodiscard]] static Length min_free_pages_to_break_dense_hugepage() {
+    return std::clamp(
+        BytesToLengthCeil(Parameters::min_free_bytes_to_break_dense_hugepage()),
+        Length(1), kPagesPerHugePage);
+  }
+
+  [[nodiscard]] static Length min_free_pages_to_break_sparse_hugepage() {
+    return std::clamp(
+        BytesToLengthCeil(
+            Parameters::min_free_bytes_to_break_sparse_hugepage()),
+        Length(1), kPagesPerHugePage);
+  }
 
   [[nodiscard]] static size_t class_to_size(int size_class) {
     return state.sizemap().class_to_size(size_class);
@@ -119,7 +141,9 @@ class StaticForwarder : private Parameters {
   [[nodiscard]] static void* absl_nonnull AllocCpuCache(
       size_t size, std::align_val_t alignment)
       ABSL_LOCKS_EXCLUDED(pageheap_lock) {
-    TC_ASSERT(state.IsInited());
+    // No IsInited() check: Static::SlowInitIfNecessary calls
+    // CpuCache::Activate after initializing the arena but before setting
+    // IsInited().
     // TODO(b/373944374): Arena is thread-safe, but we take the pageheap_lock to
     // present a consistent view of memory usage.
     PageHeapSpinLockHolder l;
@@ -175,25 +199,13 @@ class StaticForwarder : private Parameters {
 
   [[nodiscard]] static auto& transfer_cache() { return state.transfer_cache(); }
 
-  [[nodiscard]] static bool UseGenericShardedCache() {
-    return IsExperimentActive(
-               Experiment::TCMALLOC_SONIC_SHARDED_TRANSFER_CACHE) &&
-           !IsExperimentActive(
-               Experiment::TEST_ONLY_TCMALLOC_SHARDED_TRANSFER_CACHE);
-  }
+  [[nodiscard]] static bool UseGenericShardedCache() { return false; }
 
   [[nodiscard]] static bool UseShardedCacheForLargeClassesOnly() {
     // Traditionally, we enable sharded transfer cache for large size
     // classes alone.
     return IsExperimentActive(
         Experiment::TEST_ONLY_TCMALLOC_SHARDED_TRANSFER_CACHE);
-  }
-
-  [[nodiscard]] static bool UseWiderSlabs() {
-    // We use wider 512KiB slab only when partitioning is not enabled. NUMA
-    // and security partitions increase shift by 1 by itself, so we can not
-    // increase it further.
-    return state.active_partitions() == 1;
   }
 
   [[nodiscard]] static bool HaveHooks() { return state.HaveHooks(); }
@@ -240,6 +252,24 @@ class StaticForwarder : private Parameters {
       span->Prefetch();
       spans[i] = span;
     }
+  }
+
+  // Returns the number of pages allocated from the hugepage containing `p`, or
+  // `kPagesPerHugePage` if the hugepage is not managed by the filler (for
+  // example, a HugeRegion).
+  //
+  // `p` must belong to a live span.  For filler-managed hugepages, the span
+  // keeps the hugepage's tracker from being freed or replaced, so the result is
+  // at least the length of that span.
+  //
+  // Reads without pageheap_lock, so the result may be stale; CentralFreeList
+  // only uses it as a hint.
+  [[nodiscard]] static Length HugepageUsedPages(PageId p) {
+    const PageTracker* tracker = GetHugepage(HugePageContaining(p)).Get();
+    if (ABSL_PREDICT_FALSE(tracker == nullptr)) {
+      return kPagesPerHugePage;
+    }
+    return tracker->used_pages();
   }
 
   [[nodiscard]] static Span* absl_nullable AllocateSpan(int size_class,

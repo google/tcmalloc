@@ -163,16 +163,31 @@ TEST(GuardedTagTest, ColdAndSampledAllocationsAreNotGuarded) {
     GTEST_SKIP() << "Sanitizers intercept allocations";
   }
   ScopedGuardedSamplingInterval gs(-1);
+  int sampled_or_cold = 0;
   for (bool sample : {false, true}) {
     ScopedProfileSamplingInterval s(sample ? 1 : 0);
     for (size_t size : {size_t{8}, size_t{64}, kPageSize, kMaxSize + 1}) {
       for (const auto hot_cold : {hot_cold_t{0}, hot_cold_t{255}}) {
         void* p = ::operator new(size, hot_cold);
         EXPECT_FALSE(tcmalloc_internal::IsGuardedMemory(p));
+        EXPECT_NE(tcmalloc_internal::IsNormalMemory(p),
+                  tcmalloc_internal::IsSampledOrColdMemory(p));
+        sampled_or_cold += tcmalloc_internal::IsSampledOrColdMemory(p);
+        if (!sample && hot_cold == hot_cold_t{255}) {
+          EXPECT_FALSE(tcmalloc_internal::IsSampledOrColdMemory(p));
+          EXPECT_TRUE(tcmalloc_internal::IsNormalMemory(p));
+        }
         ::operator delete(p, size);
       }
     }
   }
+  EXPECT_GT(sampled_or_cold, 0);
+
+  void* meta =
+      tc_globals.arena().Alloc(tcmalloc_internal::ArenaAlloc::kTest, 8);
+  EXPECT_FALSE(tcmalloc_internal::IsGuardedMemory(meta));
+  EXPECT_FALSE(tcmalloc_internal::IsSampledOrColdMemory(meta));
+  EXPECT_FALSE(tcmalloc_internal::IsNormalMemory(meta));
 }
 
 }  // namespace
@@ -1043,6 +1058,30 @@ TEST_F(TcMallocTest, CorruptedPointerEdgeCases) {
         "malloc)|(alloc-dealloc-mismatch.*INVALID)|"
         "(new-delete-type-mismatch)|"
         "(Attempted to free corrupted pointer)");
+  }
+}
+
+TEST_F(TcMallocTest, CorruptedPointerAlignedDelete) {
+#if defined(ABSL_HAVE_ADDRESS_SANITIZER) || \
+    defined(ABSL_HAVE_HWADDRESS_SANITIZER)
+  GTEST_SKIP() << "Skipping under address sanitizer";
+#endif
+  ScopedNeverSample never_sample;
+  constexpr std::align_val_t kAlign{64};
+  for (const bool sized : {false, true}) {
+    SCOPED_TRACE(absl::StrCat("sized=", sized));
+    EXPECT_DEATH(
+        {
+          char* ptr = static_cast<char*>(::operator new(8, kAlign));
+          if (sized) {
+            ::operator delete(ptr + 1, 8, kAlign);
+          } else {
+            ::operator delete(ptr + 1, kAlign);
+          }
+        },
+        absl::StrCat(
+            "Attempted to free corrupted pointer"
+            ));
   }
 }
 

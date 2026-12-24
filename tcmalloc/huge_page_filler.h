@@ -161,7 +161,8 @@ class UsageInfo {
   template <class TrackerType>
   void Record(const TrackerType& pt, PageFlagsBase& pageflags, double clock_now,
               double clock_frequency, UsageInfoRecords& records,
-              size_t& num_selected) {
+              size_t& num_selected)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
     const Length free = kPagesPerHugePage - pt.used_pages();
     const Length lf = pt.longest_free_range();
     const size_t nalloc = pt.nallocs();
@@ -190,8 +191,13 @@ class UsageInfo {
     }
     ++records.total_hugepages;
 
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
     PageTracker::HugePageResidencyState hugepage_residency_state =
         pt.GetHugePageResidencyState();
+#else
+    const PageTracker::HugePageResidencyState& hugepage_residency_state =
+        pt.GetHugePageResidencyState();
+#endif
     if (hugepage_residency_state.entry_valid) {
       TC_ASSERT_GE(free, pt.released_pages());
       ++records.treated_hugepages;
@@ -348,6 +354,8 @@ class UsageInfo {
     records.swapped_histo.PrintInPbtxt(scoped, "swapped_histogram");
     records.free_unbacked_histo.PrintInPbtxt(scoped, "free_unbacked_histogram");
     records.free_swapped_histo.PrintInPbtxt(scoped, "free_swapped_histogram");
+    records.stale_histo.PrintInPbtxt(scoped, "stale_histogram");
+    records.free_stale_histo.PrintInPbtxt(scoped, "free_stale_histogram");
     PrintSampledTrackers(scoped, type, "sampled_trackers", records);
     scoped.PrintI64("total_pages", records.total_hugepages.raw_num());
     scoped.PrintI64("num_pages_hugepage_backed",
@@ -533,7 +541,9 @@ class HugePageFiller {
   // number of individual objects that would be allocated on these n pages.
   //
   // On failure, returns nullptr/PageId{0}.
-  [[nodiscard]] TryGetResult TryGet(Length n, SpanAllocInfo span_alloc_info)
+  [[nodiscard]] TryGetResult TryGet(
+      Length n, SpanAllocInfo span_alloc_info, PreferBackedPages prefer_backed,
+      PreferReleasedOverDonated prefer_released_over_donated)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
 
   // Marks r as usable by new allocations into *pt; returns pt if that hugepage
@@ -559,6 +569,7 @@ class HugePageFiller {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
 
   [[nodiscard]] HugeLength size() const { return size_; }
+  [[nodiscard]] MemoryTag tag() const { return tag_; }
 
   // Useful statistics
   [[nodiscard]] Length pages_allocated(AccessDensityPrediction type) const {
@@ -636,7 +647,9 @@ class HugePageFiller {
   static constexpr double kPartialAllocPagesRelease = 0.1;
   Length ReleasePages(Length desired, SkipSubreleaseIntervals intervals,
                       ReleasePartialAllocPages release_partial_alloc_pages,
-                      bool hit_limit)
+                      bool hit_limit,
+                      MinFreePagesToBreak min_free_pages_to_break,
+                      SubreleaseOrderByAllocationTime order_by_allocation_time)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
   // Number of candidate hugepages selected in each iteration for releasing
   // their free memory.
@@ -694,9 +707,9 @@ class HugePageFiller {
   void TreatHugepageTrackers(
       EnableCollapse enable_collapse,
       EnableUnfilteredCollapse enable_unfiltered_collapse,
-      ReleaseStalePages release_stale_pages,
       PreserveDonatedOnCollapse preserve_donated_on_collapse,
       CollapseReleasedHugePages collapse_released,
+      ReobserveHugepageBacked reobserve_hugepage_backed,
       PageFlagsBase* pageflags = nullptr, Residency* residency = nullptr)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
 
@@ -835,6 +848,8 @@ class HugePageFiller {
   [[nodiscard]] TrackerType* absl_nullable HandleFullyFreedTracker(
       TrackerType* absl_nonnull pt, int64_t now)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
+  void UnbackFullyFreedTracker(TrackerType* absl_nonnull pt)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
   // Like AddToFillerList(), but for use when donating from the tail of a
   // multi-hugepage allocation.
   void DonateToFillerList(TrackerType* absl_nonnull pt);
@@ -852,20 +867,39 @@ class HugePageFiller {
 
   // CompareForSubrelease identifies the worse candidate for subrelease, between
   // the choice of huge pages a and b.
-  [[nodiscard]] static bool CompareForSubrelease(
-      const TrackerType* absl_nonnull a, const TrackerType* absl_nonnull b) {
-    TC_ASSERT_NE(a, nullptr);
-    TC_ASSERT_NE(b, nullptr);
+  struct CompareForSubrelease {
+    SubreleaseOrderByAllocationTime order_by_allocation_time;
 
-    if (a->used_pages() < b->used_pages()) return true;
-    if (a->used_pages() > b->used_pages()) return false;
-    // If 'a' has dense spans, then we do not prefer to release from 'a'
-    // compared to 'b'.
-    if (a->HasDenseSpans()) return false;
-    // We know 'a' does not have dense spans.  If 'b' has dense spans, then we
-    // prefer to release from 'a'.  Otherwise, we do not prefer either.
-    return b->HasDenseSpans();
-  }
+    [[nodiscard]] bool operator()(const TrackerType* absl_nonnull a,
+                                  const TrackerType* absl_nonnull b) const {
+      TC_ASSERT_NE(a, nullptr);
+      TC_ASSERT_NE(b, nullptr);
+
+      if (ABSL_PREDICT_FALSE(order_by_allocation_time ==
+                             SubreleaseOrderByAllocationTime::kEnabled)) {
+        // Group occupancy into 128 KiB bands (1/16th of a 2 MiB hugepage:
+        // 32/16/4 pages on 4K/8K/32K builds, and 1 page on 256K builds where a
+        // single TCMalloc page is already 256 KiB).
+        constexpr Length kOccupancyBand = BytesToLengthCeil(kHugePageSize / 16);
+        const size_t bucket_a = a->used_pages() / kOccupancyBand;
+        const size_t bucket_b = b->used_pages() / kOccupancyBand;
+        if (bucket_a != bucket_b) return bucket_a < bucket_b;
+        if (a->HasDenseSpans() != b->HasDenseSpans()) {
+          return !a->HasDenseSpans();
+        }
+        return a->LastAllocationTime() < b->LastAllocationTime();
+      }
+
+      if (a->used_pages() < b->used_pages()) return true;
+      if (a->used_pages() > b->used_pages()) return false;
+      // If 'a' has dense spans, then we do not prefer to release from 'a'
+      // compared to 'b'.
+      if (a->HasDenseSpans()) return false;
+      // We know 'a' does not have dense spans.  If 'b' has dense spans, then we
+      // prefer to release from 'a'.  Otherwise, we do not prefer either.
+      return b->HasDenseSpans();
+    }
+  };
 
   // SelectCandidates identifies the candidates.size() best candidates in the
   // given tracker list.
@@ -875,7 +909,9 @@ class HugePageFiller {
   template <size_t N>
   [[nodiscard]] static int SelectCandidates(
       absl::Span<TrackerType*> candidates, int current_candidates,
-      const PageTrackerLists<N>& tracker_list, size_t tracker_start);
+      const PageTrackerLists<N>& tracker_list, size_t tracker_start,
+      Length min_free_pages,
+      SubreleaseOrderByAllocationTime order_by_allocation_time);
 
   // Unbacks pt's free pages with pageheap_lock dropped, keeping pt off the
   // filler lists meanwhile.  pt must be pinned (DontFreeTracker) by the caller
@@ -889,8 +925,10 @@ class HugePageFiller {
   // triggered by reaching the tcmalloc limit.  Drops and reacquires
   // pageheap_lock while unbacking; every candidate must be pinned
   // (PinForRelease) by SelectCandidates and is unpinned here.
-  Length ReleaseCandidates(absl::Span<TrackerType* absl_nonnull> candidates,
-                           Length target, bool hit_limit)
+  Length ReleaseCandidates(
+      absl::Span<TrackerType* absl_nonnull> candidates, Length target,
+      bool hit_limit, MinFreePagesToBreak min_free_pages,
+      SubreleaseOrderByAllocationTime order_by_allocation_time)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
 
   HugeLength size_;
@@ -920,7 +958,7 @@ class HugePageFiller {
   MemoryTagFunction& set_anon_vma_name_;
   int max_backoff_delay_ ABSL_GUARDED_BY(pageheap_lock) = 1;
   int current_backoff_delay_ ABSL_GUARDED_BY(pageheap_lock) = 0;
-  uintptr_t rng_ = 0;
+  ExponentialBiased::State rng_{42};
   SubreleaseUnbackedMode subrelease_unbacked_mode_;
 };
 
@@ -952,7 +990,9 @@ inline HugePageFiller<TrackerType>::HugePageFiller(
 
 template <class TrackerType>
 inline typename HugePageFiller<TrackerType>::TryGetResult
-HugePageFiller<TrackerType>::TryGet(Length n, SpanAllocInfo span_alloc_info) {
+HugePageFiller<TrackerType>::TryGet(
+    Length n, SpanAllocInfo span_alloc_info, PreferBackedPages prefer_backed,
+    PreferReleasedOverDonated prefer_released_over_donated) {
   TC_ASSERT_GT(n, Length(0));
   TC_ASSERT(span_alloc_info.density == AccessDensityPrediction::kSparse ||
             n == Length(1));
@@ -1000,7 +1040,9 @@ HugePageFiller<TrackerType>::TryGet(Length n, SpanAllocInfo span_alloc_info) {
   //
   // Overall our allocation preference is:
   //  - We prefer allocating from used freelists rather than freshly donated
-  //  - We prefer donated pages over previously released hugepages ones.
+  //  - We prefer donated pages over previously released hugepages ones (unless
+  //    prefer_released_over_donated is kEnabled, in which case we search
+  //    previously released hugepages before donated ones)
   //  - Among donated freelists we prefer smaller longest_free_range
   //  - Among used freelists we prefer smaller longest_free_range
   //    with ties broken by (quantized) alloc counts
@@ -1026,6 +1068,12 @@ HugePageFiller<TrackerType>::TryGet(Length n, SpanAllocInfo span_alloc_info) {
 
   bool was_released = false;
   const AccessDensityPrediction type = span_alloc_info.density;
+  auto try_donated = [&]() GOOGLE_MALLOC_SECTION -> TrackerType* {
+    if (ABSL_PREDICT_TRUE(type == AccessDensityPrediction::kSparse)) {
+      return donated_alloc_.GetLeast(n.raw_num());
+    }
+    return nullptr;
+  };
   do {
     const size_t listindex =
         type == AccessDensityPrediction::kSparse
@@ -1036,8 +1084,8 @@ HugePageFiller<TrackerType>::TryGet(Length n, SpanAllocInfo span_alloc_info) {
       TC_ASSERT(!pt->donated());
       break;
     }
-    if (ABSL_PREDICT_TRUE(type == AccessDensityPrediction::kSparse)) {
-      pt = donated_alloc_.GetLeast(n.raw_num());
+    if (prefer_released_over_donated == PreferReleasedOverDonated::kDisabled) {
+      pt = try_donated();
       if (pt) {
         break;
       }
@@ -1045,7 +1093,7 @@ HugePageFiller<TrackerType>::TryGet(Length n, SpanAllocInfo span_alloc_info) {
     pt = regular_alloc_partial_released_.GetLeast(type, listindex);
     if (pt) {
       TC_ASSERT(!pt->donated());
-      was_released = true;
+      was_released = pt->released();
       TC_ASSERT_GE(n_used_partial_released_[type], pt->used_pages());
       n_used_partial_released_[type] -= pt->used_pages();
       break;
@@ -1053,16 +1101,31 @@ HugePageFiller<TrackerType>::TryGet(Length n, SpanAllocInfo span_alloc_info) {
     pt = regular_alloc_released_.GetLeast(type, listindex);
     if (pt) {
       TC_ASSERT(!pt->donated());
-      was_released = true;
+      was_released = pt->released();
       TC_ASSERT_GE(n_used_released_[type], pt->used_pages());
       n_used_released_[type] -= pt->used_pages();
       break;
+    }
+    if (prefer_released_over_donated == PreferReleasedOverDonated::kEnabled) {
+      pt = try_donated();
+      if (pt) {
+        break;
+      }
     }
 
     return {nullptr, PageId{0}, false};
   } while (false);
   ASSUME(pt != nullptr);
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   TC_ASSERT_GE(pt->longest_free_range(), n);
+#else
+  if (type == AccessDensityPrediction::kDense) {
+    TC_ASSERT_EQ(n, Length(1));
+    TC_ASSERT_GE(pt->free_pages(), n);
+  } else {
+    TC_ASSERT_GE(pt->longest_free_range(), n);
+  }
+#endif
   // type == AccessDensityPrediction::kDense => pt->HasDenseSpans(). This
   // also verifies we do not end up with a donated pt on the kDense path.
   TC_ASSERT(type == AccessDensityPrediction::kSparse || pt->HasDenseSpans());
@@ -1071,9 +1134,9 @@ HugePageFiller<TrackerType>::TryGet(Length n, SpanAllocInfo span_alloc_info) {
   const int64_t now = clock_.now();
   if (ABSL_PREDICT_FALSE(pt->GetTagState().sampled_for_tagging)) {
     pt->RecordFeatures();
-    pt->SetLastAllocationTime(now);
   }
-  const auto page_allocation = pt->Get(n, span_alloc_info);
+  pt->SetLastAllocationTime(now);
+  const auto page_allocation = pt->Get(n, span_alloc_info, prefer_backed);
   AddToFillerList(pt);
   pages_allocated_[type] += n;
 
@@ -1159,34 +1222,17 @@ HugePageFiller<TrackerType>::HandleFullyFreedTracker(TrackerType* pt,
   --size_;
   ClearWasReleased(pt);
   if (pt->released()) {
-    const Length free_pages = kPagesPerHugePage;
     const Length released_pages = pt->released_pages();
-    TC_ASSERT_GE(free_pages, released_pages);
     TC_ASSERT_GE(unmapped_, released_pages);
     unmapped_ -= released_pages;
 
-    if (free_pages > released_pages) {
-      // pt is partially released.  As the rest of the hugepage-aware
-      // allocator works in terms of whole hugepages, we need to release the
-      // rest of the hugepage.  This simplifies subsequent accounting by
-      // allowing us to work with hugepage-granularity, rather than needing to
-      // retain pt's state indefinitely.
-      bool success =
-          unback_without_lock_(HugeRange(pt->location(), NHugePages(1)))
-              .success;
-      // pageheap_lock was dropped for the unback.  Another thread may have
-      // reported filler stats at a later time meanwhile, and reporting with the
-      // earlier time below would read as a clock regression to the time series
-      // tracker, which discards its demand history in response.
+    if (!pt->BeingCollapsed()) {
+      UnbackFullyFreedTracker(pt);
+      // pageheap_lock may have been dropped for the unback.  Another thread may
+      // have reported filler stats at a later time meanwhile, and reporting
+      // with the earlier time below would read as a clock regression to the
+      // time series tracker, which discards its demand history in response.
       now = clock_.now();
-
-      if (ABSL_PREDICT_TRUE(success)) {
-        const Length unmapped = free_pages - released_pages;
-        unmapping_unaccounted_ += unmapped;
-        subrelease_stats_.total_pages_subreleased += unmapped;
-      } else {
-        pt->ResetReleased();
-      }
     }
   }
 
@@ -1201,9 +1247,38 @@ HugePageFiller<TrackerType>::HandleFullyFreedTracker(TrackerType* pt,
   }
   if (pt->GetTagState().sampled_for_tagging) {
     // Set the default region name if the tracked was sampled.
+    pageheap_lock.unlock();
     pt->SetAnonVmaName(set_anon_vma_name_, /*name=*/std::nullopt);
+    pageheap_lock.lock();
   }
   return pt;
+}
+
+template <class TrackerType>
+inline void HugePageFiller<TrackerType>::UnbackFullyFreedTracker(
+    TrackerType* pt) {
+  TC_ASSERT(pt->fully_freed());
+  TC_ASSERT(pt->released());
+  const Length free_pages = kPagesPerHugePage;
+  const Length released_pages = pt->released_pages();
+  TC_ASSERT_GE(free_pages, released_pages);
+
+  if (free_pages > released_pages) {
+    // pt is partially released.  As the rest of the hugepage-aware
+    // allocator works in terms of whole hugepages, we need to release the
+    // rest of the hugepage.  This simplifies subsequent accounting by
+    // allowing us to work with hugepage-granularity, rather than needing to
+    // retain pt's state indefinitely.
+    bool success =
+        unback_without_lock_(HugeRange(pt->location(), NHugePages(1))).success;
+    if (ABSL_PREDICT_TRUE(success)) {
+      const Length unmapped = free_pages - released_pages;
+      unmapping_unaccounted_ += unmapped;
+      subrelease_stats_.total_pages_subreleased += unmapped;
+    } else {
+      pt->ResetReleased();
+    }
+  }
 }
 
 template <class TrackerType>
@@ -1216,7 +1291,8 @@ inline void HugePageFiller<TrackerType>::Contribute(
 
   // Decide whether to sample this tracker for tagging.
   rng_ = ExponentialBiased::NextRandom(rng_);
-  pt->SetTagState({.sampled_for_tagging = (rng_ % 100 == 0)});
+  pt->SetTagState(
+      {.sampled_for_tagging = (ExponentialBiased::GetRandom(rng_) % 100 == 0)});
 
   pages_allocated_[type] += pt->used_pages();
   TC_ASSERT(!(type == AccessDensityPrediction::kDense && donated));
@@ -1238,10 +1314,15 @@ template <class TrackerType>
 template <size_t N>
 inline int HugePageFiller<TrackerType>::SelectCandidates(
     absl::Span<TrackerType*> candidates, int current_candidates,
-    const PageTrackerLists<N>& tracker_list, size_t tracker_start) {
+    const PageTrackerLists<N>& tracker_list, size_t tracker_start,
+    Length min_free_pages,
+    SubreleaseOrderByAllocationTime order_by_allocation_time) {
   auto PushCandidate = [&](TrackerType& pt) GOOGLE_MALLOC_SECTION {
     TC_ASSERT_GT(pt.free_pages(), Length(0));
     TC_ASSERT_GT(pt.free_pages(), pt.released_pages());
+    if (pt.free_pages() - pt.released_pages() < min_free_pages) {
+      return;
+    }
 
     // If the tracker is being collapsed, don't release it. Collapse might race
     // with the release, and we might collapse the pages that have been recently
@@ -1259,29 +1340,29 @@ inline int HugePageFiller<TrackerType>::SelectCandidates(
 
       if (current_candidates == candidates.size()) {
         std::make_heap(candidates.begin(), candidates.end(),
-                       CompareForSubrelease);
+                       CompareForSubrelease{order_by_allocation_time});
       }
       return;
     }
 
     // Consider popping the worst candidate from our list.
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
-    if (CompareForSubrelease(candidates[0], &pt)) {
+    if (CompareForSubrelease{order_by_allocation_time}(candidates[0], &pt)) {
       // pt is worse than the current worst.
       return;
     }
 #else
-    if (!CompareForSubrelease(&pt, candidates[0])) {
+    if (!CompareForSubrelease{order_by_allocation_time}(&pt, candidates[0])) {
       // pt is no better than the current worst.
       return;
     }
 #endif
 
     std::pop_heap(candidates.begin(), candidates.begin() + current_candidates,
-                  CompareForSubrelease);
+                  CompareForSubrelease{order_by_allocation_time});
     candidates[current_candidates - 1] = &pt;
     std::push_heap(candidates.begin(), candidates.begin() + current_candidates,
-                   CompareForSubrelease);
+                   CompareForSubrelease{order_by_allocation_time});
   };
 
   tracker_list.Iter(PushCandidate, tracker_start);
@@ -1350,8 +1431,10 @@ inline Length HugePageFiller<TrackerType>::ReleaseFreeFromTracker(
 
 template <class TrackerType>
 inline Length HugePageFiller<TrackerType>::ReleaseCandidates(
-    absl::Span<TrackerType*> candidates, Length target, bool hit_limit) {
-  absl::c_sort(candidates, CompareForSubrelease);
+    absl::Span<TrackerType*> candidates, Length target, bool hit_limit,
+    MinFreePagesToBreak min_free_pages,
+    SubreleaseOrderByAllocationTime order_by_allocation_time) {
+  absl::c_sort(candidates, CompareForSubrelease{order_by_allocation_time});
 
   // Pin every candidate before the first release drops pageheap_lock: a
   // concurrent Put that empties one must park it (HandleFullyFreedTracker)
@@ -1373,9 +1456,14 @@ inline Length HugePageFiller<TrackerType>::ReleaseCandidates(
     // treatment's HandleReleaseFree (possibly still in flight), or picked up
     // for collapse since it was selected.  Re-validate it; candidates we do
     // not use are just unpinned.
+    const Length required_free_pages =
+        best->released() ? Length(1)
+                         : (best->HasDenseSpans() ? min_free_pages.dense
+                                                  : min_free_pages.sparse);
     if (total_released >= target || best->fully_freed() ||
         best->BeingCollapsed() || best->BeingReleased() ||
-        best->free_pages() <= best->released_pages()) {
+        best->free_pages() <= best->released_pages() ||
+        best->free_pages() - best->released_pages() < required_free_pages) {
       best->UnpinForRelease();
       continue;
     }
@@ -1480,7 +1568,9 @@ inline Length HugePageFiller<TrackerType>::GetDesiredSubreleasePages(
 template <class TrackerType>
 inline Length HugePageFiller<TrackerType>::ReleasePages(
     Length desired, SkipSubreleaseIntervals intervals,
-    ReleasePartialAllocPages release_partial_alloc_pages, bool hit_limit) {
+    ReleasePartialAllocPages release_partial_alloc_pages, bool hit_limit,
+    MinFreePagesToBreak min_free_pages_to_break,
+    SubreleaseOrderByAllocationTime order_by_allocation_time) {
   Length total_released;
 
   // If the feature to release all free pages in partially-released allocs is
@@ -1541,15 +1631,20 @@ inline Length HugePageFiller<TrackerType>::ReleasePages(
     //
     // We do not examine the regular_alloc_released_ lists, as only contain
     // completely released pages.
-    int n_candidates =
-        SelectCandidates(absl::MakeSpan(candidates), 0,
-                         regular_alloc_partial_released_.sparse, kChunks);
+    int n_candidates = SelectCandidates(
+        absl::MakeSpan(candidates), 0, regular_alloc_partial_released_.sparse,
+        kChunks,
+        /*min_free_pages=*/Length(1), order_by_allocation_time);
     n_candidates = SelectCandidates(absl::MakeSpan(candidates), n_candidates,
-                                    regular_alloc_partial_released_.dense, 1);
+                                    regular_alloc_partial_released_.dense, 1,
+                                    /*min_free_pages=*/Length(1),
+                                    order_by_allocation_time);
 
-    Length released =
-        ReleaseCandidates(absl::MakeSpan(candidates.data(), n_candidates),
-                          desired - total_released, hit_limit);
+    Length released = ReleaseCandidates(
+        absl::MakeSpan(candidates.data(), n_candidates),
+        desired - total_released, hit_limit,
+        MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)},
+        order_by_allocation_time);
     subrelease_stats_.num_partial_alloc_pages_subreleased += released;
     if (released == Length(0)) {
       break;
@@ -1559,6 +1654,13 @@ inline Length HugePageFiller<TrackerType>::ReleasePages(
 
   // Only consider breaking up a hugepage if there are no partially released
   // pages.
+  const MinFreePagesToBreak break_floor =
+      hit_limit
+          ? MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)}
+          : MinFreePagesToBreak{
+                .dense = std::max(min_free_pages_to_break.dense, Length(1)),
+                .sparse = std::max(min_free_pages_to_break.sparse, Length(1)),
+            };
   while (total_released < desired) {
     CandidateArray candidates;
     // TODO(b/199203282): revisit the order in which allocs are searched for
@@ -1569,17 +1671,21 @@ inline Length HugePageFiller<TrackerType>::ReleasePages(
     // allocs.
     int n_candidates =
         SelectCandidates(absl::MakeSpan(candidates), /*current_candidates=*/0,
-                         regular_alloc_.sparse, kChunks);
+                         regular_alloc_.sparse, kChunks, break_floor.sparse,
+                         order_by_allocation_time);
     n_candidates = SelectCandidates(absl::MakeSpan(candidates), n_candidates,
-                                    regular_alloc_.dense, 1);
+                                    regular_alloc_.dense, 1, break_floor.dense,
+                                    order_by_allocation_time);
     // TODO(b/138864853): Perhaps remove donated_alloc_ from here, it's not a
     // great candidate for partial release.
     n_candidates = SelectCandidates(absl::MakeSpan(candidates), n_candidates,
-                                    donated_alloc_, 0);
+                                    donated_alloc_, 0, break_floor.sparse,
+                                    order_by_allocation_time);
 
     Length released =
         ReleaseCandidates(absl::MakeSpan(candidates.data(), n_candidates),
-                          desired - total_released, hit_limit);
+                          desired - total_released, hit_limit, break_floor,
+                          order_by_allocation_time);
     if (released == Length(0)) {
       break;
     }
@@ -1713,9 +1819,9 @@ template <class TrackerType>
 inline void HugePageFiller<TrackerType>::TreatHugepageTrackers(
     EnableCollapse enable_collapse,
     EnableUnfilteredCollapse enable_unfiltered_collapse,
-    ReleaseStalePages release_stale_pages,
     PreserveDonatedOnCollapse preserve_donated_on_collapse,
-    CollapseReleasedHugePages collapse_released, PageFlagsBase* pageflags,
+    CollapseReleasedHugePages collapse_released,
+    ReobserveHugepageBacked reobserve_hugepage_backed, PageFlagsBase* pageflags,
     Residency* residency) {
   if (enable_collapse == EnableCollapse::kEnabled &&
       ShouldBackoffFromCollapse()) {
@@ -1728,55 +1834,64 @@ inline void HugePageFiller<TrackerType>::TreatHugepageTrackers(
   HugePageUnbackedTrackerTreatment<TrackerType> unbacked_tracker_treatment(
       clock_, pageflags, residency, collapse_, *this, enable_collapse,
       subrelease_unbacked_mode_, enable_unfiltered_collapse,
-      release_stale_pages, preserve_donated_on_collapse, collapse_released);
+      preserve_donated_on_collapse, collapse_released,
+      reobserve_hugepage_backed);
 
   // Collect up to kTotalTrackersToScan trackers from our lists.
   regular_alloc_partial_released_.sparse.Iter(
-      [&](TrackerType& pt) GOOGLE_MALLOC_SECTION {
-        sampled_tracker_treatment.SelectEligibleTrackers(pt);
-        unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-      },
+      [&](TrackerType& pt)
+          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
+            sampled_tracker_treatment.SelectEligibleTrackers(pt);
+            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
+          },
       /*start=*/0);
 
   regular_alloc_partial_released_.dense.Iter(
-      [&](TrackerType& pt) GOOGLE_MALLOC_SECTION {
-        sampled_tracker_treatment.SelectEligibleTrackers(pt);
-        unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-      },
+      [&](TrackerType& pt)
+          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
+            sampled_tracker_treatment.SelectEligibleTrackers(pt);
+            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
+          },
       /*start=*/0);
 
   donated_alloc_.Iter(
-      [&](TrackerType& pt) GOOGLE_MALLOC_SECTION {
-        unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-      },
+      [&](TrackerType& pt)
+          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
+            sampled_tracker_treatment.SelectEligibleTrackers(pt);
+            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
+          },
       /*start=*/0);
 
   regular_alloc_.dense.Iter(
-      [&](TrackerType& pt) GOOGLE_MALLOC_SECTION {
-        sampled_tracker_treatment.SelectEligibleTrackers(pt);
-        unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-      },
+      [&](TrackerType& pt)
+          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
+            sampled_tracker_treatment.SelectEligibleTrackers(pt);
+            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
+          },
       /*start=*/0);
 
   regular_alloc_.sparse.Iter(
-      [&](TrackerType& pt) GOOGLE_MALLOC_SECTION {
-        sampled_tracker_treatment.SelectEligibleTrackers(pt);
-        unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-      },
+      [&](TrackerType& pt)
+          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
+            sampled_tracker_treatment.SelectEligibleTrackers(pt);
+            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
+          },
       /*start=*/0);
 
   regular_alloc_released_.sparse.Iter(
-      [&](TrackerType& pt) GOOGLE_MALLOC_SECTION {
-        sampled_tracker_treatment.SelectEligibleTrackers(pt);
-        unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-      },
+      [&](TrackerType& pt)
+          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
+            sampled_tracker_treatment.SelectEligibleTrackers(pt);
+            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
+          },
       /*start=*/0);
 
   regular_alloc_released_.dense.Iter(
-      [&](TrackerType& pt) GOOGLE_MALLOC_SECTION {
-        sampled_tracker_treatment.SelectEligibleTrackers(pt);
-        unbacked_tracker_treatment.SelectEligibleTrackers(pt);
-      },
+      [&](TrackerType& pt)
+          GOOGLE_MALLOC_SECTION ABSL_NO_THREAD_SAFETY_ANALYSIS {
+            sampled_tracker_treatment.SelectEligibleTrackers(pt);
+            unbacked_tracker_treatment.SelectEligibleTrackers(pt);
+          },
       /*start=*/0);
 
 #ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
@@ -1875,6 +1990,9 @@ inline MemoryModifyStatus HugePageFiller<TrackerType>::Collapse(
         TC_ASSERT(!pt->BeingReleased());
         OnCollapseSuccess(pt, preserve_donated_on_collapse, collapse_released);
       }
+    } else if (pt->fully_freed() && pt->released()) {
+      UnbackFullyFreedTracker(pt);
+      UpdateFillerStatsTracker(clock_.now());
     }
     pt->SetBeingCollapsed(/*value=*/false);
   }
@@ -2069,7 +2187,7 @@ inline void HugePageFiller<TrackerType>::Print(Printer& out, bool everything,
     size_t num_selected = 0;
     UsageInfo::UsageInfoRecords records;
     regular_alloc_.sparse.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2081,7 +2199,7 @@ inline void HugePageFiller<TrackerType>::Print(Printer& out, bool everything,
     size_t num_selected = 0;
     UsageInfo::UsageInfoRecords records;
     regular_alloc_.dense.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2092,7 +2210,7 @@ inline void HugePageFiller<TrackerType>::Print(Printer& out, bool everything,
     size_t num_selected = 0;
     UsageInfo::UsageInfoRecords records;
     donated_alloc_.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2103,7 +2221,7 @@ inline void HugePageFiller<TrackerType>::Print(Printer& out, bool everything,
     size_t num_selected = 0;
     UsageInfo::UsageInfoRecords records;
     regular_alloc_partial_released_.sparse.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2114,7 +2232,7 @@ inline void HugePageFiller<TrackerType>::Print(Printer& out, bool everything,
     size_t num_selected = 0;
     UsageInfo::UsageInfoRecords records;
     regular_alloc_partial_released_.dense.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2125,7 +2243,7 @@ inline void HugePageFiller<TrackerType>::Print(Printer& out, bool everything,
     size_t num_selected = 0;
     UsageInfo::UsageInfoRecords records;
     regular_alloc_released_.sparse.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2136,7 +2254,7 @@ inline void HugePageFiller<TrackerType>::Print(Printer& out, bool everything,
     size_t num_selected = 0;
     UsageInfo::UsageInfoRecords records;
     regular_alloc_released_.dense.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2235,7 +2353,7 @@ inline void HugePageFiller<TrackerType>::PrintInPbtxt(
     UsageInfo::UsageInfoRecords records;
     size_t num_selected = 0;
     regular_alloc_.sparse.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2246,7 +2364,7 @@ inline void HugePageFiller<TrackerType>::PrintInPbtxt(
     UsageInfo::UsageInfoRecords records;
     size_t num_selected = 0;
     regular_alloc_.dense.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2257,7 +2375,7 @@ inline void HugePageFiller<TrackerType>::PrintInPbtxt(
     UsageInfo::UsageInfoRecords records;
     size_t num_selected = 0;
     donated_alloc_.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2268,7 +2386,7 @@ inline void HugePageFiller<TrackerType>::PrintInPbtxt(
     UsageInfo::UsageInfoRecords records;
     size_t num_selected = 0;
     regular_alloc_partial_released_.sparse.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2279,7 +2397,7 @@ inline void HugePageFiller<TrackerType>::PrintInPbtxt(
     UsageInfo::UsageInfoRecords records;
     size_t num_selected = 0;
     regular_alloc_partial_released_.dense.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2290,7 +2408,7 @@ inline void HugePageFiller<TrackerType>::PrintInPbtxt(
     UsageInfo::UsageInfoRecords records;
     size_t num_selected = 0;
     regular_alloc_released_.sparse.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2301,7 +2419,7 @@ inline void HugePageFiller<TrackerType>::PrintInPbtxt(
     UsageInfo::UsageInfoRecords records;
     size_t num_selected = 0;
     regular_alloc_released_.dense.Iter(
-        [&](const TrackerType& pt) {
+        [&](const TrackerType& pt) ABSL_NO_THREAD_SAFETY_ANALYSIS {
           usage.Record(pt, pageflags, now, frequency, records, num_selected);
         },
         0);
@@ -2481,7 +2599,9 @@ HugePageFiller<TrackerType>::FetchFullyFreedTracker() {
     if (pt->GetTagState().sampled_for_tagging) {
       // Set the default region name if the tracker was sampled.  No pin
       // remains, so no treatment can name it again.
+      pageheap_lock.unlock();
       pt->SetAnonVmaName(set_anon_vma_name_, /*name=*/std::nullopt);
+      pageheap_lock.lock();
     }
     return pt;
   }
@@ -2490,8 +2610,10 @@ HugePageFiller<TrackerType>::FetchFullyFreedTracker() {
 
 template <class TrackerType>
 inline void HugePageFiller<TrackerType>::AddToFillerList(TrackerType* pt) {
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   Length longest = pt->longest_free_range();
   TC_ASSERT_LE(longest, kPagesPerHugePage);
+#endif
 
   if (ABSL_PREDICT_FALSE(pt->BeingReleased())) {
     // In flight in ReleaseFreeFromTracker: stays off the lists, but counts as
@@ -2504,7 +2626,11 @@ inline void HugePageFiller<TrackerType>::AddToFillerList(TrackerType* pt) {
     return;
   }
 
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   if (longest == kPagesPerHugePage) {
+#else
+  if (pt->empty()) {
+#endif
     TC_ASSERT(pt->empty());
     TC_ASSERT(pt->DontFreeTracker());
     fully_freed_trackers_.prepend(pt);

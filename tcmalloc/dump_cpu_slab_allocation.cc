@@ -26,6 +26,7 @@
 #include "absl/strings/string_view.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
+#include "tcmalloc/internal/clock.h"
 #include "tcmalloc/internal/numa.h"
 #include "tcmalloc/internal/percpu_tcmalloc.h"
 #include "tcmalloc/mock_central_freelist.h"
@@ -41,7 +42,10 @@ class DumpForwarder {
   DumpForwarder() { numa_topology_.Init(); }
 
   static void* AllocCpuCache(size_t size, std::align_val_t alignment) {
-    return new char[size];
+    return ::operator new(size, alignment);
+  }
+  static void Dealloc(void* ptr, size_t size, std::align_val_t alignment) {
+    ::operator delete(ptr, size, alignment);
   }
   const NumaTopology<kNumaPartitions, kNumBaseClasses>& numa_topology() const {
     return numa_topology_;
@@ -50,8 +54,14 @@ class DumpForwarder {
       ShardedTransferCacheManagerBase<FakeShardedTransferCacheForwarder,
                                       FakeCpuLayout,
                                       MinimalFakeCentralFreeList>;
+  ShardedManager& sharded_transfer_cache() { return sharded_transfer_cache_; }
   const ShardedManager& sharded_transfer_cache() const {
     return sharded_transfer_cache_;
+  }
+  ThreeSizeClassManager<FakeCentralFreeList,
+                        internal_transfer_cache::TransferCache>&
+  transfer_cache() {
+    return transfer_cache_;
   }
   size_t active_partitions() const { return num_active_partitions_; }
   size_t num_objects_to_move(size_t size_class) const { return 1; }
@@ -62,18 +72,22 @@ class DumpForwarder {
   bool per_cpu_caches_dynamic_slab_enabled() const { return false; }
   bool multiple_non_numa_partitions() const { return false; }
   void SetAnonVmaName(void* addr, size_t size, absl::string_view name) {}
-  bool UseWiderSlabs() const { return use_wider_slabs_; }
   bool reuse_size_classes() const { return true; }
 
-  void set_use_wider_slabs(bool value) { use_wider_slabs_ = value; }
   void set_num_active_partitions(size_t value) {
     num_active_partitions_ = value;
   }
+  CapacityControlMode capacity_pi() const {
+    return CapacityControlMode::kClassic;
+  }
+  [[nodiscard]] static Clock clock() { return Clock{}; }
 
  private:
   NumaTopology<kNumaPartitions, kNumBaseClasses> numa_topology_;
   ShardedManager sharded_transfer_cache_{nullptr};
-  bool use_wider_slabs_ = false;
+  ThreeSizeClassManager<FakeCentralFreeList,
+                        internal_transfer_cache::TransferCache>
+      transfer_cache_;
   size_t num_active_partitions_ = 1;
 };
 
@@ -84,50 +98,43 @@ void DumpMaxCapacityForTest() {
   }
 
   for (int num_active_partitions : {1, 2}) {
-    for (bool use_wider_slabs : {false, true}) {
-      if (use_wider_slabs && num_active_partitions != 1) {
-        // This configuration does not exist.
-        continue;
+    int extra_shift = (num_active_partitions > 1) ? 1 : 0;
+
+    CpuCache<DumpForwarder> cache;
+    cache.forwarder().set_num_active_partitions(num_active_partitions);
+    cache.Init();
+    cache.Activate();
+
+    for (uint8_t shift = kInitialBasePerCpuShift + extra_shift;
+         shift <= kMaxBasePerCpuShift + extra_shift; ++shift) {
+      std::array<std::atomic<uint16_t>, kNumClasses> max_capacity;
+      cache.CalculateMaxCapacityForAllClasses(shift, max_capacity.data());
+      MaxCapacityFunctor get_capacity{max_capacity.data()};
+
+      // Add space used for Header.
+      printf(
+          "Initial max capacity each size class for %u kB pages, %u kB "
+          "slabs, "
+          "num_active_partitions=%u:\n",
+          (1 << TCMALLOC_PAGE_SHIFT) / 1024, (1 << shift) / 1024,
+          num_active_partitions);
+      for (size_t size_class = 0; size_class < kNumClasses; ++size_class) {
+        printf(" - %3zu: %5zu element(s)\n", size_class,
+               get_capacity(size_class));
       }
-      int extra_shift = (use_wider_slabs || num_active_partitions > 1) ? 1 : 0;
 
-      CpuCache<DumpForwarder> cache;
-      cache.forwarder().set_use_wider_slabs(use_wider_slabs);
-      cache.forwarder().set_num_active_partitions(num_active_partitions);
-      cache.Init();
-      cache.Activate();
-
-      for (uint8_t shift = kInitialBasePerCpuShift + extra_shift;
-           shift <= kMaxBasePerCpuShift + extra_shift; ++shift) {
-        std::array<std::atomic<uint16_t>, kNumClasses> max_capacity;
-        cache.CalculateMaxCapacityForAllClasses(shift, max_capacity.data());
-        MaxCapacityFunctor get_capacity{max_capacity.data()};
-
-        // Add space used for Header.
-        printf(
-            "Initial max capacity each size class for %u kB pages, %u kB "
-            "slabs, "
-            "wide=%u, num_active_partitions=%u:\n",
-            (1 << TCMALLOC_PAGE_SHIFT) / 1024, (1 << shift) / 1024,
-            use_wider_slabs, num_active_partitions);
-        for (size_t size_class = 0; size_class < kNumClasses; ++size_class) {
-          printf(" - %3zu: %5zu element(s)\n", size_class,
-                 get_capacity(size_class));
-        }
-
-        // Note that bytes_used includes Header metadata and guard pointers,
-        // so it will be larger than just adding together all max_capacity[]
-        // and multiplying by sizeof(void*).
-        int bytes_used =
-            subtle::percpu::TcmallocSlab<kNumClasses>::EstimateSlabBytes(
-                get_capacity);
-        int bytes_available =
-            CpuCache<DumpForwarder>::Freelist::GetBytesAvailable(
-                subtle::percpu::ToShiftType(shift));
-        printf("Total: %d bytes used, %d bytes unused.\n", bytes_used,
-               bytes_available - bytes_used);
-        printf("\n");
-      }
+      // Note that bytes_used includes Header metadata and guard pointers,
+      // so it will be larger than just adding together all max_capacity[]
+      // and multiplying by sizeof(void*).
+      int bytes_used =
+          subtle::percpu::TcmallocSlab<kNumClasses>::EstimateSlabBytes(
+              get_capacity);
+      int bytes_available =
+          CpuCache<DumpForwarder>::Freelist::GetBytesAvailable(
+              subtle::percpu::ToShiftType(shift));
+      printf("Total: %d bytes used, %d bytes unused.\n", bytes_used,
+             bytes_available - bytes_used);
+      printf("\n");
     }
   }
 }

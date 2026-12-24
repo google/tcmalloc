@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -38,11 +39,13 @@
 #include "absl/base/optimization.h"
 #include "absl/numeric/bits.h"
 #include "absl/strings/str_format.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "tcmalloc/arena.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
 #include "tcmalloc/internal/config.h"
+#include "tcmalloc/internal/fake_clock.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/percpu.h"
 #include "tcmalloc/internal/percpu_tcmalloc.h"
@@ -50,6 +53,7 @@
 #include "tcmalloc/mock_central_freelist.h"
 #include "tcmalloc/mock_cpu_cache.h"
 #include "tcmalloc/mock_transfer_cache.h"
+#include "tcmalloc/parameters.h"
 #include "tcmalloc/sizemap.h"
 #include "tcmalloc/testing/testutil.h"
 #include "tcmalloc/transfer_cache.h"
@@ -85,7 +89,7 @@ class ArenaShardedForwarder : public FakeShardedTransferCacheForwarder {
 };
 
 // CpuCache keeps every slab it has ever allocated in slabs_by_shift_ for reuse
-// and only returns the current one in Deactivate().  Across thousands of fuzz
+// and only returns the current one in ~CpuCache().  Across thousands of fuzz
 // iterations the remainder would exhaust vm.max_map_count, so record every
 // mapping handed out and unmap the survivors when the harness tears down.
 //
@@ -102,6 +106,13 @@ class FuzzForwarder : public TestStaticForwarder {
   using ShardedManager =
       ShardedTransferCacheManagerBase<ArenaShardedForwarder, FakeCpuLayout,
                                       FakeCentralFreeList>;
+
+  FuzzForwarder() {
+    clock_ = FakeClock::GetClock();
+    FakeClock::ResetClock();
+  }
+
+  ~FuzzForwarder() { ReleaseLeakedMappings(); }
 
   static void* AllocCpuCache(size_t size, std::align_val_t alignment) {
     void* ptr = TestStaticForwarder::AllocCpuCache(size, alignment);
@@ -261,19 +272,19 @@ void AbslStringify(Sink& sink, ShardedBacking backing) {
 
 struct Config {
   bool dynamic_slab_enabled;
-  bool release_drained_slab_metadata;
   bool use_real_size_map;
   ShardedBacking sharded_backing;
   uint8_t cache_limit_index;
+  bool capacity_pi;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const Config& c) {
     absl::Format(&sink,
                  "Config{.dynamic_slab_enabled=%v, "
-                 ".release_drained_slab_metadata=%v, .use_real_size_map=%v, "
-                 ".sharded_backing=%v, .cache_limit_index=%v}",
-                 c.dynamic_slab_enabled, c.release_drained_slab_metadata,
-                 c.use_real_size_map, c.sharded_backing, c.cache_limit_index);
+                 ".use_real_size_map=%v, "
+                 ".sharded_backing=%v, .cache_limit_index=%v, .capacity_pi=%v}",
+                 c.dynamic_slab_enabled, c.use_real_size_map, c.sharded_backing,
+                 c.cache_limit_index, c.capacity_pi);
   }
 };
 
@@ -285,13 +296,14 @@ class State {
     cache_.Init();
     FuzzForwarder& forwarder = cache_.forwarder();
     forwarder.dynamic_slab_enabled_ = config.dynamic_slab_enabled;
-    forwarder.release_drained_slab_metadata_ =
-        config.release_drained_slab_metadata;
-    if (config.use_real_size_map) {
+    if (config.use_real_size_map || config.capacity_pi) {
       SizeMap size_map;
       TC_CHECK(size_map.Init(size_map.CurrentClasses().classes));
       forwarder.size_map_ = size_map;
     }
+    forwarder.capacity_pi_ =
+        config.capacity_pi ? tcmalloc_internal::CapacityControlMode::kPI
+                           : tcmalloc_internal::CapacityControlMode::kClassic;
     const bool generic = config.sharded_backing == ShardedBacking::kGeneric;
     const bool large_classes_only =
         config.sharded_backing == ShardedBacking::kLargeClassesOnly;
@@ -401,14 +413,9 @@ void State::CheckInvariants() {
   TC_CHECK_GE(shift, bounds.initial_shift);
   TC_CHECK_LE(shift, bounds.max_shift);
 
-  uint64_t total_capacity = 0;
   uint64_t total_used = 0;
   for (int cpu = 0; cpu < num_cpus_; ++cpu) {
     const uint64_t allocated = cache_.Allocated(cpu);
-    const uint64_t unallocated = cache_.Unallocated(cpu);
-    const uint64_t capacity = cache_.Capacity(cpu);
-    TC_CHECK_EQ(allocated + unallocated, capacity, "cpu=%v", cpu);
-    total_capacity += capacity;
     const uint64_t used = cache_.UsedBytes(cpu);
     TC_CHECK_LE(used, allocated, "cpu=%v", cpu);
     total_used += used;
@@ -416,10 +423,22 @@ void State::CheckInvariants() {
       TC_CHECK_EQ(allocated, 0, "cpu=%v", cpu);
     }
   }
-  // Shuffling moves capacity between CPUs but never creates or destroys it,
-  // and SetCacheLimit changes every CPU by the same amount.
-  TC_CHECK_EQ(total_capacity, cache_.CacheLimit() * num_cpus_);
   TC_CHECK_EQ(cache_.TotalUsedBytes(), total_used);
+
+  if (cache_.capacity_pi() ==
+      tcmalloc_internal::CapacityControlMode::kClassic) {
+    uint64_t total_capacity = 0;
+    for (int cpu = 0; cpu < num_cpus_; ++cpu) {
+      const uint64_t allocated = cache_.Allocated(cpu);
+      const uint64_t unallocated = cache_.Unallocated(cpu);
+      const uint64_t capacity = cache_.Capacity(cpu);
+      total_capacity += capacity;
+      TC_CHECK_EQ(allocated + unallocated, capacity, "cpu=%v", cpu);
+    }
+    // Shuffling moves capacity between CPUs but never creates or destroys it,
+    // and SetCacheLimit changes every CPU by the same amount.
+    TC_CHECK_EQ(total_capacity, cache_.CacheLimit() * num_cpus_);
+  }
 
   uint64_t used_by_class = 0;
   for (size_t size_class : kSizeClasses) {
@@ -442,7 +461,6 @@ State::~State() {
     cache_.Drain(cpu);
   }
   TC_CHECK_EQ(cache_.TotalUsedBytes(), 0);
-  cache_.Deactivate();
 
   // Return everything the CPU caches pushed into the transfer caches to
   // FakeCentralFreeList so that nothing leaks.
@@ -467,7 +485,6 @@ State::~State() {
   forwarder().SetShardedCacheForLargeClassesOnly(false);
 
   fake_cpu_.reset();
-  FuzzForwarder::ReleaseLeakedMappings();
 }
 
 // Instructions.  Each carries the fuzzer-chosen operands, a Perform method that
@@ -648,6 +665,11 @@ struct ShuffleCpuCaches {
   }
 
   void Perform(State& state) const {
+    if (state.cache().capacity_pi() ==
+        tcmalloc_internal::CapacityControlMode::kPI) {
+      // Not used in the PI controller.
+      return;
+    }
     state.cache().ShuffleCpuCaches();
     state.Fence();
   }
@@ -662,7 +684,13 @@ struct ResizeSizeClasses {
   void Perform(State& state) const {
     CpuCache& cache = state.cache();
     const uint64_t resizes_before = cache.GetNumResizes();
-    cache.ResizeSizeClasses();
+    if (cache.capacity_pi() == tcmalloc_internal::CapacityControlMode::kPI) {
+      std::array<float, tcmalloc::tcmalloc_internal::kNumClasses>
+          max_uncapped_desire;
+      cache.ResizeSizeClassesPI(max_uncapped_desire);
+    } else {
+      cache.ResizeSizeClassesClassic();
+    }
     state.Fence();
     TC_CHECK_GE(cache.GetNumResizes(), resizes_before);
   }
@@ -671,9 +699,12 @@ struct ResizeSizeClasses {
 // Raising one size class's maximum capacity lowers others by the same slab
 // bytes, so the sum over all size classes at the maximum shift is conserved.
 struct ResizeSizeClassMaxCapacities {
+  bool can_resize_slab;  // Only used when the PI controller is active.
+
   template <typename Sink>
-  friend void AbslStringify(Sink& sink, const ResizeSizeClassMaxCapacities&) {
-    absl::Format(&sink, "ResizeSizeClassMaxCapacities{}");
+  friend void AbslStringify(Sink& sink, const ResizeSizeClassMaxCapacities& r) {
+    absl::Format(&sink, "ResizeSizeClassMaxCapacities{.can_resize_slab=%v}",
+                 r.can_resize_slab);
   }
 
   static uint64_t SumMaxCapacities(const CpuCache& cache) {
@@ -687,9 +718,26 @@ struct ResizeSizeClassMaxCapacities {
   void Perform(State& state) const {
     CpuCache& cache = state.cache();
     const uint64_t before = SumMaxCapacities(cache);
-    cache.ResizeSizeClassMaxCapacities();
-    state.Fence();
-    TC_CHECK_EQ(SumMaxCapacities(cache), before);
+    if (cache.capacity_pi() == tcmalloc_internal::CapacityControlMode::kPI) {
+      const uint8_t shift_before = CpuCachePeer::GetSlabShift(cache);
+      std::array<float, tcmalloc::tcmalloc_internal::kNumClasses>
+          max_uncapped_desire;
+      cache.ResizeSizeClassesPI(max_uncapped_desire);
+      cache.ResizeSizeClassMaxCapacitiesPI(max_uncapped_desire,
+                                           can_resize_slab);
+      state.Fence();
+      if (CpuCachePeer::GetSlabShift(cache) == shift_before) {
+        TC_CHECK_EQ(SumMaxCapacities(cache), before);
+      } else if (CpuCachePeer::GetSlabShift(cache) > shift_before) {
+        TC_CHECK_GE(SumMaxCapacities(cache), before);
+      } else {
+        TC_CHECK_LE(SumMaxCapacities(cache), before);
+      }
+    } else {
+      cache.ResizeSizeClassMaxCapacitiesClassic();
+      state.Fence();
+      TC_CHECK_EQ(SumMaxCapacities(cache), before);
+    }
   }
 };
 
@@ -705,6 +753,12 @@ struct ResizeSlab {
   }
 
   void Perform(State& state) const {
+    if (state.cache().capacity_pi() ==
+        tcmalloc_internal::CapacityControlMode::kPI) {
+      // Not used in the PI controller; part of ResizeSizeClassMaxCapacities()
+      // instead.
+      return;
+    }
     CpuCache& cache = state.cache();
     constexpr std::array<DynamicSlab, 3> kModes = {
         DynamicSlab::kNoop, DynamicSlab::kGrow, DynamicSlab::kShrink};
@@ -748,6 +802,11 @@ struct SetCacheLimit {
 
   void Perform(State& state) const {
     CpuCache& cache = state.cache();
+    if (cache.capacity_pi() == tcmalloc_internal::CapacityControlMode::kPI) {
+      // Not used in the PI controller.
+      return;
+    }
+
     const uint64_t limit = kCacheLimits[limit_index % kCacheLimits.size()];
     const uint64_t prev = cache.CacheLimit();
     std::vector<uint64_t> capacities(state.num_cpus());
@@ -848,11 +907,53 @@ struct ReadStats {
   }
 };
 
+struct TickFakeClock {
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const TickFakeClock& tick) {
+    absl::Format(&sink, "TickFakeClock{}");
+  }
+
+  void Perform(State& state) const {
+    FakeClock::Advance(absl::Milliseconds(100));
+  }
+};
+
+struct ChangePIParameters {
+  float multi_span_lambda;
+  float single_span_lambda;
+  unsigned background_process_sleep_interval;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const ChangePIParameters& param) {
+    absl::Format(
+        &sink,
+        "ChangePIParameters{.multi_span_lambda=%v, .single_span_lambda=%v, "
+        ".background_process_sleep_interval=%v}",
+        param.multi_span_lambda, param.single_span_lambda,
+        param.background_process_sleep_interval);
+  }
+
+  void Perform(State& state) const {
+    state.forwarder().capacity_multi_span_lambda_ =
+        ClampLambda(multi_span_lambda);
+    state.forwarder().capacity_single_span_lambda_ =
+        ClampLambda(single_span_lambda);
+    state.forwarder().background_process_sleep_interval_ =
+        absl::Milliseconds(std::max(background_process_sleep_interval, 1u));
+  }
+
+  static float ClampLambda(float lambda) {
+    // Matches the parameter testing done on the flags.
+    return std::isnan(lambda) ? 1e-6f : std::clamp(lambda, 1e-6f, 1e12f);
+  }
+};
+
 using Instruction =
     std::variant<Allocate, Deallocate, Churn, Drain, Reclaim,
                  ReleaseDrainedMetadata, TryDrainingCaches, ShuffleCpuCaches,
                  ResizeSizeClasses, ResizeSizeClassMaxCapacities, ResizeSlab,
-                 SetCacheLimit, Print, PrintInPbtxt, ReadStats>;
+                 SetCacheLimit, Print, PrintInPbtxt, ReadStats, TickFakeClock,
+                 ChangePIParameters>;
 
 template <typename Sink>
 void AbslStringify(Sink& sink, const Instruction& i) {
@@ -875,6 +976,8 @@ void FuzzCpuCache(const Config& config,
     return;
   }
 
+  FakeClock::ResetClock();
+
   // State embeds a SizeMap and is too large for the stack.
   auto state = std::make_unique<State>(config);
   state->CheckInvariants();
@@ -891,49 +994,52 @@ TEST(CpuCacheFuzzTest, Smoke) {
     GTEST_SKIP() << "rseq unavailable";
   }
   for (const bool dynamic_slab_enabled : {false, true}) {
-    FuzzCpuCache(
-        Config{.dynamic_slab_enabled = dynamic_slab_enabled,
-               .release_drained_slab_metadata = true,
-               .use_real_size_map = false,
-               .sharded_backing = ShardedBacking::kNone,
-               .cache_limit_index = 0},
-        {Allocate{.cpu_index = 0, .size_class_index = 0, .count = 100},
-         Allocate{.cpu_index = 1, .size_class_index = 1, .count = 8},
-         Allocate{.cpu_index = 2, .size_class_index = 2, .count = 5},
-         Deallocate{.cpu_index = 0, .size_class_index = 0, .count = 100},
-         Churn{.cpu_index = 0, .size_class_index = 0, .rounds = 8},
-         Churn{.cpu_index = 1, .size_class_index = 1, .rounds = 4},
-         ReadStats{.cpu_index = 0, .size_class_index = 0},
-         ShuffleCpuCaches{},
-         ResizeSizeClasses{},
-         ResizeSizeClassMaxCapacities{},
-         Print{},
-         PrintInPbtxt{},
-         ResizeSlab{.mode = 1},
-         ResizeSlab{.mode = 2},
-         ResizeSlab{.mode = 0},
-         Drain{.cpu_index = 1},
-         SetCacheLimit{.limit_index = 4},
-         ShuffleCpuCaches{},
-         TryDrainingCaches{},
-         Allocate{.cpu_index = 3, .size_class_index = 0, .count = 40},
-         TryDrainingCaches{},
-         Reclaim{.cpu_index = 0},
-         Reclaim{.cpu_index = 3},
-         Allocate{.cpu_index = 0, .size_class_index = 0, .count = 10},
-         Deallocate{.cpu_index = 0, .size_class_index = 0, .count = 10},
-         Drain{.cpu_index = 0},
-         ReleaseDrainedMetadata{},
-         PrintInPbtxt{},
-         Churn{.cpu_index = 1, .size_class_index = 0, .rounds = 4},
-         Allocate{.cpu_index = 2, .size_class_index = 1, .count = 8},
-         Drain{.cpu_index = 1},
-         Allocate{.cpu_index = 3, .size_class_index = 0, .count = 20},
-         Deallocate{.cpu_index = 3, .size_class_index = 0, .count = 20},
-         Deallocate{.cpu_index = 1, .size_class_index = 1, .count = 16},
-         Deallocate{.cpu_index = 2, .size_class_index = 2, .count = 5},
-         Deallocate{.cpu_index = 3, .size_class_index = 0, .count = 40},
-         PrintInPbtxt{}});
+    for (const bool capacity_pi : {false, true}) {
+      FuzzCpuCache(
+          Config{.dynamic_slab_enabled = dynamic_slab_enabled,
+                 .use_real_size_map = false,
+                 .sharded_backing = ShardedBacking::kNone,
+                 .cache_limit_index = 0,
+                 .capacity_pi = capacity_pi},
+          {Allocate{.cpu_index = 0, .size_class_index = 0, .count = 100},
+           Allocate{.cpu_index = 1, .size_class_index = 1, .count = 8},
+           Allocate{.cpu_index = 2, .size_class_index = 2, .count = 5},
+           Deallocate{.cpu_index = 0, .size_class_index = 0, .count = 100},
+           Churn{.cpu_index = 0, .size_class_index = 0, .rounds = 8},
+           Churn{.cpu_index = 1, .size_class_index = 1, .rounds = 4},
+           ReadStats{.cpu_index = 0, .size_class_index = 0},
+           ShuffleCpuCaches{},
+           ResizeSizeClasses{},
+           ResizeSizeClassMaxCapacities{.can_resize_slab = false},
+           ResizeSizeClassMaxCapacities{.can_resize_slab = true},
+           Print{},
+           PrintInPbtxt{},
+           ResizeSlab{.mode = 1},
+           ResizeSlab{.mode = 2},
+           ResizeSlab{.mode = 0},
+           Drain{.cpu_index = 1},
+           SetCacheLimit{.limit_index = 4},
+           ShuffleCpuCaches{},
+           TryDrainingCaches{},
+           Allocate{.cpu_index = 3, .size_class_index = 0, .count = 40},
+           TryDrainingCaches{},
+           Reclaim{.cpu_index = 0},
+           Reclaim{.cpu_index = 3},
+           Allocate{.cpu_index = 0, .size_class_index = 0, .count = 10},
+           Deallocate{.cpu_index = 0, .size_class_index = 0, .count = 10},
+           Drain{.cpu_index = 0},
+           ReleaseDrainedMetadata{},
+           PrintInPbtxt{},
+           Churn{.cpu_index = 1, .size_class_index = 0, .rounds = 4},
+           Allocate{.cpu_index = 2, .size_class_index = 1, .count = 8},
+           Drain{.cpu_index = 1},
+           Allocate{.cpu_index = 3, .size_class_index = 0, .count = 20},
+           Deallocate{.cpu_index = 3, .size_class_index = 0, .count = 20},
+           Deallocate{.cpu_index = 1, .size_class_index = 1, .count = 16},
+           Deallocate{.cpu_index = 2, .size_class_index = 2, .count = 5},
+           Deallocate{.cpu_index = 3, .size_class_index = 0, .count = 40},
+           PrintInPbtxt{}});
+    }
   }
 }
 
@@ -942,10 +1048,10 @@ TEST(CpuCacheFuzzTest, RealSizeMap) {
     GTEST_SKIP() << "rseq unavailable";
   }
   FuzzCpuCache(Config{.dynamic_slab_enabled = true,
-                      .release_drained_slab_metadata = false,
                       .use_real_size_map = true,
                       .sharded_backing = ShardedBacking::kNone,
-                      .cache_limit_index = 4},
+                      .cache_limit_index = 4,
+                      .capacity_pi = false},
                {Churn{.cpu_index = 0, .size_class_index = 0, .rounds = 16},
                 Churn{.cpu_index = 1, .size_class_index = 1, .rounds = 16},
                 ResizeSizeClassMaxCapacities{}, ResizeSlab{.mode = 1},
@@ -962,10 +1068,10 @@ TEST(CpuCacheFuzzTest, ShardedBacking) {
        {ShardedBacking::kLargeClassesOnly, ShardedBacking::kGeneric}) {
     FuzzCpuCache(
         Config{.dynamic_slab_enabled = true,
-               .release_drained_slab_metadata = true,
                .use_real_size_map = false,
                .sharded_backing = sharded_backing,
-               .cache_limit_index = 2},
+               .cache_limit_index = 2,
+               .capacity_pi = false},
         {Allocate{.cpu_index = 0, .size_class_index = 0, .count = 200},
          Churn{.cpu_index = 1, .size_class_index = 0, .rounds = 12},
          Churn{.cpu_index = 2, .size_class_index = 1, .rounds = 6},
@@ -995,11 +1101,11 @@ TEST(CpuCacheFuzzTest, AllocateStringify) {
 FUZZ_TEST(CpuCacheFuzzTest, FuzzCpuCache)
     .WithDomains(fuzztest::StructOf<Config>(
                      fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<bool>(),
-                     fuzztest::Arbitrary<bool>(),
                      fuzztest::ElementOf({ShardedBacking::kNone,
                                           ShardedBacking::kLargeClassesOnly,
                                           ShardedBacking::kGeneric}),
-                     fuzztest::InRange<uint8_t>(0, kCacheLimits.size() - 1)),
+                     fuzztest::InRange<uint8_t>(0, kCacheLimits.size() - 1),
+                     fuzztest::Arbitrary<bool>()),
                  fuzztest::Arbitrary<std::vector<Instruction>>());
 
 }  // namespace

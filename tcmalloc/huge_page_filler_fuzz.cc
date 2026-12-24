@@ -39,11 +39,13 @@
 #include "tcmalloc/common.h"
 #include "tcmalloc/huge_cache.h"
 #include "tcmalloc/huge_page_filler.h"
+#include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_page_subrelease.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/allocation_guard.h"
 #include "tcmalloc/internal/clock.h"
 #include "tcmalloc/internal/config.h"
+#include "tcmalloc/internal/fake_residency.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/scoped_allow_allocation.h"
 #include "tcmalloc/internal/memory_tag.h"
@@ -142,19 +144,11 @@ class FakePageFlags : public PageFlagsBase {
   State& state_;
 };
 
-class FakeResidency : public Residency {
+class FakeResidency : public NoopResidency {
  public:
   explicit FakeResidency(State& state) : state_(state) {}
-  std::optional<Info> Get(const void* addr, size_t size) override {
-    return std::nullopt;
-  }
 
   SinglePageBitmaps GetUnbackedAndSwappedBitmaps(const void* addr) override;
-
-  const size_t kHardwarePagesInHugePage = kHugePageSize / kPageSize;
-  size_t GetHardwarePagesInHugePage() const override {
-    return kHardwarePagesInHugePage;
-  }
 
  private:
   State& state_;
@@ -173,14 +167,18 @@ struct Allocate {
   uint16_t length;
   uint32_t num_objects;
   bool density_dense;
+  bool prefer_backed = false;
+  bool prefer_released_over_donated = false;
 
   void Perform(State& state) const;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const Allocate& a) {
     absl::Format(&sink,
-                 "Allocate{.length=%d, .num_objects=%d, .density_dense=%v}",
-                 a.length, a.num_objects, a.density_dense);
+                 "Allocate{.length=%d, .num_objects=%d, .density_dense=%v, "
+                 ".prefer_backed=%v, .prefer_released_over_donated=%v}",
+                 a.length, a.num_objects, a.density_dense, a.prefer_backed,
+                 a.prefer_released_over_donated);
   }
 };
 
@@ -205,22 +203,29 @@ struct Release {
   absl::Duration long_interval;
   uint16_t desired_pages;
   bool release_partial_allocs;
+  uint16_t min_free_pages_to_break_dense = 1;
+  uint16_t min_free_pages_to_break_sparse = 1;
+  bool order_by_allocation_time = false;
 
   void Perform(State& state) const;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const Release& r) {
-    absl::Format(&sink,
-                 "Release{.hit_limit=%v, .use_peak_interval=%v, "
-                 ".peak_interval=absl::Nanoseconds(%v), "
-                 ".short_interval=absl::Nanoseconds(%v), "
-                 ".long_interval=absl::Nanoseconds(%v), .desired_pages=%d, "
-                 ".release_partial_allocs=%v}",
-                 r.hit_limit, r.use_peak_interval,
-                 absl::ToInt64Nanoseconds(r.peak_interval),
-                 absl::ToInt64Nanoseconds(r.short_interval),
-                 absl::ToInt64Nanoseconds(r.long_interval), r.desired_pages,
-                 r.release_partial_allocs);
+    absl::Format(
+        &sink,
+        "Release{.hit_limit=%v, .use_peak_interval=%v, "
+        ".peak_interval=absl::Nanoseconds(%v), "
+        ".short_interval=absl::Nanoseconds(%v), "
+        ".long_interval=absl::Nanoseconds(%v), .desired_pages=%d, "
+        ".release_partial_allocs=%v, .min_free_pages_to_break_dense=%d, "
+        ".min_free_pages_to_break_sparse=%d, "
+        ".order_by_allocation_time=%v}",
+        r.hit_limit, r.use_peak_interval,
+        absl::ToInt64Nanoseconds(r.peak_interval),
+        absl::ToInt64Nanoseconds(r.short_interval),
+        absl::ToInt64Nanoseconds(r.long_interval), r.desired_pages,
+        r.release_partial_allocs, r.min_free_pages_to_break_dense,
+        r.min_free_pages_to_break_sparse, r.order_by_allocation_time);
   }
 };
 
@@ -270,12 +275,16 @@ struct ModelTail {
 
 struct MemoryLimitHitRelease {
   uint16_t desired;
+  bool order_by_allocation_time = false;
 
   void Perform(State& state) const;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const MemoryLimitHitRelease& m) {
-    absl::Format(&sink, "MemoryLimitHitRelease{.desired=%d}", m.desired);
+    absl::Format(
+        &sink,
+        "MemoryLimitHitRelease{.desired=%d, .order_by_allocation_time=%v}",
+        m.desired, m.order_by_allocation_time);
   }
 };
 
@@ -301,8 +310,8 @@ struct TreatTrackers {
   bool enable_collapse;
   bool enable_unfiltered_collapse;
   bool collapse_released;
-  bool enable_release_stale_pages;
   bool preserve_donated_on_collapse;
+  bool reobserve_hugepage_backed;
 
   void Perform(State& state) const;
 
@@ -312,11 +321,11 @@ struct TreatTrackers {
                  "TreatTrackers{.enable_collapse=%v, "
                  ".enable_unfiltered_collapse=%v, "
                  ".collapse_released=%v, "
-                 ".enable_release_stale_pages=%v, "
-                 ".preserve_donated_on_collapse=%v}",
+                 ".preserve_donated_on_collapse=%v, "
+                 ".reobserve_hugepage_backed=%v}",
                  t.enable_collapse, t.enable_unfiltered_collapse,
-                 t.collapse_released, t.enable_release_stale_pages,
-                 t.preserve_donated_on_collapse);
+                 t.collapse_released, t.preserve_donated_on_collapse,
+                 t.reobserve_hugepage_backed);
   }
 };
 
@@ -404,7 +413,7 @@ void AbslStringify(Sink& sink, const ReentrantSubprogram& r) {
   absl::Format(&sink, "ReentrantSubprogram{.subprogram={%s}}",
                absl::StrJoin(r.subprogram, ", ",
                              [](std::string* out, const Instruction& i) {
-                               absl::StrAppend(out, absl::StrCat(i));
+                               absl::StrAppend(out, i);
                              }));
 }
 
@@ -676,7 +685,6 @@ struct State {
   // Bumped whenever a reentrant subprogram runs, so an operation can tell
   // whether other instructions interleaved with it.
   size_t reentrant_runs = 0;
-  bool treating_trackers = false;
   std::string output;
 };
 
@@ -709,13 +717,6 @@ MemoryModifyStatus MockUnbackWithoutLock::operator()(Range r) {
 
 void MockSetAnonVmaName::operator()(Range r,
                                     std::optional<absl::string_view> name) {
-  // Treatments name with pageheap_lock dropped, but HandleFullyFreedTracker
-  // and FetchFullyFreedTracker reset the name under it.
-  //
-  // TODO(b/73749855): Move the reset off the lock, then drop this check.
-  if (pageheap_lock.IsHeld()) {
-    return;
-  }
   state_.OnLockDropped();
 }
 
@@ -780,10 +781,17 @@ void Allocate::Perform(State& state) const {
                 Length(state.released_set.size()));
   }
 
+  const PreferBackedPages prefer_backed_pages =
+      prefer_backed ? PreferBackedPages::kEnabled
+                    : PreferBackedPages::kDisabled;
+  const PreferReleasedOverDonated prefer_released_over_donated_mode =
+      prefer_released_over_donated ? PreferReleasedOverDonated::kEnabled
+                                   : PreferReleasedOverDonated::kDisabled;
   HugePageFiller<PageTracker>::TryGetResult result;
   {
     PageHeapSpinLockHolder l;
-    result = state.filler.TryGet(n, alloc_info);
+    result = state.filler.TryGet(n, alloc_info, prefer_backed_pages,
+                                 prefer_released_over_donated_mode);
   }
 
   if (result.pt == nullptr) {
@@ -795,7 +803,7 @@ void Allocate::Perform(State& state) const {
     state.next_hugepage++;
     {
       PageHeapSpinLockHolder l;
-      result.page = result.pt->Get(n, alloc_info).page;
+      result.page = result.pt->Get(n, alloc_info, prefer_backed_pages).page;
       state.filler.Contribute(result.pt, donated, alloc_info);
     }
     state.trackers.push_back(result.pt);
@@ -920,7 +928,16 @@ void Release::Perform(State& state) const {
         desired, skip_subrelease_intervals,
         release_partial_allocs ? ReleasePartialAllocPages::kEnabled
                                : ReleasePartialAllocPages::kDisabled,
-        hit_limit);
+        hit_limit,
+        MinFreePagesToBreak{
+            .dense = Length(std::clamp<size_t>(min_free_pages_to_break_dense, 1,
+                                               kPagesPerHugePage.raw_num())),
+            .sparse =
+                Length(std::clamp<size_t>(min_free_pages_to_break_sparse, 1,
+                                          kPagesPerHugePage.raw_num())),
+        },
+        order_by_allocation_time ? SubreleaseOrderByAllocationTime::kEnabled
+                                 : SubreleaseOrderByAllocationTime::kDisabled);
     state.DrainFullyFreedTrackers();
   }
   if (state.depth == 0 && runs_before == state.reentrant_runs) {
@@ -970,7 +987,9 @@ void ModelTail::Perform(State& state) const {
   PageId start;
   {
     PageHeapSpinLockHolder l;
-    start = pt->Get(n, {1, AccessDensityPrediction::kSparse}).page;
+    start = pt->Get(n, {1, AccessDensityPrediction::kSparse},
+                    PreferBackedPages::kDisabled)
+                .page;
     state.filler.Contribute(pt, /*donated=*/true,
                             {1, AccessDensityPrediction::kSparse});
   }
@@ -1001,9 +1020,13 @@ void MemoryLimitHitRelease::Perform(State& state) const {
   const size_t runs_before = state.reentrant_runs;
   {
     PageHeapSpinLockHolder l;
-    released = state.filler.ReleasePages(desired_len, SkipSubreleaseIntervals{},
-                                         ReleasePartialAllocPages::kDisabled,
-                                         /*hit_limit=*/true);
+    released = state.filler.ReleasePages(
+        desired_len, SkipSubreleaseIntervals{},
+        ReleasePartialAllocPages::kDisabled,
+        /*hit_limit=*/true,
+        MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)},
+        order_by_allocation_time ? SubreleaseOrderByAllocationTime::kEnabled
+                                 : SubreleaseOrderByAllocationTime::kDisabled);
     state.DrainFullyFreedTrackers();
   }
   // As in Release::Perform, the bounds hold only when no subprogram ran while
@@ -1037,10 +1060,6 @@ void GatherSpanStats::Perform(State& state) const {
 }
 
 void TreatTrackers::Perform(State& state) const {
-  if (state.treating_trackers) {
-    return;
-  }
-  state.treating_trackers = true;
   FakePageFlags pageflags(state);
   FakeResidency residency(state);
   PageHeapSpinLockHolder l;
@@ -1048,14 +1067,13 @@ void TreatTrackers::Perform(State& state) const {
       enable_collapse ? EnableCollapse::kEnabled : EnableCollapse::kDisabled,
       enable_unfiltered_collapse ? EnableUnfilteredCollapse::kEnabled
                                  : EnableUnfilteredCollapse::kDisabled,
-      enable_release_stale_pages ? ReleaseStalePages::kEnabled
-                                 : ReleaseStalePages::kDisabled,
       preserve_donated_on_collapse ? PreserveDonatedOnCollapse::kEnabled
                                    : PreserveDonatedOnCollapse::kDisabled,
       collapse_released ? CollapseReleasedHugePages::kEnabled
                         : CollapseReleasedHugePages::kDisabled,
+      reobserve_hugepage_backed ? ReobserveHugepageBacked::kEnabled
+                                : ReobserveHugepageBacked::kDisabled,
       &pageflags, &residency);
-  state.treating_trackers = false;
   state.DrainFullyFreedTrackers();
   if (state.subrelease_unbacked_mode == SubreleaseUnbackedMode::kEnabled) {
     // HandleUnbackedHugePage marks already-unbacked free pages as released
@@ -1169,13 +1187,16 @@ fuzztest::Domain<Instruction> GetInstructionDomain(int depth) {
                     fuzztest::Arbitrary<Deallocate>()),
       fuzztest::Map(
           [](bool hl, bool upi, absl::Duration pi, absl::Duration si,
-             absl::Duration li, uint16_t dp, bool rpa) {
-            return Instruction{Release{hl, upi, pi, si, li, dp, rpa}};
+             absl::Duration li, uint16_t dp, bool rpa, uint16_t mfp_dense,
+             uint16_t mfp_sparse) {
+            return Instruction{
+                Release{hl, upi, pi, si, li, dp, rpa, mfp_dense, mfp_sparse}};
           },
           fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<bool>(),
           NonNegativeDurationDomain(), NonNegativeDurationDomain(),
           NonNegativeDurationDomain(), fuzztest::Arbitrary<uint16_t>(),
-          fuzztest::Arbitrary<bool>()),
+          fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<uint16_t>(),
+          fuzztest::Arbitrary<uint16_t>()),
       fuzztest::Map(
           [](absl::Duration d) { return Instruction{AdvanceClock{d}}; },
           AnyDurationDomain()),
@@ -1579,8 +1600,7 @@ TEST(HugePageFillerTest, ReentrantDeallocateDuringResidencyQuery) {
               ReentrantSubprogram{.subprogram = {Deallocate{.tracker_index = 0,
                                                             .alloc_index = 0}}},
               TreatTrackers{.enable_collapse = false,
-                            .enable_unfiltered_collapse = false,
-                            .enable_release_stale_pages = false}},
+                            .enable_unfiltered_collapse = false}},
              SubreleaseUnbackedMode::kDisabled);
 }
 
@@ -1621,10 +1641,15 @@ TEST(HugePageFillerTest, SubreleaseUnbackedRegression) {
 
 TEST(HugePageFillerTest, InstructionStringify) {
   {
-    Instruction inst =
-        Allocate{.length = 1, .num_objects = 2, .density_dense = true};
+    Instruction inst = Allocate{.length = 1,
+                                .num_objects = 2,
+                                .density_dense = true,
+                                .prefer_backed = true,
+                                .prefer_released_over_donated = true};
     std::string s = absl::StrFormat("%v", inst);
-    EXPECT_EQ(s, "Allocate{.length=1, .num_objects=2, .density_dense=true}");
+    EXPECT_EQ(s,
+              "Allocate{.length=1, .num_objects=2, .density_dense=true, "
+              ".prefer_backed=true, .prefer_released_over_donated=true}");
     EXPECT_THAT(s, Not(HasSubstr("<MAPPING_FUNCTION>")));
   }
   {
@@ -1657,7 +1682,9 @@ TEST(HugePageFillerTest, InstructionStringify) {
               ".peak_interval=absl::Nanoseconds(1000000000), "
               ".short_interval=absl::Nanoseconds(2000000000), "
               ".long_interval=absl::Nanoseconds(3000000000), .desired_pages=4, "
-              ".release_partial_allocs=true}");
+              ".release_partial_allocs=true, .min_free_pages_to_break_dense=1, "
+              ".min_free_pages_to_break_sparse=1, "
+              ".order_by_allocation_time=false}");
   }
   {
     Instruction inst = GatherStats{.summary_only = true};
@@ -1672,7 +1699,9 @@ TEST(HugePageFillerTest, InstructionStringify) {
   {
     Instruction inst = MemoryLimitHitRelease{.desired = 10};
     std::string s = absl::StrFormat("%v", inst);
-    EXPECT_EQ(s, "MemoryLimitHitRelease{.desired=10}");
+    EXPECT_EQ(
+        s,
+        "MemoryLimitHitRelease{.desired=10, .order_by_allocation_time=false}");
   }
   {
     Instruction inst = GatherStatsPbtxt{};
@@ -1688,14 +1717,14 @@ TEST(HugePageFillerTest, InstructionStringify) {
     Instruction inst = TreatTrackers{.enable_collapse = true,
                                      .enable_unfiltered_collapse = false,
                                      .collapse_released = false,
-                                     .enable_release_stale_pages = true,
-                                     .preserve_donated_on_collapse = true};
+                                     .preserve_donated_on_collapse = true,
+                                     .reobserve_hugepage_backed = true};
     std::string s = absl::StrFormat("%v", inst);
     EXPECT_EQ(s,
               "TreatTrackers{.enable_collapse=true, "
               ".enable_unfiltered_collapse=false, .collapse_released=false, "
-              ".enable_release_stale_pages=true, "
-              ".preserve_donated_on_collapse=true}");
+              ".preserve_donated_on_collapse=true, "
+              ".reobserve_hugepage_backed=true}");
   }
   {
     Instruction inst = UpdateBitmaps{.hugepage_backed_set = true,
@@ -1780,8 +1809,7 @@ TEST(HugePageFillerTest, b547364068) {
        ReentrantSubprogram{.subprogram = {AdvanceClock{
                                .amount = absl::Nanoseconds(1649401658367)}}},
        TreatTrackers{.enable_collapse = true,
-                     .enable_unfiltered_collapse = true,
-                     .enable_release_stale_pages = false},
+                     .enable_unfiltered_collapse = true},
        MemoryLimitHitRelease{.desired = 39243},
        ReentrantSubprogram{.subprogram = {}},
        AdvanceClock{.amount = absl::Nanoseconds(-7661516523829048993)},
@@ -1874,8 +1902,7 @@ TEST(HugePageFillerTest, SparseResidencyBitmaps) {
               Allocate{.length = 3, .num_objects = 1},
               Deallocate{.tracker_index = 0, .alloc_index = 1},
               TreatTrackers{.enable_collapse = true,
-                            .enable_unfiltered_collapse = false,
-                            .enable_release_stale_pages = true},
+                            .enable_unfiltered_collapse = false},
               GatherStats{}, GatherStatsPbtxt{},
               AdvanceClock{.amount = absl::Minutes(10)},
               UpdateBitmaps{.hugepage_backed_set = true,
@@ -1885,8 +1912,7 @@ TEST(HugePageFillerTest, SparseResidencyBitmaps) {
                             .stale_bitmap_val = 0x0001,
                             .repeat_pattern = true},
               TreatTrackers{.enable_collapse = false,
-                            .enable_unfiltered_collapse = false,
-                            .enable_release_stale_pages = true},
+                            .enable_unfiltered_collapse = false},
               Allocate{.length = 1, .num_objects = 1},
               Release{.hit_limit = false,
                       .use_peak_interval = false,
@@ -1994,6 +2020,21 @@ TEST(HugePageFillerTest, CollapseReleasedInterleavedDeallocateDuringCollapse) {
                             .enable_unfiltered_collapse = true,
                             .collapse_released = true}},
              SubreleaseUnbackedMode::kDisabled);
+}
+
+TEST(HugePageFillerTest, NestedTreatTrackers) {
+  FuzzFiller(
+      {UpdateBitmaps{.hugepage_backed_set = true,
+                     .hugepage_backed_val = false,
+                     .unbacked_bitmap_val = 0,
+                     .swapped_bitmap_val = 0},
+       Allocate{.length = 1, .num_objects = 1},
+       ReentrantSubprogram{
+           .subprogram = {TreatTrackers{.enable_collapse = false},
+                          TreatTrackers{.enable_collapse = true},
+                          Deallocate{.tracker_index = 0, .alloc_index = 0}}},
+       TreatTrackers{.enable_collapse = true}},
+      SubreleaseUnbackedMode::kDisabled);
 }
 
 }  // namespace

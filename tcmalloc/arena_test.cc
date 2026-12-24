@@ -33,8 +33,11 @@ namespace {
 // Ensure Static is zero-initialized. See the comment on top of tc_globals.
 // If zero-initialization fails, you will see:
 //   error: BSS section '.bss' cannot have non-zero bytes
-TCMALLOC_ATTRIBUTE_NO_DESTROY ABSL_CONST_INIT
-    ABSL_ATTRIBUTE_SECTION_VARIABLE(.bss) Static globals [[maybe_unused]];
+TCMALLOC_ATTRIBUTE_NO_DESTROY ABSL_ATTRIBUTE_SECTION_VARIABLE(.bss)
+#if defined(__cpp_constinit) && __cpp_constinit >= 201907L
+    constinit
+#endif
+    Static globals [[maybe_unused]];
 
 std::align_val_t Align(int align) {
   return static_cast<std::align_val_t>(align);
@@ -449,6 +452,22 @@ TEST(Arena, AllocOomReportsActualAskSize) {
   EXPECT_DEATH((void)arena.Alloc(ArenaAlloc::kTest,
                                  std::numeric_limits<size_t>::max(), Align(8)),
                "Out of memory trying to allocate internal tcmalloc data");
+}
+
+TEST(Arena, New) {
+  struct alignas(64) AlignedObject {
+    explicit AlignedObject(int a, int b) : x(a), y(b) {}
+    int x;
+    int y;
+  };
+  Arena arena;
+  // Advance free_area_ by 1 byte first to verify New<T> aligns to alignof(T).
+  ASSERT_NE(arena.Alloc(ArenaAlloc::kTest, 1, Align(1)), nullptr);
+  AlignedObject* obj = arena.New<AlignedObject>(ArenaAlloc::kTest, 10, 20);
+  ASSERT_NE(obj, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(obj) % alignof(AlignedObject), 0);
+  EXPECT_EQ(obj->x, 10);
+  EXPECT_EQ(obj->y, 20);
 }
 
 }  // namespace

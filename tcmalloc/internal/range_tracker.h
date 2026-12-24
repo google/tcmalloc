@@ -20,6 +20,7 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <type_traits>
 
@@ -62,8 +63,10 @@ class Bitmap {
   void ClearLowestBit();
 
   template <typename Visitor>
-  [[nodiscard]] size_t PopBatch(Visitor visitor, size_t limit) {
+  [[nodiscard]] ABSL_ATTRIBUTE_ALWAYS_INLINE size_t PopBatch(Visitor visitor,
+                                                             size_t limit) {
     size_t count = 0;
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
     for (size_t i = 0; i < kWords; ++i) {
       if (count >= limit) break;
       size_t word = bits_[i];
@@ -75,6 +78,20 @@ class Bitmap {
       }
       bits_[i] = word;
     }
+#else
+    for (size_t i = 0; i < kWords && count < limit; ++i) {
+      size_t word = bits_[i];
+      if (word == 0) continue;
+      const size_t base = i * kWordSize;
+      do {
+        size_t off = absl::countr_zero(word);
+        visitor(base + off);
+        count++;
+        word &= word - 1;
+      } while (word != 0 && count < limit);
+      bits_[i] = word;
+    }
+#endif
     return count;
   }
 
@@ -164,6 +181,12 @@ class Bitmap {
 
 constexpr size_t kMaxResidencyBits = 512;
 using ResidencyBitmap = Bitmap<kMaxResidencyBits>;
+// Controls whether RangeTracker mutations eagerly maintain longest_free_.
+enum class LongestFreeMode {
+  kEager,  // Maintain longest_free_ on every mutation.
+  kLazy,   // Skip longest_free_ updates; query via ComputeLongestFree().
+};
+
 // Tracks allocations in a range of items of fixed size.  Supports
 // finding an unset range of a given length, while keeping track of
 // the largest remaining unmarked length.
@@ -174,7 +197,8 @@ class RangeTracker {
       : bits_{}, longest_free_(N), nused_(0), nallocs_(0) {}
 
   [[nodiscard]] size_t size() const;
-  // Number of bits marked
+  // Number of bits marked.  Safe to read concurrently with a single writer;
+  // the returned value may be stale.
   [[nodiscard]] size_t used() const;
   // Longest contiguous range of clear bits.
   [[nodiscard]] size_t longest_free() const;
@@ -184,17 +208,26 @@ class RangeTracker {
   // REQUIRES: there is a free range of at least n bits
   // (i.e. n <= longest_free()).
   //
-  // Finds and marks n free bits, returning index of the first bit.  Chooses by
-  // best fit.
+  // Finds and marks n free bits, returning index of the first bit.  With
+  // kEager, chooses by best fit and maintains longest_free_.  With kLazy,
+  // requires n == 1, chooses the lowest-index clear bit, and skips updating
+  // longest_free_ (callers must query ComputeLongestFree() instead).
+  template <LongestFreeMode kMode>
   [[nodiscard]] size_t FindAndMark(size_t n);
 
-  // REQUIRES: the range [index, index + n) is fully unmarked.
+  // REQUIRES: the range [index, index + n) is fully unmarked.  With kLazy,
+  // requires n == 1 and skips updating longest_free_.
+  template <LongestFreeMode kMode>
   void Mark(size_t index, size_t n);
 
   // REQUIRES: the range [index, index + n) is fully marked, and
   // was the returned value from a call to FindAndMark.
-  // Unmarks it.
+  // Unmarks it.  With kLazy, requires n == 1 and skips updating longest_free_.
+  template <LongestFreeMode kMode>
   void Unmark(size_t index, size_t n);
+
+  // Computes the longest contiguous range of clear bits by scanning bits_.
+  [[nodiscard]] size_t ComputeLongestFree() const;
   // If there is at least one free range at or after <start>,
   // put it in *index, *length and return true; else return false.
   [[nodiscard]] bool NextFreeRange(size_t start, size_t* index,
@@ -246,7 +279,10 @@ class RangeTracker {
   using Count = typename UnsignedTypeFittingSize::type;
 
   Count longest_free_;
-  Count nused_;
+  // Atomic so used() can be read concurrently without holding the external lock
+  // that serializes mutations.  Writers update via relaxed load+store rather
+  // than fetch_add/fetch_sub to avoid atomic RMW overhead.
+  std::atomic<Count> nused_;
   Count nallocs_;
 };
 
@@ -257,7 +293,7 @@ inline size_t RangeTracker<N>::size() const {
 
 template <size_t N>
 inline size_t RangeTracker<N>::used() const {
-  return nused_;
+  return nused_.load(std::memory_order_relaxed);
 }
 
 template <size_t N>
@@ -271,92 +307,131 @@ inline size_t RangeTracker<N>::allocs() const {
 }
 
 template <size_t N>
+template <LongestFreeMode kMode>
 inline size_t RangeTracker<N>::FindAndMark(size_t n) {
   TC_ASSERT_GT(n, 0);
 
-  // We keep the two longest ranges in the bitmap since we might allocate
-  // from one.
-  size_t longest_len = 0;
-  size_t second_len = 0;
+  if constexpr (kMode == LongestFreeMode::kLazy) {
+    TC_ASSERT_EQ(n, 1);
+    const size_t index = bits_.FindClear(0);
+    TC_CHECK_LT(index, N);
+    Mark<LongestFreeMode::kLazy>(index, /*n=*/1);
+    return index;
+  } else {
+    // We keep the two longest ranges in the bitmap since we might allocate
+    // from one.
+    size_t longest_len = 0;
+    size_t second_len = 0;
 
-  // the best (shortest) range we could use
-  // TODO(b/134691947): shortest? lowest-addressed?
-  size_t best_index = N;
-  size_t best_len = 2 * N;
-  // Iterate over free ranges:
-  size_t index = 0, len;
+    // the best (shortest) range we could use
+    // TODO(b/134691947): shortest? lowest-addressed?
+    size_t best_index = N;
+    size_t best_len = 2 * N;
+    // Iterate over free ranges:
+    size_t index = 0, len;
 
-  while (bits_.NextFreeRange(index, &index, &len)) {
-    if (len > longest_len) {
-      second_len = longest_len;
-      longest_len = len;
-    } else if (len > second_len) {
-      second_len = len;
+    while (bits_.NextFreeRange(index, &index, &len)) {
+      if (len > longest_len) {
+        second_len = longest_len;
+        longest_len = len;
+      } else if (len > second_len) {
+        second_len = len;
+      }
+
+      if (len >= n && len < best_len) {
+        best_index = index;
+        best_len = len;
+      }
+
+      index += len;
     }
 
-    if (len >= n && len < best_len) {
-      best_index = index;
-      best_len = len;
+    TC_CHECK_LT(best_index, N);
+    bits_.SetRange(best_index, n);
+
+    if (best_len == longest_len) {
+      longest_len -= n;
+      if (longest_len < second_len) longest_len = second_len;
     }
 
-    index += len;
+    longest_free_ = longest_len;
+    nused_.store(nused_.load(std::memory_order_relaxed) + n,
+                 std::memory_order_relaxed);
+    nallocs_++;
+    return best_index;
   }
-
-  TC_CHECK_LT(best_index, N);
-  bits_.SetRange(best_index, n);
-
-  if (best_len == longest_len) {
-    longest_len -= n;
-    if (longest_len < second_len) longest_len = second_len;
-  }
-
-  longest_free_ = longest_len;
-  nused_ += n;
-  nallocs_++;
-  return best_index;
 }
 
 // REQUIRES: the range [index, index + n) is fully unmarked.
 // Marks it.
 template <size_t N>
+template <LongestFreeMode kMode>
 inline void RangeTracker<N>::Mark(size_t index, size_t n) {
-  TC_ASSERT_GE(bits_.FindSet(index), index + n);
-  bits_.SetRange(index, n);
-  nused_ += n;
+  if constexpr (kMode == LongestFreeMode::kLazy) {
+    TC_ASSERT_EQ(n, 1);
+    TC_ASSERT_LT(index, N);
+    TC_ASSERT(!bits_.GetBit(index));
+    bits_.SetBit(index);
+  } else {
+    TC_ASSERT_GE(bits_.FindSet(index), index + n);
+    bits_.SetRange(index, n);
+  }
+  nused_.store(nused_.load(std::memory_order_relaxed) + n,
+               std::memory_order_relaxed);
   nallocs_++;
 
-  size_t longest_len = 0;
-  size_t scan_index = 0, scan_len;
-
-  // We just marked a range as used. This might change the longest free range
-  // recorded in longest_free_. Recompute.
-  while (bits_.NextFreeRange(scan_index, &scan_index, &scan_len)) {
-    if (scan_len > longest_len) {
-      longest_len = scan_len;
-    }
-
-    scan_index += scan_len;
+  if constexpr (kMode == LongestFreeMode::kEager) {
+    // We just marked a range as used. This might change the longest free range
+    // recorded in longest_free_. Recompute.
+    longest_free_ = ComputeLongestFree();
   }
-
-  longest_free_ = longest_len;
 }
 
 // REQUIRES: the range [index, index + n) is fully marked.
 // Unmarks it.
 template <size_t N>
+template <LongestFreeMode kMode>
 inline void RangeTracker<N>::Unmark(size_t index, size_t n) {
-  TC_ASSERT(bits_.FindClear(index) >= index + n);
-  bits_.ClearRange(index, n);
-  nused_ -= n;
+  if constexpr (kMode == LongestFreeMode::kLazy) {
+    TC_ASSERT_EQ(n, 1);
+    TC_ASSERT_LT(index, N);
+    TC_ASSERT(bits_.GetBit(index));
+    bits_.ClearBit(index);
+  } else {
+    TC_ASSERT(bits_.FindClear(index) >= index + n);
+    bits_.ClearRange(index, n);
+  }
+  const Count prev_used = nused_.load(std::memory_order_relaxed);
+  TC_ASSERT_GE(prev_used, n);
+  nused_.store(prev_used - n, std::memory_order_relaxed);
   nallocs_--;
 
-  // We just opened up a new free range--it might be the longest.
-  size_t lim = bits_.FindSet(index + n - 1);
-  index = bits_.FindSetBackwards(index) + 1;
-  n = lim - index;
-  if (n > longest_free()) {
-    longest_free_ = n;
+  if constexpr (kMode == LongestFreeMode::kEager) {
+    // We just opened up a new free range--it might be the longest.
+    size_t lim = bits_.FindSet(index + n - 1);
+    index = bits_.FindSetBackwards(index) + 1;
+    n = lim - index;
+    if (n > longest_free()) {
+      longest_free_ = n;
+    }
   }
+}
+
+template <size_t N>
+inline size_t RangeTracker<N>::ComputeLongestFree() const {
+  const size_t nused = used();
+  if (nused == 0) return N;
+  if (nused == N) return 0;
+  size_t longest_len = 0;
+  size_t scan_index = 0;
+  size_t scan_len;
+  while (bits_.NextFreeRange(scan_index, &scan_index, &scan_len)) {
+    if (scan_len > longest_len) {
+      longest_len = scan_len;
+    }
+    scan_index += scan_len;
+  }
+  return longest_len;
 }
 
 template <size_t N>
@@ -384,7 +459,7 @@ template <size_t N>
 inline void RangeTracker<N>::Clear() {
   bits_.Clear();
   nallocs_ = 0;
-  nused_ = 0;
+  nused_.store(0, std::memory_order_relaxed);
   longest_free_ = N;
 }
 

@@ -12,17 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "absl/base/attributes.h"
+#include "tcmalloc/internal/fake_clock.h"
 
-namespace tcmalloc {
-namespace tcmalloc_internal {
+namespace tcmalloc::tcmalloc_internal {
 
-// This - if linked into a binary - allows CFL subbucket prioritization to be
-// disabled.
-extern "C" ABSL_ATTRIBUTE_UNUSED bool
-default_want_disable_cfl_subbucket_prioritization() {
-  return true;
-}
+std::atomic<int64_t> FakeClock::clock_{1234};
+std::atomic<size_t> FakeClock::now_calls_{0};
+std::atomic<size_t> FakeClock::freq_calls_{0};
 
-}  // namespace tcmalloc_internal
-}  // namespace tcmalloc
+}  // namespace tcmalloc::tcmalloc_internal

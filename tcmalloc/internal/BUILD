@@ -171,11 +171,10 @@ cc_library(
     name = "clock",
     hdrs = ["clock.h"],
     copts = TCMALLOC_DEFAULT_COPTS,
-    visibility = [
-        "//tcmalloc:__subpackages__",
-    ],
+    visibility = ["//tcmalloc:__subpackages__"],
     deps = [
         ":config",
+        ":logging",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/time",
     ],
@@ -215,6 +214,46 @@ cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
         "@com_google_protobuf//:protobuf",
+    ],
+)
+
+cc_library(
+    name = "constant_divisor",
+    hdrs = ["constant_divisor.h"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    visibility = [
+        "//tcmalloc:__subpackages__",
+    ],
+    deps = [
+        ":config",
+        ":logging",
+        "@com_google_absl//absl/numeric:bits",
+        "@com_google_absl//absl/numeric:int128",
+    ],
+)
+
+cc_test(
+    name = "constant_divisor_test",
+    srcs = ["constant_divisor_test.cc"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    deps = [
+        ":constant_divisor",
+        "@com_google_absl//absl/random",
+        "@com_google_absl//absl/random:bit_gen_ref",
+        "@com_google_absl//absl/random:distributions",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "constant_divisor_fuzz",
+    srcs = ["constant_divisor_fuzz.cc"],
+    copts = TCMALLOC_DEFAULT_COPTS + TCMALLOC_DEFAULT_CXXOPTS,
+    deps = [
+        ":constant_divisor",
+        "@com_google_fuzztest//fuzztest",
+        "@com_google_fuzztest//fuzztest:fuzztest_gtest_main",
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -354,6 +393,22 @@ cc_library(
 )
 
 cc_library(
+    name = "fake_residency",
+    testonly = 1,
+    hdrs = ["fake_residency.h"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    visibility = [
+        "//tcmalloc:__subpackages__",
+    ],
+    deps = [
+        ":config",
+        ":page_size",
+        ":residency",
+        "@com_google_absl//absl/status",
+    ],
+)
+
+cc_library(
     name = "gwp_asan_state",
     hdrs = ["gwp_asan_state.h"],
     copts = TCMALLOC_DEFAULT_COPTS,
@@ -466,12 +521,14 @@ cc_library(
         ":parameter_accessors",
         "//tcmalloc:malloc_extension",
         "//tcmalloc:malloc_hook",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/debugging:stacktrace",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -578,6 +635,8 @@ cc_library(
         ":page_size",
         ":range_tracker",
         ":util",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/status",
     ],
 )
@@ -701,6 +760,7 @@ cc_test(
         ":range_tracker",
         ":residency",
         ":util",
+        "//tcmalloc/testing:smaps",
         "@com_github_google_benchmark//:benchmark",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
@@ -1022,6 +1082,7 @@ create_percpu_tcmalloc_testsuite(
         ":sysinfo",
         ":util",
         "//tcmalloc:malloc_extension",
+        "//tcmalloc/testing:run_benchmarks",
         "//tcmalloc/testing:testutil",
         "@com_github_google_benchmark//:benchmark",
         "@com_google_absl//absl/base",
@@ -1057,6 +1118,7 @@ cc_test(
         ":sysinfo",
         "//tcmalloc:malloc_extension",
         "//tcmalloc/testing:testutil",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/log:check",
@@ -1114,8 +1176,8 @@ cc_library(
         ":util",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:fixed_array",
+        "@com_google_absl//absl/random",
         "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
@@ -1175,6 +1237,7 @@ cc_library(
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/hash",
+        "@com_google_absl//absl/random",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -1208,12 +1271,14 @@ cc_test(
     deps = [
         ":environment",
         ":fake_profile",
+        ":fake_residency",
         ":page_size",
         ":pageflags",
         ":profile_builder",
         ":residency",
         "//tcmalloc:malloc_extension",
         "//tcmalloc/internal:profile_cc_proto",
+        "//tcmalloc/testing:testutil",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -1254,7 +1319,25 @@ cc_library(
         ":config",
         ":logging",
         ":util",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
+    ],
+)
+
+cc_test(
+    name = "proc_maps_fuzz",
+    srcs = ["proc_maps_fuzz.cc"],
+    copts = TCMALLOC_DEFAULT_COPTS + TCMALLOC_DEFAULT_CXXOPTS,
+    deps = [
+        ":proc_maps",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_fuzztest//fuzztest",
+        "@com_google_fuzztest//fuzztest:fuzztest_gtest_main",
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -1460,6 +1543,7 @@ cc_test(
         ":page_size",
         ":proc_maps",
         ":system_allocator",
+        "//tcmalloc/testing:run_benchmarks",
         "//tcmalloc/testing:testutil",
         "@com_github_google_benchmark//:benchmark",
         "@com_google_absl//absl/base:core_headers",
@@ -1487,6 +1571,7 @@ cc_test(
         ":page_size",
         ":proc_maps",
         ":system_allocator",
+        "//tcmalloc/testing:run_benchmarks",
         "//tcmalloc/testing:testutil",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings:str_format",
@@ -1579,6 +1664,36 @@ cc_library(
 )
 
 cc_library(
+    name = "min_max_tracker",
+    hdrs = ["min_max_tracker.h"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    visibility = [
+        "//tcmalloc:__subpackages__",
+    ],
+    deps = [
+        ":clock",
+        ":config",
+        ":logging",
+        ":timeseries_tracker",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+    ],
+)
+
+cc_test(
+    name = "min_max_tracker_test",
+    srcs = ["min_max_tracker_test.cc"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    deps = [
+        ":clock",
+        ":hardware_pages",
+        ":min_max_tracker",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "timeseries_tracker",
     hdrs = ["timeseries_tracker.h"],
     copts = TCMALLOC_DEFAULT_COPTS,
@@ -1587,11 +1702,10 @@ cc_library(
     ],
     deps = [
         ":clock",
+        ":constant_divisor",
         ":logging",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/functional:function_ref",
-        "@com_google_absl//absl/numeric:bits",
-        "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/time",
     ],
 )
@@ -1610,6 +1724,30 @@ cc_test(
 )
 
 cc_library(
+    name = "top_k_buffer",
+    hdrs = ["top_k_buffer.h"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    visibility = [
+        "//tcmalloc:__subpackages__",
+    ],
+    deps = [
+        ":config",
+        ":logging",
+    ],
+)
+
+cc_test(
+    name = "top_k_buffer_test",
+    srcs = ["top_k_buffer_test.cc"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    deps = [
+        ":top_k_buffer",
+        "@com_google_absl//absl/random",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "util",
     srcs = ["util.cc"],
     hdrs = ["util.h"],
@@ -1621,6 +1759,7 @@ cc_library(
     deps = [
         ":config",
         ":logging",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
@@ -1697,5 +1836,24 @@ cc_library(
         ":config",
         ":logging",
         "@com_google_absl//absl/numeric:bits",
+    ],
+)
+
+cc_library(
+    name = "fake_clock",
+    testonly = 1,
+    srcs = [
+        "fake_clock.cc",
+    ],
+    hdrs = [
+        "fake_clock.h",
+    ],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    visibility = [
+        "//tcmalloc:__subpackages__",
+    ],
+    deps = [
+        ":clock",
+        "@com_google_absl//absl/time",
     ],
 )

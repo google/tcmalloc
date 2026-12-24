@@ -318,6 +318,7 @@ tcmalloc_cc_library_variants(
   DEPS
     "absl::base"
     "absl::bits"
+    "absl::cleanup"
     "absl::core_headers"
     "absl::dynamic_annotations"
     "absl::fixed_array"
@@ -358,10 +359,12 @@ tcmalloc_cc_library_variants(
     "tcmalloc::internal_memory_stats"
     "tcmalloc::internal_memory_tag"
     "tcmalloc::internal_metadata_allocator"
+    "tcmalloc::internal_min_max_tracker"
     "tcmalloc::internal_mincore"
     "tcmalloc::internal_numa"
     "tcmalloc::internal_optimization"
     "tcmalloc::internal_packed_ptr"
+    "tcmalloc::internal_page_allocation_status"
     "tcmalloc::internal_page_allocator_hooks"
     "tcmalloc::internal_page_size"
     "tcmalloc::internal_pageflags"
@@ -379,6 +382,7 @@ tcmalloc_cc_library_variants(
     "tcmalloc::internal_sysinfo"
     "tcmalloc::internal_system_allocator"
     "tcmalloc::internal_timeseries_tracker"
+    "tcmalloc::internal_top_k_buffer"
     "tcmalloc::internal_util"
     "tcmalloc::malloc_extension"
     "tcmalloc::malloc_hook"
@@ -420,20 +424,6 @@ tcmalloc_cc_library(
   ALWAYSLINK
   SRCS
     "want_disable_huge_region_more_often.cc"
-  COPTS
-    "-g0"
-  DEPS
-    "absl::core_headers"
-)
-
-tcmalloc_cc_library(
-  NAME
-    tcmalloc_want_disable_cfl_subbucket_prioritization
-  ALIAS
-    tcmalloc::want_disable_cfl_subbucket_prioritization
-  ALWAYSLINK
-  SRCS
-    "want_disable_cfl_subbucket_prioritization.cc"
   COPTS
     "-g0"
   DEPS
@@ -846,6 +836,60 @@ tcmalloc_cc_library(
 
 tcmalloc_cc_library(
   NAME
+    tcmalloc_tcmalloc_no_write_prefetch
+  ALIAS
+    tcmalloc::tcmalloc_no_write_prefetch
+  ALWAYSLINK
+  SRCS
+    "libc_override.h"
+    "tcmalloc.cc"
+    "tcmalloc.h"
+  COPTS
+    "-DTCMALLOC_INTERNAL_8K_PAGES"
+    "-DTCMALLOC_INTERNAL_WRITE_PREFETCH=0"
+  DEPS
+    "absl::base"
+    "absl::bits"
+    "absl::config"
+    "absl::core_headers"
+    "absl::dynamic_annotations"
+    "absl::memory"
+    "absl::span"
+    "absl::stacktrace"
+    "absl::status"
+    "absl::statusor"
+    "absl::str_format"
+    "absl::strings"
+    "absl::symbolize"
+    "absl::time"
+    "tcmalloc::alloc_at_least"
+    "tcmalloc::common_no_write_prefetch"
+    "tcmalloc::experiment"
+    "tcmalloc::internal_allocation_guard"
+    "tcmalloc::internal_central_freelist_hooks"
+    "tcmalloc::internal_config"
+    "tcmalloc::internal_declarations"
+    "tcmalloc::internal_is_aligned_to"
+    "tcmalloc::internal_linked_list"
+    "tcmalloc::internal_logging"
+    "tcmalloc::internal_memory_tag"
+    "tcmalloc::internal_optimization"
+    "tcmalloc::internal_overflow"
+    "tcmalloc::internal_packed_ptr"
+    "tcmalloc::internal_page_allocation_status"
+    "tcmalloc::internal_page_size"
+    "tcmalloc::internal_percpu"
+    "tcmalloc::internal_prefetch"
+    "tcmalloc::internal_range_tracker"
+    "tcmalloc::internal_sampled_allocation"
+    "tcmalloc::internal_system_allocator"
+    "tcmalloc::malloc_extension"
+    "tcmalloc::malloc_hook"
+    "tcmalloc::malloc_tracing_extension"
+)
+
+tcmalloc_cc_library(
+  NAME
     tcmalloc_mock_central_freelist
   ALIAS
     tcmalloc::mock_central_freelist
@@ -950,11 +994,14 @@ tcmalloc_cc_library(
     "absl::bits"
     "absl::core_headers"
     "absl::string_view"
+    "absl::time"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_allocation_guard"
+    "tcmalloc::internal_clock"
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_numa"
+    "tcmalloc::internal_page_size"
     "tcmalloc::internal_percpu_tcmalloc"
     "tcmalloc::internal_sysinfo"
     "tcmalloc::mock_central_freelist"
@@ -1007,6 +1054,7 @@ tcmalloc_cc_test(
     "fuzztest::fuzztest_gtest_main"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_clock"
+    "tcmalloc::internal_fake_residency"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_memory_tag"
     "tcmalloc::internal_pageflags"
@@ -1097,6 +1145,7 @@ tcmalloc_cc_test(
     "tcmalloc::internal_allocation_guard"
     "tcmalloc::internal_clock"
     "tcmalloc::internal_config"
+    "tcmalloc::internal_fake_residency"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_memory_tag"
     "tcmalloc::internal_pageflags"
@@ -1120,6 +1169,7 @@ tcmalloc_cc_test(
     "absl::span"
     "absl::string_view"
     "absl::strings"
+    "absl::time"
     "fuzztest::fuzztest"
     "fuzztest::fuzztest_gtest_main"
     "tcmalloc::common_8k_pages"
@@ -1246,7 +1296,7 @@ tcmalloc_cc_test(
     300
 )
 
-tcmalloc_cc_binary(
+tcmalloc_cc_test(
   NAME
     tcmalloc_transfer_cache_benchmark
   SRCS
@@ -1256,12 +1306,12 @@ tcmalloc_cc_binary(
     "absl::random_distributions"
     "absl::random_random"
     "benchmark::benchmark"
-    "benchmark::benchmark_main"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_config"
     "tcmalloc::mock_central_freelist"
     "tcmalloc::mock_transfer_cache"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_benchmark_main"
 )
 
 tcmalloc_cc_test(
@@ -1368,9 +1418,7 @@ tcmalloc_cc_test(
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_memory_tag"
-    "tcmalloc::internal_pageflags"
     "tcmalloc::internal_range_tracker"
-    "tcmalloc::internal_residency"
     "tcmalloc::internal_system_allocator"
     "tcmalloc::tcmalloc"
     "tcmalloc::testing_testutil"
@@ -1378,7 +1426,7 @@ tcmalloc_cc_test(
     900
 )
 
-tcmalloc_cc_binary(
+tcmalloc_cc_test(
   NAME
     tcmalloc_huge_page_filler_benchmark
   SRCS
@@ -1388,16 +1436,17 @@ tcmalloc_cc_binary(
     "absl::string_view"
     "absl::time"
     "benchmark::benchmark"
-    "benchmark::benchmark_main"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_clock"
     "tcmalloc::internal_config"
+    "tcmalloc::internal_fake_residency"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_memory_tag"
     "tcmalloc::internal_pageflags"
     "tcmalloc::internal_range_tracker"
     "tcmalloc::internal_residency"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_benchmark_main"
 )
 
 tcmalloc_cc_test(
@@ -1427,6 +1476,8 @@ tcmalloc_cc_test(
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_clock"
     "tcmalloc::internal_config"
+    "tcmalloc::internal_fake_clock"
+    "tcmalloc::internal_fake_residency"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_memory_tag"
     "tcmalloc::internal_pageflags"
@@ -1466,7 +1517,7 @@ tcmalloc_cc_test(
     900
 )
 
-tcmalloc_cc_binary(
+tcmalloc_cc_test(
   NAME
     tcmalloc_huge_page_aware_allocator_benchmark
   SRCS
@@ -1477,7 +1528,6 @@ tcmalloc_cc_binary(
     "absl::random_random"
     "absl::synchronization"
     "benchmark::benchmark"
-    "benchmark::benchmark_main"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_allocation_guard"
     "tcmalloc::internal_config"
@@ -1485,6 +1535,7 @@ tcmalloc_cc_binary(
     "tcmalloc::internal_page_size"
     "tcmalloc::internal_sysinfo"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_benchmark_main"
 )
 
 tcmalloc_cc_test(
@@ -1511,8 +1562,10 @@ tcmalloc_cc_test(
     "benchmark::benchmark"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_config"
+    "tcmalloc::internal_fake_residency"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_memory_tag"
+    "tcmalloc::internal_page_allocation_status"
     "tcmalloc::internal_page_size"
     "tcmalloc::internal_pageflags"
     "tcmalloc::internal_system_allocator"
@@ -1541,6 +1594,7 @@ tcmalloc_cc_test(
     "absl::synchronization"
     "absl::time"
     "tcmalloc::common_8k_pages"
+    "tcmalloc::internal_clock"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_memory_tag"
     "tcmalloc::internal_system_allocator"
@@ -1548,20 +1602,20 @@ tcmalloc_cc_test(
     "tcmalloc::testing_thread_manager"
 )
 
-tcmalloc_cc_binary(
+tcmalloc_cc_test(
   NAME
     tcmalloc_guarded_page_allocator_benchmark
   SRCS
     "guarded_page_allocator_benchmark.cc"
   DEPS
     "benchmark::benchmark"
-    "benchmark::benchmark_main"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_page_size"
     "tcmalloc::malloc_extension"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_benchmark_main"
 )
 
 tcmalloc_cc_test(
@@ -1784,7 +1838,7 @@ tcmalloc_cc_test_variants(
     900
 )
 
-tcmalloc_cc_binary(
+tcmalloc_cc_test(
   NAME
     tcmalloc_span_benchmark
   SRCS
@@ -1793,12 +1847,12 @@ tcmalloc_cc_binary(
     "absl::random_random"
     "absl::span"
     "benchmark::benchmark"
-    "benchmark::benchmark_main"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_allocation_guard"
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_benchmark_main"
 )
 
 tcmalloc_cc_test(
@@ -1815,6 +1869,22 @@ tcmalloc_cc_test(
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_logging"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_testutil"
+)
+
+tcmalloc_cc_test(
+  NAME
+    tcmalloc_global_stats_test
+  SRCS
+    "global_stats_test.cc"
+  DEPS
+    "GTest::gtest_main"
+    "GTest::gmock_main"
+    "GTest::gmock"
+    "tcmalloc::internal_parameter_accessors"
+    "tcmalloc::internal_percpu"
+    "tcmalloc::malloc_extension"
+    "tcmalloc::tcmalloc_deprecated_perthread"
     "tcmalloc::testing_testutil"
 )
 
@@ -1946,6 +2016,7 @@ create_percpu_tcmalloc_testsuite(
     "absl::core_headers"
     "absl::dynamic_annotations"
     "absl::flat_hash_set"
+    "absl::function_ref"
     "absl::random_bit_gen_ref"
     "absl::random_random"
     "absl::span"
@@ -1956,7 +2027,9 @@ create_percpu_tcmalloc_testsuite(
     "absl::time"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_affinity"
+    "tcmalloc::internal_bytes"
     "tcmalloc::internal_config"
+    "tcmalloc::internal_fake_clock"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_optimization"
     "tcmalloc::internal_percpu"
@@ -1987,10 +2060,12 @@ tcmalloc_cc_test(
     "absl::core_headers"
     "absl::span"
     "absl::str_format"
+    "absl::time"
     "fuzztest::fuzztest"
     "fuzztest::fuzztest_gtest_main"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_config"
+    "tcmalloc::internal_fake_clock"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_percpu"
     "tcmalloc::internal_percpu_tcmalloc"
@@ -2056,7 +2131,7 @@ tcmalloc_cc_test_variants(
     "tcmalloc::testing_thread_manager"
 )
 
-tcmalloc_cc_binary_variants(
+tcmalloc_cc_test_variants(
   NAME
     tcmalloc_central_freelist_benchmark
   SRCS
@@ -2073,10 +2148,10 @@ tcmalloc_cc_binary_variants(
     "absl::synchronization"
     "absl::time"
     "benchmark::benchmark"
-    "benchmark::benchmark_main"
     "tcmalloc::internal_bytes"
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
+    "tcmalloc::testing_benchmark_main"
 )
 
 tcmalloc_cc_library(
@@ -2185,9 +2260,9 @@ tcmalloc_cc_test_variants(
 
 tcmalloc_cc_library(
   NAME
-    tcmalloc_malloc_hook
+    tcmalloc_malloc_hook_internal
   ALIAS
-    tcmalloc::malloc_hook
+    tcmalloc::malloc_hook_internal
   HDRS
     "malloc_hook.h"
   SRCS
@@ -2199,6 +2274,41 @@ tcmalloc_cc_library(
     "absl::time"
     "tcmalloc::internal_config"
     "tcmalloc::internal_hook_list"
+)
+
+tcmalloc_cc_library(
+  NAME
+    tcmalloc_malloc_hook_sanitizer
+  ALIAS
+    tcmalloc::malloc_hook_sanitizer
+  ALWAYSLINK
+  SRCS
+    "malloc_hook_sanitizer.cc"
+  DEPS
+    "absl::config"
+    "absl::core_headers"
+    "absl::span"
+    "absl::time"
+    "tcmalloc::internal_config"
+    "tcmalloc::internal_hook_list"
+    "tcmalloc::malloc_hook_internal"
+)
+
+tcmalloc_cc_library(
+  NAME
+    tcmalloc_malloc_hook
+  ALIAS
+    tcmalloc::malloc_hook
+  HDRS
+    "malloc_hook.h"
+  DEPS
+    "absl::core_headers"
+    "absl::span"
+    "absl::time"
+    "tcmalloc::internal_config"
+    "tcmalloc::internal_hook_list"
+    "tcmalloc::malloc_hook_internal"
+    "tcmalloc::malloc_hook_sanitizer"
 )
 
 tcmalloc_cc_library(
@@ -2222,6 +2332,7 @@ tcmalloc_cc_binary(
   DEPS
     "absl::string_view"
     "tcmalloc::common_8k_pages"
+    "tcmalloc::internal_clock"
     "tcmalloc::internal_numa"
     "tcmalloc::internal_percpu_tcmalloc"
     "tcmalloc::mock_central_freelist"

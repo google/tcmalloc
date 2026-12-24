@@ -24,11 +24,16 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <sys/time.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <limits>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
@@ -297,6 +302,89 @@ TEST_F(UtilInternalTest, read_interrupt_eof) {
   signal_safe_close(fd);
 }
 
+TEST_F(UtilInternalTest, signal_safe_pread) {
+  static constexpr absl::string_view kTestStr = "0123456789ABCDEF";
+  std::string fname = CreateTempFile(kTestStr);
+
+  int fd = signal_safe_open(fname.c_str(), O_RDONLY);
+  PCHECK(fd >= 0);
+  ASSERT_EQ(lseek(fd, 3, SEEK_SET), 3);
+
+  SetSignalCallBackMode(kInterruptOnly, 10000000, absl::Milliseconds(1));
+  absl::Time end = absl::Now() + absl::Milliseconds(50);
+  do {
+    char buf[16];
+    size_t bytes_read;
+    ASSERT_EQ(signal_safe_pread(fd, buf, 6, 4, &bytes_read), 6);
+    ASSERT_EQ(bytes_read, 6);
+    ASSERT_EQ(absl::string_view(buf, 6), "456789");
+    ASSERT_EQ(lseek(fd, 0, SEEK_CUR), 3);
+
+    ASSERT_EQ(signal_safe_pread(fd, buf, 4, 0, &bytes_read), 4);
+    ASSERT_EQ(bytes_read, 4);
+    ASSERT_EQ(absl::string_view(buf, 4), "0123");
+    ASSERT_EQ(lseek(fd, 0, SEEK_CUR), 3);
+  } while (absl::Now() < end);
+  DisableSignalCallBack();
+
+  signal_safe_close(fd);
+}
+
+TEST_F(UtilInternalTest, pread_interrupt_eof) {
+  char buf[128];
+  static constexpr absl::string_view kTestStr = "0123456789ABCDEF";
+  std::string fname = CreateTempFile(kTestStr);
+
+  int fd = signal_safe_open(fname.c_str(), O_RDONLY);
+  PCHECK(fd >= 0);
+
+  size_t bytes_read;
+  ASSERT_EQ(signal_safe_pread(fd, buf, sizeof(buf), 10, &bytes_read), 6);
+  EXPECT_EQ(bytes_read, 6);
+  EXPECT_EQ(absl::string_view(buf, 6), "ABCDEF");
+
+  errno = EINTR;
+  EXPECT_EQ(
+      signal_safe_pread(fd, buf, sizeof(buf), kTestStr.size(), &bytes_read), 0);
+  EXPECT_EQ(bytes_read, 0);
+
+  signal_safe_close(fd);
+}
+
+TEST_F(UtilInternalTest, pread_errors) {
+  char buf[16];
+  size_t bytes_read = 99;
+
+  EXPECT_EQ(signal_safe_pread(pipe_fd[0], buf, sizeof(buf), 0, &bytes_read),
+            -1);
+  EXPECT_EQ(errno, ESPIPE);
+  EXPECT_EQ(bytes_read, 0);
+
+  std::string fname = CreateTempFile("0123456789ABCDEF");
+  int fd = signal_safe_open(fname.c_str(), O_RDONLY);
+  PCHECK(fd >= 0);
+
+  bytes_read = 99;
+  EXPECT_EQ(signal_safe_pread(fd, buf, sizeof(buf), -1, &bytes_read), -1);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(bytes_read, 0);
+
+  bytes_read = 99;
+  EXPECT_EQ(signal_safe_pread(fd, buf, std::numeric_limits<size_t>::max() - 10,
+                              100, &bytes_read),
+            -1);
+  EXPECT_EQ(errno, EOVERFLOW);
+  EXPECT_EQ(bytes_read, 0);
+
+  bytes_read = 99;
+  EXPECT_EQ(signal_safe_pread(fd, buf, 0, std::numeric_limits<off_t>::max(),
+                              &bytes_read),
+            0);
+  EXPECT_EQ(bytes_read, 0);
+
+  signal_safe_close(fd);
+}
+
 // Test that signal_safe_read is never interrupted by performing blocking write
 // against a pipe.  This is very similar to the read test above except since the
 // blocking boundary is a page we have to read/write a full page of tokens in
@@ -379,6 +467,35 @@ TEST(UtilTest, SafeCopyMemoryMultipleChunks) {
   // Empty chunks
   EXPECT_FALSE(SafeCopyMemory(absl::Span<const absl::string_view>{}, dst));
 }
+
+#if defined(__GLIBC__) && defined(SYS_rt_sigprocmask)
+uint64_t KernelSigmask() {
+  uint64_t mask = 0;  // MSan does not see the syscall's write.
+  syscall(SYS_rt_sigprocmask, SIG_BLOCK, nullptr, &mask, sizeof(mask));
+  return mask;
+}
+
+// Returns `sig`'s bit in the kernel's signal mask.
+uint64_t SigmaskBit(int sig) { return uint64_t{1} << (sig - 1); }
+
+// glibc's SIGEV_THREAD timer helper thread blocks SIGTIMER with a raw syscall;
+// pthread_sigmask(SIG_SETMASK) cannot restore it.
+TEST(ScopedSigmaskTest, PreservesSigtimer) {
+  std::thread([] {
+    // glibc uses the first real-time signal as SIGTIMER (and SIGCANCEL).
+    const uint64_t sigtimer = SigmaskBit(__SIGRTMIN);
+    ASSERT_EQ(syscall(SYS_rt_sigprocmask, SIG_BLOCK, &sigtimer, nullptr,
+                      sizeof(sigtimer)),
+              0);
+    const uint64_t before = KernelSigmask();
+    {
+      ScopedSigmask mask;
+      EXPECT_NE(KernelSigmask() & SigmaskBit(SIGUSR1), 0u);
+    }
+    EXPECT_EQ(KernelSigmask(), before);
+  }).join();
+}
+#endif  // __GLIBC__ && SYS_rt_sigprocmask
 
 }  // namespace
 }  // namespace tcmalloc_internal

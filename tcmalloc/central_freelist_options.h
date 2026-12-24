@@ -26,7 +26,9 @@ namespace tcmalloc::tcmalloc_internal::central_freelist_internal {
 // used to consider a span sparsely- vs. densely-accessed.
 static constexpr size_t kFewObjectsAllocMaxLimit = 16;
 
-enum class CflSubbucketPrioritization : bool {
+// Whether CentralFreeList also prioritizes spans by the occupancy of the
+// hugepage they reside on.
+enum class CflHugepageOccupancyPrioritization : bool {
   kDisabled = false,
   kEnabled = true
 };

@@ -172,6 +172,7 @@ tcmalloc_cc_library(
     "absl::base"
     "absl::time"
     "tcmalloc::internal_config"
+    "tcmalloc::internal_logging"
 )
 
 tcmalloc_cc_test(
@@ -213,6 +214,50 @@ tcmalloc_cc_test(
     "protobuf::libprotobuf"
     "tcmalloc::internal_config"
     "tcmalloc::internal_util"
+    "tcmalloc::tcmalloc"
+)
+
+tcmalloc_cc_library(
+  NAME
+    tcmalloc_internal_constant_divisor
+  ALIAS
+    tcmalloc::internal_constant_divisor
+  HDRS
+    "constant_divisor.h"
+  DEPS
+    "absl::bits"
+    "absl::int128"
+    "tcmalloc::internal_config"
+    "tcmalloc::internal_logging"
+)
+
+tcmalloc_cc_test(
+  NAME
+    tcmalloc_internal_constant_divisor_test
+  SRCS
+    "constant_divisor_test.cc"
+  DEPS
+    "GTest::gtest_main"
+    "GTest::gmock_main"
+    "GTest::gmock"
+    "absl::random_bit_gen_ref"
+    "absl::random_distributions"
+    "absl::random_random"
+    "tcmalloc::internal_constant_divisor"
+    "tcmalloc::tcmalloc"
+)
+
+tcmalloc_cc_test(
+  NAME
+    tcmalloc_internal_constant_divisor_fuzz
+  SRCS
+    "constant_divisor_fuzz.cc"
+  DEPS
+    "GTest::gtest"
+    "GTest::gmock"
+    "fuzztest::fuzztest"
+    "fuzztest::fuzztest_gtest_main"
+    "tcmalloc::internal_constant_divisor"
     "tcmalloc::tcmalloc"
 )
 
@@ -364,6 +409,20 @@ tcmalloc_cc_library(
 
 tcmalloc_cc_library(
   NAME
+    tcmalloc_internal_fake_residency
+  ALIAS
+    tcmalloc::internal_fake_residency
+  HDRS
+    "fake_residency.h"
+  DEPS
+    "absl::status"
+    "tcmalloc::internal_config"
+    "tcmalloc::internal_page_size"
+    "tcmalloc::internal_residency"
+)
+
+tcmalloc_cc_library(
+  NAME
     tcmalloc_internal_gwp_asan_state
   ALIAS
     tcmalloc::internal_gwp_asan_state
@@ -420,7 +479,7 @@ tcmalloc_cc_library(
     "tcmalloc::internal_logging"
 )
 
-tcmalloc_cc_binary(
+tcmalloc_cc_test(
   NAME
     tcmalloc_internal_linked_list_benchmark
   SRCS
@@ -428,12 +487,12 @@ tcmalloc_cc_binary(
   DEPS
     "absl::random_random"
     "benchmark::benchmark"
-    "benchmark::benchmark_main"
     "tcmalloc::internal_config"
     "tcmalloc::internal_linked_list"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_mock_span"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_benchmark_main"
 )
 
 tcmalloc_cc_test(
@@ -473,6 +532,10 @@ tcmalloc_cc_library(
   DEPS
     "absl::base"
     "absl::core_headers"
+    "absl::flat_hash_map"
+    "absl::flat_hash_set"
+    "absl::inlined_vector"
+    "absl::span"
     "absl::stacktrace"
     "absl::str_format"
     "absl::strings"
@@ -587,6 +650,10 @@ tcmalloc_cc_library(
   SRCS
     "residency.cc"
   DEPS
+    "absl::flat_hash_map"
+    "absl::flat_hash_set"
+    "absl::inlined_vector"
+    "absl::function_ref"
     "absl::status"
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
@@ -670,18 +737,18 @@ tcmalloc_cc_library(
     "tcmalloc::internal_metadata_allocator"
 )
 
-tcmalloc_cc_binary(
+tcmalloc_cc_test(
   NAME
     tcmalloc_internal_mincore_benchmark
   SRCS
     "mincore_benchmark.cc"
   DEPS
     "benchmark::benchmark"
-    "benchmark::benchmark_main"
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_page_size"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_benchmark_main"
 )
 
 tcmalloc_cc_test(
@@ -722,6 +789,7 @@ tcmalloc_cc_test(
     "tcmalloc::internal_residency"
     "tcmalloc::internal_util"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_smaps"
 )
 
 tcmalloc_cc_library(
@@ -1043,6 +1111,7 @@ create_percpu_tcmalloc_testsuite(
     "tcmalloc::internal_sysinfo"
     "tcmalloc::internal_util"
     "tcmalloc::malloc_extension"
+    "tcmalloc::testing_run_benchmarks"
     "tcmalloc::testing_testutil"
 )
 
@@ -1055,6 +1124,7 @@ tcmalloc_cc_test(
     "GTest::gtest"
     "GTest::gmock"
     "absl::check"
+    "absl::core_headers"
     "absl::flat_hash_set"
     "absl::function_ref"
     "absl::str_format"
@@ -1127,9 +1197,9 @@ tcmalloc_cc_library(
     "absl::flat_hash_map"
     "absl::flat_hash_set"
     "absl::inlined_vector"
+    "absl::random_random"
     "absl::span"
     "absl::status"
-    "absl::status_macros"
     "absl::statusor"
     "absl::strings"
     "tcmalloc::internal_page_size"
@@ -1188,6 +1258,7 @@ tcmalloc_cc_library(
     "absl::core_headers"
     "absl::flat_hash_map"
     "absl::hash"
+    "absl::random_random"
     "absl::span"
     "absl::status"
     "absl::statusor"
@@ -1236,6 +1307,7 @@ tcmalloc_cc_test(
     "re2::re2"
     "tcmalloc::internal_environment"
     "tcmalloc::internal_fake_profile"
+    "tcmalloc::internal_fake_residency"
     "tcmalloc::internal_page_size"
     "tcmalloc::internal_pageflags"
     "tcmalloc::internal_profile_builder"
@@ -1243,6 +1315,7 @@ tcmalloc_cc_test(
     "tcmalloc::internal_residency"
     "tcmalloc::malloc_extension"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_testutil"
 )
 
 tcmalloc_cc_test(
@@ -1270,10 +1343,30 @@ tcmalloc_cc_library(
   SRCS
     "proc_maps.cc"
   DEPS
+    "absl::core_headers"
+    "absl::function_ref"
     "absl::str_format"
+    "absl::strings"
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_util"
+)
+
+tcmalloc_cc_test(
+  NAME
+    tcmalloc_internal_proc_maps_fuzz
+  SRCS
+    "proc_maps_fuzz.cc"
+  DEPS
+    "GTest::gtest"
+    "GTest::gmock"
+    "absl::str_format"
+    "absl::string_view"
+    "absl::strings"
+    "fuzztest::fuzztest"
+    "fuzztest::fuzztest_gtest_main"
+    "tcmalloc::internal_proc_maps"
+    "tcmalloc::tcmalloc"
 )
 
 tcmalloc_cc_library(
@@ -1290,7 +1383,7 @@ tcmalloc_cc_library(
     "tcmalloc::internal_optimization"
 )
 
-tcmalloc_cc_binary(
+tcmalloc_cc_test(
   NAME
     tcmalloc_internal_range_tracker_benchmark
   SRCS
@@ -1300,10 +1393,10 @@ tcmalloc_cc_binary(
     "absl::random_distributions"
     "absl::random_random"
     "benchmark::benchmark"
-    "benchmark::benchmark_main"
     "tcmalloc::internal_config"
     "tcmalloc::internal_range_tracker"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_benchmark_main"
 )
 
 tcmalloc_cc_test(
@@ -1495,6 +1588,7 @@ tcmalloc_cc_test(
     "tcmalloc::internal_proc_maps"
     "tcmalloc::internal_system_allocator"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_run_benchmarks"
     "tcmalloc::testing_testutil"
 )
 
@@ -1519,6 +1613,7 @@ tcmalloc_cc_test(
     "tcmalloc::internal_proc_maps"
     "tcmalloc::internal_system_allocator"
     "tcmalloc::tcmalloc"
+    "tcmalloc::testing_run_benchmarks"
     "tcmalloc::testing_testutil"
   ENV
     "LC_ALL=en_US.UTF-8"
@@ -1606,18 +1701,49 @@ tcmalloc_cc_library(
 
 tcmalloc_cc_library(
   NAME
+    tcmalloc_internal_min_max_tracker
+  ALIAS
+    tcmalloc::internal_min_max_tracker
+  HDRS
+    "min_max_tracker.h"
+  DEPS
+    "absl::string_view"
+    "absl::time"
+    "tcmalloc::internal_clock"
+    "tcmalloc::internal_config"
+    "tcmalloc::internal_logging"
+    "tcmalloc::internal_timeseries_tracker"
+)
+
+tcmalloc_cc_test(
+  NAME
+    tcmalloc_internal_min_max_tracker_test
+  SRCS
+    "min_max_tracker_test.cc"
+  DEPS
+    "GTest::gtest_main"
+    "GTest::gmock_main"
+    "GTest::gmock"
+    "absl::time"
+    "tcmalloc::internal_clock"
+    "tcmalloc::internal_hardware_pages"
+    "tcmalloc::internal_min_max_tracker"
+    "tcmalloc::tcmalloc"
+)
+
+tcmalloc_cc_library(
+  NAME
     tcmalloc_internal_timeseries_tracker
   ALIAS
     tcmalloc::internal_timeseries_tracker
   HDRS
     "timeseries_tracker.h"
   DEPS
-    "absl::bits"
     "absl::core_headers"
     "absl::function_ref"
-    "absl::int128"
     "absl::time"
     "tcmalloc::internal_clock"
+    "tcmalloc::internal_constant_divisor"
     "tcmalloc::internal_logging"
 )
 
@@ -1639,6 +1765,32 @@ tcmalloc_cc_test(
 
 tcmalloc_cc_library(
   NAME
+    tcmalloc_internal_top_k_buffer
+  ALIAS
+    tcmalloc::internal_top_k_buffer
+  HDRS
+    "top_k_buffer.h"
+  DEPS
+    "tcmalloc::internal_config"
+    "tcmalloc::internal_logging"
+)
+
+tcmalloc_cc_test(
+  NAME
+    tcmalloc_internal_top_k_buffer_test
+  SRCS
+    "top_k_buffer_test.cc"
+  DEPS
+    "GTest::gtest_main"
+    "GTest::gmock_main"
+    "GTest::gmock"
+    "absl::random_random"
+    "tcmalloc::internal_top_k_buffer"
+    "tcmalloc::tcmalloc"
+)
+
+tcmalloc_cc_library(
+  NAME
     tcmalloc_internal_util
   ALIAS
     tcmalloc::internal_util
@@ -1647,6 +1799,7 @@ tcmalloc_cc_library(
   SRCS
     "util.cc"
   DEPS
+    "absl::nullability"
     "absl::span"
     "absl::strings"
     "absl::time"
@@ -1725,5 +1878,19 @@ tcmalloc_cc_library(
     "absl::bits"
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
+)
+
+tcmalloc_cc_library(
+  NAME
+    tcmalloc_internal_fake_clock
+  ALIAS
+    tcmalloc::internal_fake_clock
+  HDRS
+    "fake_clock.h"
+  SRCS
+    "fake_clock.cc"
+  DEPS
+    "absl::time"
+    "tcmalloc::internal_clock"
 )
 

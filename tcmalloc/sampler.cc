@@ -55,7 +55,7 @@ ABSL_ATTRIBUTE_NOINLINE void Sampler::Init(uint64_t seed) {
   tc_globals.InitIfNecessary();
 
   // Initialize PRNG
-  rnd_ = seed;
+  rnd_ = ExponentialBiased::State{seed};
   // Step it forward 20 times for good measure
   for (int i = 0; i < 20; i++) {
     rnd_ = ExponentialBiased::NextRandom(rnd_);
@@ -100,10 +100,9 @@ ssize_t Sampler::GetGeometricVariable(ssize_t mean) {
   // Take the top 26 bits as the random number
   // (This plus the 1<<58 sampling bound give a max possible step of
   // 5194297183973780480 bytes.)
-  const uint64_t prng_mod_power = 48;  // Number of bits in prng
-  // The uint32_t cast is to prevent a (hard-to-reproduce) NAN
-  // under piii debug for some binaries.
-  double q = static_cast<uint32_t>(rnd_ >> (prng_mod_power - 26)) + 1.0;
+  double q = (ExponentialBiased::GetRandom(rnd_) >>
+              (ExponentialBiased::kRandomBits - 26)) +
+             1.0;
   // Put the computed p-value through the CDF of a geometric.
   double interval = (std::log2(q) - 26) * (-std::log(2.0) * mean);
 
@@ -144,8 +143,14 @@ ssize_t Sampler::RecordAllocationSlow(size_t k) {
   // total samples. Multiplying by T, the mean number of bytes between samples,
   // gives us a weight of T + k - f.
   //
+  // A request larger than the largest ssize_t wraps bytes_until_sample_ past
+  // zero and back to a non-negative value in TryRecordAllocationFast, so the
+  // counter no longer encodes f.  Such a request cannot be satisfied anyway;
+  // clamp the weight rather than derive it from the wrapped counter.
   ssize_t weight;
-  if (ABSL_PREDICT_FALSE(__builtin_ssubl_overflow(
+  if (ABSL_PREDICT_FALSE(
+          k > static_cast<size_t>(std::numeric_limits<ssize_t>::max())) ||
+      ABSL_PREDICT_FALSE(__builtin_ssubl_overflow(
           sample_interval_, bytes_until_sample_ + kIntervalOffset, &weight))) {
     weight = std::numeric_limits<ssize_t>::max();
   }

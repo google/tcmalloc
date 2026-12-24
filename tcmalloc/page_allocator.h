@@ -17,9 +17,11 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include "absl/base/attributes.h"
@@ -73,9 +75,10 @@ class PageAllocatorImpl {
  public:
   GOOGLE_MALLOC_SECTION PageAllocatorImpl();
   ~PageAllocatorImpl() = default;
-  // Allocate a run of "n" pages.  Returns zero if out of memory.
-  // Caller should not pass "n == 0" -- instead, n should have
-  // been rounded up already.
+  // Allocate a run of at least "n" pages.  The actual allocated page count is
+  // returned in `AllocationState::r.n` and must be preserved for `Delete`.
+  // Returns zero if out of memory.  Caller should not pass "n == 0" -- instead,
+  // n should have been rounded up already.
   //
   // Any address in the returned range is guaranteed to satisfy
   // GetMemoryTag(addr) == "tag".
@@ -90,6 +93,11 @@ class PageAllocatorImpl {
                                            SpanAllocInfo span_alloc_info,
                                            MemoryTag tag)
       ABSL_LOCKS_EXCLUDED(pageheap_lock);
+
+  // Returns the number of pages that a request of `n` pages will actually
+  // allocate, accounting for any page-heap rounding policy.  Does not take a
+  // MemoryTag because all partitions share the same rounding policy.
+  [[nodiscard]] Length AllocatedPages(Length n) const;
 
   // Delete the span "[p, p+n-1]".
   // REQUIRES: span was returned by earlier call to New() with the same value of
@@ -122,28 +130,28 @@ class PageAllocatorImpl {
   [[nodiscard]] PageReleaseStats GetReleaseStats() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
 
-  [[nodiscard]] bool GetPageAllocationStatus(HugePage hp, PageBitmap& pages,
-                                             MemoryTag tag) const
+  [[nodiscard]] std::optional<HugePageAllocationStatus> GetPageAllocationStatus(
+      HugePage hp, MemoryTag tag) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
     switch (tag) {
       case MemoryTag::kNormalP1:
         if (active_partitions() <= 1) {
-          return false;
+          return std::nullopt;
         }
         ABSL_FALLTHROUGH_INTENDED;
       case MemoryTag::kSampledOrColdP1:
         if (tag == MemoryTag::kSampledOrColdP1 && !sampled_partition_active_) {
-          return false;
+          return std::nullopt;
         }
         ABSL_FALLTHROUGH_INTENDED;
       case MemoryTag::kNormal:
       case MemoryTag::kSampledOrCold:
-        return impl(tag)->GetPageAllocationStatus(hp, pages);
+        return impl(tag)->GetPageAllocationStatus(hp);
       case MemoryTag::kGuarded:
       case MemoryTag::kMetadata:
-        return false;
+        return std::nullopt;
     }
-    return false;
+    return std::nullopt;
   }
 
   // Prints stats about the page heap to *out.
@@ -168,6 +176,28 @@ class PageAllocatorImpl {
 
   [[nodiscard]] int64_t successful_shrinks_after_limit_hit(
       LimitKind limit_kind) const ABSL_LOCKS_EXCLUDED(pageheap_lock);
+
+  struct LimitStats {
+    size_t soft_limit_bytes;
+    size_t hard_limit_bytes;
+    int64_t soft_limit_hits;
+    int64_t hard_limit_hits;
+    int64_t successful_shrinks_after_soft_limit_hit;
+    int64_t successful_shrinks_after_hard_limit_hit;
+  };
+  [[nodiscard]] LimitStats GetLimitStats() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
+    return LimitStats{
+        .soft_limit_bytes = limits_[kSoft],
+        .hard_limit_bytes = limits_[kHard],
+        .soft_limit_hits = limit_hits_[kSoft],
+        .hard_limit_hits = limit_hits_[kHard],
+        .successful_shrinks_after_soft_limit_hit =
+            successful_shrinks_after_limit_hit_[kSoft],
+        .successful_shrinks_after_hard_limit_hit =
+            successful_shrinks_after_limit_hit_[kHard],
+    };
+  }
 
   // If we have a usage limit set, ensure we're not violating it from our latest
   // allocation.
@@ -238,6 +268,8 @@ class PageAllocatorImpl {
       MemoryTag tag);
   GOOGLE_MALLOC_SECTION static void InvokeReleaseHookSlow(
       Length num_pages, Length released, PageReleaseReason reason);
+  [[nodiscard]] GOOGLE_MALLOC_SECTION size_t current_backed() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
   GOOGLE_MALLOC_SECTION ABSL_ATTRIBUTE_NOINLINE void ShrinkToUsageLimitSlow(
       Length n) ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
   [[nodiscard]] GOOGLE_MALLOC_SECTION bool ShrinkHardBy(Length page,
@@ -320,7 +352,7 @@ PageAllocatorImpl<Forwarder>::New(Length n, SpanAllocInfo span_alloc_info,
                                   MemoryTag tag) {
   AllocationState res = impl(tag)->New(n, span_alloc_info);
   // Unaligned page heap allocations are aligned to a 1-page boundary.
-  InvokeNewHook(res, n, Length(1), span_alloc_info, tag);
+  InvokeNewHook(res, res ? res.r.n : n, Length(1), span_alloc_info, tag);
   return res;
 }
 
@@ -330,8 +362,15 @@ PageAllocatorImpl<Forwarder>::NewAligned(Length n, Length align,
                                          SpanAllocInfo span_alloc_info,
                                          MemoryTag tag) {
   AllocationState res = impl(tag)->NewAligned(n, align, span_alloc_info);
-  InvokeNewHook(res, n, align, span_alloc_info, tag);
+  InvokeNewHook(res, res ? res.r.n : n, align, span_alloc_info, tag);
   return res;
+}
+
+template <typename Forwarder>
+inline Length PageAllocatorImpl<Forwarder>::AllocatedPages(Length n) const {
+  // Rounding is shared across all partitions, so querying normal_impl_[0]
+  // covers every MemoryTag rather than dispatching per partition.
+  return normal_impl_[0]->AllocatedPages(n);
 }
 
 template <typename Forwarder>
@@ -450,12 +489,17 @@ inline void PageAllocatorImpl<Forwarder>::PrintInPbtxt(
 template <typename Forwarder>
 inline void PageAllocatorImpl<Forwarder>::set_limit(size_t limit,
                                                     LimitKind limit_kind) {
+  TC_ASSERT_LT(limit_kind, kNumLimits);
   PageHeapSpinLockHolder h;
-  limits_[limit_kind] = limit;
-  if (limits_[kHard] < limits_[kSoft]) {
-    // Soft limit can not be higher than hard limit.
-    limits_[kSoft] = limits_[kHard];
+  // Soft limit can not be higher than hard limit.
+  if (limit_kind == kSoft) {
+    limit = std::min(limit, limits_[kHard]);
   }
+  if (limits_[limit_kind] == limit) {
+    return;
+  }
+  limits_[limit_kind] = limit;
+  limits_[kSoft] = std::min(limits_[kSoft], limits_[kHard]);
   // Attempt to shed memory to get below the new limit.
   ShrinkToUsageLimit(Length(0), /*may_have_grown=*/true);
 }

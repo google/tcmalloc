@@ -34,6 +34,7 @@
 #include "tcmalloc/common.h"
 #include "tcmalloc/experiment.h"
 #include "tcmalloc/experiment_config.h"
+#include "tcmalloc/huge_page_tracker.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/pagemap.h"
@@ -53,10 +54,17 @@ namespace {
 // not shared with the running allocator.
 class FakeState {
  public:
+  class FakePageMap {
+   public:
+    [[nodiscard]] void* GetHugepage(PageId) const { return nullptr; }
+  };
+
   [[nodiscard]] Arena& arena() { return arena_; }
+  [[nodiscard]] const FakePageMap& pagemap() const { return pagemap_; }
 
  private:
   Arena arena_;
+  FakePageMap pagemap_;
 };
 
 ABSL_CONST_INIT FakeState fake_state;
@@ -174,11 +182,7 @@ TEST(StaticForwarderTest, Accessors) {
   EXPECT_EQ(&ProdForwarder::sharded_transfer_cache(),
             &tc_globals.sharded_transfer_cache());
   EXPECT_EQ(&ProdForwarder::transfer_cache(), &tc_globals.transfer_cache());
-  EXPECT_EQ(
-      ProdForwarder::UseGenericShardedCache(),
-      IsExperimentActive(Experiment::TCMALLOC_SONIC_SHARDED_TRANSFER_CACHE) &&
-          !IsExperimentActive(
-              Experiment::TEST_ONLY_TCMALLOC_SHARDED_TRANSFER_CACHE));
+  EXPECT_FALSE(ProdForwarder::UseGenericShardedCache());
   EXPECT_EQ(ProdForwarder::UseShardedCacheForLargeClassesOnly(),
             IsExperimentActive(
                 Experiment::TEST_ONLY_TCMALLOC_SHARDED_TRANSFER_CACHE));
@@ -191,8 +195,6 @@ TEST(StaticForwarderTest, Accessors) {
             tc_globals.sharded_transfer_cache().UseCacheForLargeClassesOnly());
 #endif  // TCMALLOC_INTERNAL_SMALL_BUT_SLOW
   EXPECT_EQ(ProdForwarder::active_partitions(), tc_globals.active_partitions());
-  EXPECT_EQ(ProdForwarder::UseWiderSlabs(),
-            tc_globals.active_partitions() == 1);
   EXPECT_EQ(ProdForwarder::multiple_non_numa_partitions(),
             Static::multiple_non_numa_partitions());
   EXPECT_EQ(ProdForwarder::HaveHooks(), Static::HaveHooks());
@@ -213,6 +215,19 @@ TEST(StaticForwarderTest, PageMap) {
 
   EXPECT_EQ(ProdForwarder::GetHugepage(hp).Raw(),
             tc_globals.pagemap().GetHugepage(hp.first_page()));
+  // HugepageUsedPages does not require pageheap_lock.  Hold it across both
+  // reads anyway, so that no other thread can allocate from or free to this
+  // hugepage between them.
+  const PageTracker* tracker = ProdForwarder::GetHugepage(hp).Get();
+  ASSERT_NE(tracker, nullptr);
+  Length used, expected;
+  {
+    PageHeapSpinLockHolder l;
+    used = ProdForwarder::HugepageUsedPages(p);
+    expected = tracker->used_pages();
+  }
+  EXPECT_EQ(used, expected);
+  EXPECT_GE(used, pages_per_span);
   {
     PageHeapSpinLockHolder l;
     EXPECT_TRUE(ProdForwarder::Ensure(Range(p, pages_per_span)));
@@ -220,6 +235,10 @@ TEST(StaticForwarderTest, PageMap) {
 
   ProdForwarder::DeallocateSpans(objects_per_span, pages_per_span,
                                  absl::MakeSpan(&span, 1));
+}
+
+TEST(StaticForwarderTest, HugepageUsedPagesWithoutTracker) {
+  EXPECT_EQ(FakeForwarder::HugepageUsedPages(PageId(0)), kPagesPerHugePage);
 }
 
 TEST(StaticForwarderTest, Parameters) {
@@ -231,6 +250,8 @@ TEST(StaticForwarderTest, Parameters) {
             Parameters::background_release_rate());
   EXPECT_EQ(ProdForwarder::enable_unfiltered_collapse(),
             Parameters::enable_unfiltered_collapse());
+  EXPECT_EQ(ProdForwarder::filler_prefer_released_over_donated(),
+            Parameters::filler_prefer_released_over_donated());
   EXPECT_EQ(ProdForwarder::filler_skip_subrelease_cold_long_interval(),
             Parameters::filler_skip_subrelease_cold_long_interval());
   EXPECT_EQ(ProdForwarder::filler_skip_subrelease_cold_short_interval(),
@@ -252,18 +273,80 @@ TEST(StaticForwarderTest, Parameters) {
             Parameters::per_cpu_caches_dynamic_slab_shrink_threshold());
   EXPECT_EQ(ProdForwarder::preserve_donated_on_collapse(),
             Parameters::preserve_donated_on_collapse());
-  EXPECT_EQ(ProdForwarder::release_drained_slab_metadata(),
-            Parameters::release_drained_slab_metadata());
   EXPECT_EQ(ProdForwarder::release_max_filler_pages(),
             Parameters::release_max_filler_pages());
   EXPECT_EQ(ProdForwarder::release_partial_alloc_pages(),
             Parameters::release_partial_alloc_pages());
-  EXPECT_EQ(ProdForwarder::release_stale_pages(),
-            Parameters::release_stale_pages());
+  EXPECT_EQ(ProdForwarder::subrelease_order_by_allocation_time(),
+            Parameters::subrelease_order_by_allocation_time());
   EXPECT_EQ(ProdForwarder::subrelease_unbacked_hugepages(),
             Parameters::subrelease_unbacked_hugepages());
   EXPECT_EQ(ProdForwarder::track_broken_hugepages(),
             Parameters::track_broken_hugepages());
+  EXPECT_EQ(ProdForwarder::fix_max_capacity_bug(),
+            Parameters::fix_max_capacity_bug());
+  EXPECT_EQ(
+      ProdForwarder::min_free_pages_to_break_dense_hugepage(),
+      std::clamp(BytesToLengthCeil(
+                     Parameters::min_free_bytes_to_break_dense_hugepage()),
+                 Length(1), kPagesPerHugePage));
+  EXPECT_EQ(
+      ProdForwarder::min_free_pages_to_break_sparse_hugepage(),
+      std::clamp(BytesToLengthCeil(
+                     Parameters::min_free_bytes_to_break_sparse_hugepage()),
+                 Length(1), kPagesPerHugePage));
+
+  const size_t initial_dense =
+      Parameters::min_free_bytes_to_break_dense_hugepage();
+  const size_t initial_sparse =
+      Parameters::min_free_bytes_to_break_sparse_hugepage();
+
+  TCMalloc_Internal_SetMinFreeBytesToBreakDenseHugepage(0);
+  TCMalloc_Internal_SetMinFreeBytesToBreakSparseHugepage(0);
+  EXPECT_EQ(TCMalloc_Internal_GetMinFreeBytesToBreakDenseHugepage(), 0);
+  EXPECT_EQ(TCMalloc_Internal_GetMinFreeBytesToBreakSparseHugepage(), 0);
+  EXPECT_EQ(ProdForwarder::min_free_pages_to_break_dense_hugepage(), Length(1));
+  EXPECT_EQ(ProdForwarder::min_free_pages_to_break_sparse_hugepage(),
+            Length(1));
+
+  Parameters::set_min_free_bytes_to_break_dense_hugepage(1);
+  Parameters::set_min_free_bytes_to_break_sparse_hugepage(kPageSize);
+  EXPECT_EQ(ProdForwarder::min_free_pages_to_break_dense_hugepage(), Length(1));
+  EXPECT_EQ(ProdForwarder::min_free_pages_to_break_sparse_hugepage(),
+            Length(1));
+
+  Parameters::set_min_free_bytes_to_break_dense_hugepage(7 * kPageSize + 1);
+  Parameters::set_min_free_bytes_to_break_sparse_hugepage(8 * kPageSize);
+  EXPECT_EQ(ProdForwarder::min_free_pages_to_break_dense_hugepage(), Length(8));
+  EXPECT_EQ(ProdForwarder::min_free_pages_to_break_sparse_hugepage(),
+            Length(8));
+  EXPECT_EQ(TCMalloc_Internal_GetMinFreeBytesToBreakDenseHugepage(),
+            7 * kPageSize + 1);
+  EXPECT_EQ(TCMalloc_Internal_GetMinFreeBytesToBreakSparseHugepage(),
+            8 * kPageSize);
+
+  Parameters::set_min_free_bytes_to_break_dense_hugepage(kHugePageSize);
+  Parameters::set_min_free_bytes_to_break_sparse_hugepage(2 * kHugePageSize);
+  EXPECT_EQ(ProdForwarder::min_free_pages_to_break_dense_hugepage(),
+            kPagesPerHugePage);
+  EXPECT_EQ(ProdForwarder::min_free_pages_to_break_sparse_hugepage(),
+            kPagesPerHugePage);
+
+  Parameters::set_min_free_bytes_to_break_dense_hugepage(initial_dense);
+  Parameters::set_min_free_bytes_to_break_sparse_hugepage(initial_sparse);
+
+  const bool initial_order_by_alloc_time =
+      TCMalloc_Internal_GetSubreleaseOrderByAllocationTime();
+  Parameters::set_subrelease_order_by_allocation_time(true);
+  EXPECT_TRUE(TCMalloc_Internal_GetSubreleaseOrderByAllocationTime());
+  EXPECT_EQ(ProdForwarder::subrelease_order_by_allocation_time(),
+            SubreleaseOrderByAllocationTime::kEnabled);
+  Parameters::set_subrelease_order_by_allocation_time(false);
+  EXPECT_FALSE(TCMalloc_Internal_GetSubreleaseOrderByAllocationTime());
+  EXPECT_EQ(ProdForwarder::subrelease_order_by_allocation_time(),
+            SubreleaseOrderByAllocationTime::kDisabled);
+  Parameters::set_subrelease_order_by_allocation_time(
+      initial_order_by_alloc_time);
 }
 
 class StaticForwarderSpanTest : public testing::TestWithParam<size_t> {
@@ -274,7 +357,7 @@ class StaticForwarderSpanTest : public testing::TestWithParam<size_t> {
   size_t batch_size_;
   size_t objects_per_span_;
   uint32_t size_reciprocal_;
-  int32_t bitmap_offset_;
+  Span::BitmapMode bitmap_mode_;
 
  private:
   void SetUp() override {
@@ -298,10 +381,10 @@ class StaticForwarderSpanTest : public testing::TestWithParam<size_t> {
 
     pages_per_span_ = tc_globals.sizemap().class_to_pages(size_class_);
     batch_size_ = tc_globals.sizemap().num_objects_to_move(size_class_);
-    const auto [objects_per_span, bitmap_offset] = Span::CalcBitmapInfo(
+    const auto [objects_per_span, bitmap_mode] = Span::CalcBitmapInfo(
         /*use_bitmap_for_small=*/true, pages_per_span_, object_size_);
     objects_per_span_ = objects_per_span;
-    bitmap_offset_ = bitmap_offset;
+    bitmap_mode_ = bitmap_mode;
     size_reciprocal_ = CalcReciprocal(object_size_);
   }
 };
@@ -313,7 +396,7 @@ TEST_P(StaticForwarderSpanTest, Simple) {
 
   absl::FixedArray<void*> batch(objects_per_span_);
   size_t allocated = span->BuildFreelist(object_size_, objects_per_span_,
-                                         absl::MakeSpan(batch), bitmap_offset_);
+                                         absl::MakeSpan(batch), bitmap_mode_);
   ASSERT_EQ(allocated, objects_per_span_);
 
   EXPECT_EQ(size_class_, tc_globals.pagemap().sizeclass(span->first_page()));
@@ -331,9 +414,9 @@ TEST_P(StaticForwarderSpanTest, Simple) {
   for (void* ptr : batch) {
     Span::ObjIdx idx;
     Span::ObjectsToIdx({&ptr, 1}, span, object_size_, size_reciprocal_, &idx,
-                       bitmap_offset_);
+                       bitmap_mode_);
     EXPECT_EQ(span->FreelistPushBatch(absl::MakeSpan(&idx, 1), object_size_,
-                                      bitmap_offset_),
+                                      bitmap_mode_),
               ptr != batch.back());
   }
 
@@ -345,7 +428,7 @@ TEST(StaticForwarderDeathTest, MapObjectsToSpansErrors) {
   constexpr int size_class = 1;
   const size_t object_size = tc_globals.sizemap().class_to_size(size_class);
   const Length pages_per_span = tc_globals.sizemap().class_to_pages(size_class);
-  const auto [objects_per_span, bitmap_offset] = Span::CalcBitmapInfo(
+  const auto [objects_per_span, bitmap_mode] = Span::CalcBitmapInfo(
       /*use_bitmap_for_small=*/true, pages_per_span, object_size);
   const size_t size_reciprocal = CalcReciprocal(object_size);
 
@@ -355,7 +438,7 @@ TEST(StaticForwarderDeathTest, MapObjectsToSpansErrors) {
 
   absl::FixedArray<void*> batch(objects_per_span);
   size_t allocated = span->BuildFreelist(object_size, objects_per_span,
-                                         absl::MakeSpan(batch), bitmap_offset);
+                                         absl::MakeSpan(batch), bitmap_mode);
   ASSERT_EQ(allocated, objects_per_span);
 
   // Mismatched size class
@@ -374,9 +457,9 @@ TEST(StaticForwarderDeathTest, MapObjectsToSpansErrors) {
   for (void* p : batch) {
     Span::ObjIdx idx;
     Span::ObjectsToIdx({&p, 1}, span, object_size, size_reciprocal, &idx,
-                       bitmap_offset);
+                       bitmap_mode);
     (void)span->FreelistPushBatch(absl::MakeSpan(&idx, 1), object_size,
-                                  bitmap_offset);
+                                  bitmap_mode);
   }
   ProdForwarder::DeallocateSpans(objects_per_span, pages_per_span,
                                  absl::MakeSpan(&span, 1));
@@ -394,13 +477,14 @@ class StaticForwarderEnvironment {
 
  public:
   StaticForwarderEnvironment(int size_class, size_t object_size,
-                             size_t objects_per_span, int32_t bitmap_offset,
+                             size_t objects_per_span,
+                             Span::BitmapMode bitmap_mode,
                              Length pages_per_span, int batch_size,
                              size_t max_spans)
       : size_class_(size_class),
         object_size_(object_size),
         objects_per_span_(objects_per_span),
-        bitmap_offset_(bitmap_offset),
+        bitmap_mode_(bitmap_mode),
         pages_per_span_(pages_per_span),
         batch_size_(batch_size) {
     data_.reserve(max_spans);
@@ -420,7 +504,7 @@ class StaticForwarderEnvironment {
     void* batch[kMaxObjectsToMove];
     size_t allocated =
         span->BuildFreelist(object_size_, objects_per_span_,
-                            absl::MakeSpan(batch, batch_size_), bitmap_offset_);
+                            absl::MakeSpan(batch, batch_size_), bitmap_mode_);
     EXPECT_LE(allocated, objects_per_span_);
 
     EXPECT_EQ(size_class_, tc_globals.pagemap().sizeclass(span->first_page()));
@@ -475,7 +559,7 @@ class StaticForwarderEnvironment {
   int size_class_;
   size_t object_size_;
   size_t objects_per_span_;
-  int32_t bitmap_offset_;
+  Span::BitmapMode bitmap_mode_;
   Length pages_per_span_;
   int batch_size_;
 
@@ -552,11 +636,11 @@ void Fuzz(size_t size_class, const std::vector<FuzzOp>& ops) {
   const Length pages_per_span = tc_globals.sizemap().class_to_pages(size_class);
   const size_t batch_size =
       tc_globals.sizemap().num_objects_to_move(size_class);
-  const auto [objects_per_span, bitmap_offset] = Span::CalcBitmapInfo(
+  const auto [objects_per_span, bitmap_mode] = Span::CalcBitmapInfo(
       /*use_bitmap_for_small=*/true, pages_per_span, object_size);
 
   StaticForwarderEnvironment env(size_class, object_size, objects_per_span,
-                                 bitmap_offset, pages_per_span, batch_size,
+                                 bitmap_mode, pages_per_span, batch_size,
                                  ops.size());
   const BackingStats page_heap_before = PageHeapStats();
   const size_t spans_in_use_before = tc_globals.span_allocator().stats().in_use;

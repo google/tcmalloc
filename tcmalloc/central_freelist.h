@@ -35,10 +35,14 @@
 #include "absl/types/span.h"
 #include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
+#include "tcmalloc/experiment.h"
+#include "tcmalloc/experiment_config.h"
 #include "tcmalloc/hinted_tracker_lists.h"
+#include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/atomic_stats_counter.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/delay_injection.h"
+#include "tcmalloc/internal/environment.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/optimization.h"
 #include "tcmalloc/pages.h"
@@ -71,9 +75,160 @@ class ABSL_SCOPED_LOCKABLE CentralFreeListLockHolder {
 
 namespace central_freelist_internal {
 
-// Specifies number of nonempty_ lists that keep track of non-empty spans.
-static constexpr size_t kNumLists = 8;
-static_assert(1 << Span::kNonemptyIndexBits >= kNumLists);
+// Non-empty spans are kept in SpanPriority::kNumLists priority lists, and
+// RemoveRange allocates from the lowest-indexed non-empty list.  SpanPriority
+// holds the layout of these lists.
+//
+// A span's list index is hugepage_occupancy_tier + span_tier:
+//
+//  * hugepage_occupancy_tier: occupancy of the span's hugepage, 0 being fully
+//    allocated (see HugepageOccupancyTierFor()).
+//  * span_tier: the span's utilization.  The number of allocated objects maps
+//    to one of kNumLists buckets, 0 being the most utilized (see
+//    SpanUtilBucketFor()), and the buckets are folded into kSpanTiers span
+//    tiers.
+//
+// Allocations thus go to well utilized spans on full hugepages first, so that
+// sparsely populated hugepages can drain back to the page heap.
+//
+// Without CflHugepageOccupancyPrioritization, a span's index is its
+// utilization bucket (see SpanUtilBucketFor()).
+class SpanPriority {
+ public:
+  // Number of nonempty_ lists, and of span utilization buckets.
+  static constexpr size_t kNumLists = 8;
+  static_assert(1 << Span::kNonemptyIndexBits >= kNumLists);
+
+  // Returns the span utilization bucket in [0, kNumLists) of a span
+  // with `allocated` objects (`bitwidth` is absl::bit_width(allocated)).
+  // `use_all_buckets_for_few_object_spans` selects bucketing by `allocated`
+  // rather than by `bitwidth`; it is set for size classes with at most
+  // 2 * kNumLists objects per span.
+  [[nodiscard]] static uint8_t SpanUtilBucketFor(
+      uint16_t allocated, uint8_t bitwidth,
+      bool use_all_buckets_for_few_object_spans) {
+    // We would like to bucket spans based on the number of allocated objects
+    // from the span. Given a span with fewer allocated objects (i.e. when it
+    // is more likely to be freed), we would like to map it to a higher bucket.
+    //
+    // The number of objects per span is less than or equal to
+    // 2 * kNumLists. We bucket such spans by just the number of
+    // allocated objects.  When the allocated objects are in the range [1, 8],
+    // then we map the spans to buckets 7, 6, ... 0 respectively.  When the
+    // allocated objects are more than kNumLists, then we map the span
+    // to bucket 0.
+    //
+    // Note: This means that we may have empty, low-indexed lists.  Since our
+    // hinted list bitmap fits into a single word (`kNumLists<=64`), we do not
+    // track it to avoid a dependent load.
+    static_assert(kNumLists <= 64,
+                  "kNumLists should fit into a single word to avoid the need "
+                  "for tracking the first non-empty list on lookups.");
+    ASSUME(allocated > 0);
+    if (use_all_buckets_for_few_object_spans) {
+      if (allocated <= kNumLists) {
+        return kNumLists - allocated;
+      }
+      return 0;
+    }
+    // Depending on the number of kNumLists and the number of objects
+    // per span, we may have to clamp multiple buckets in index 0. It should be
+    // ok to do that because it is less beneficial to differentiate between
+    // spans that have 128 vs 256 allocated objects, compared to those that
+    // have 16 vs 32 allocated objects.
+    //
+    // Consider objects_per_span = 1024 and kNumLists = 8. The following
+    // examples show spans with allocated objects in the range [a, b) mapped to
+    // bucket idx using a notation [a, b) -> idx.
+    // [1, 2) -> 7, [2, 4) -> 6, [4, 8) -> 5, [8, 16) -> 4, [16, 32) -> 3, [32,
+    // 64) -> 2, [64, 128) -> 1, [128, 1024) -> 0.
+    ASSUME(bitwidth > 0);
+    const uint8_t offset = std::min<size_t>(bitwidth, kNumLists);
+    const uint8_t bucket = kNumLists - offset;
+    ASSUME(bucket < kNumLists);
+    return bucket;
+  }
+
+  // Looks up the occupancy tier of the hugepage `span` resides on.  Returns 0
+  // for spans covering whole hugepages.  Reads the page map and the hugepage's
+  // tracker, so callers must not hold the central freelist lock.
+  template <typename Forwarder>
+  [[nodiscard]] static uint8_t LookupHugepageOccupancyTier(
+      const Span* absl_nonnull span, Length pages_per_span,
+      Forwarder& forwarder) {
+    // A span covering whole hugepages is their only occupant.
+    if (ABSL_PREDICT_FALSE(pages_per_span >= kPagesPerHugePage)) {
+      return 0;
+    }
+    const Length used_pages = forwarder.HugepageUsedPages(span->first_page());
+    // The hugepage holds at least `span`.
+    TC_ASSERT_GE(used_pages, pages_per_span);
+    return HugepageOccupancyTierFor(used_pages);
+  }
+
+  // Returns the span tier in [0, kSpanTiers) of a span with `allocated` objects
+  // (`bitwidth` is absl::bit_width(allocated)).
+  [[nodiscard]] static uint8_t SpanTierFor(
+      uint16_t allocated, uint8_t bitwidth,
+      bool use_all_buckets_for_few_object_spans) {
+    const uint8_t bucket = SpanUtilBucketFor(
+        allocated, bitwidth, use_all_buckets_for_few_object_spans);
+    TC_ASSERT_LT(bucket, kNumLists);
+    return kSpanTierForBucket[bucket];
+  }
+
+  // Returns the hugepage occupancy tier of a span on list `index` with
+  // `allocated` objects (`index = hugepage_occupancy_tier + span_tier`, so
+  // `hugepage_occupancy_tier = index - span_tier`).
+  [[nodiscard]] static uint8_t HugepageOccupancyTierFromIndex(
+      uint8_t index, uint16_t allocated, uint8_t bitwidth,
+      bool use_all_buckets_for_few_object_spans) {
+    const uint8_t span_tier =
+        SpanTierFor(allocated, bitwidth, use_all_buckets_for_few_object_spans);
+    TC_ASSERT_GE(index, span_tier);
+    return index - span_tier;
+  }
+
+ private:
+  // Span tier of each bucket.  The least utilized bucket (one allocated object)
+  // keeps its own span tier: those spans are the most likely to become free,
+  // and allocating from them leaves more partially used spans behind.
+  static constexpr std::array<uint8_t, kNumLists> kSpanTierForBucket = {
+      0, 0, 0, 1, 1, 2, 2, 3};
+  static constexpr size_t kSpanTiers = kSpanTierForBucket[kNumLists - 1] + 1;
+  static_assert(kSpanTierForBucket[0] == 0);
+  // hugepage_occupancy_tier + span_tier spans [0, kNumLists): the hugepage
+  // occupancy tiers take the lists that the span tiers leave over.
+  static constexpr size_t kHugepageOccupancyTiers = kNumLists - kSpanTiers + 1;
+  static_assert(kHugepageOccupancyTiers == 5);
+
+  // Minimum number of used pages for each hugepage occupancy tier but the last:
+  //   tier 0: 100% allocated
+  //   tier 1: >= 90%
+  //   tier 2: >= 80%
+  //   tier 3: >= 60%
+  //   tier 4: < 60%
+  static constexpr std::array<Length, kHugepageOccupancyTiers - 1>
+      kHugepageOccupancyTierMinUsedPages = {
+          kPagesPerHugePage,
+          Length((kPagesPerHugePage.raw_num() * 9 + 9) / 10),
+          Length((kPagesPerHugePage.raw_num() * 8 + 9) / 10),
+          Length((kPagesPerHugePage.raw_num() * 6 + 9) / 10),
+  };
+
+  // Returns the hugepage occupancy tier in [0, kHugepageOccupancyTiers) of a
+  // hugepage with `used_pages` pages allocated.
+  [[nodiscard]] static constexpr size_t HugepageOccupancyTierFor(
+      Length used_pages) {
+    for (size_t tier = 0; tier < kHugepageOccupancyTiers - 1; ++tier) {
+      if (used_pages >= kHugepageOccupancyTierMinUsedPages[tier]) {
+        return tier;
+      }
+    }
+    return kHugepageOccupancyTiers - 1;
+  }
+};
+
 // Specifies the number of buckets in the histogram that tracks the number of
 // spans used to fill a batch.
 static constexpr size_t kSpansUsedStatBuckets =
@@ -100,14 +255,15 @@ class CentralFreeList {
         pages_per_span_(0),
         nonempty_(),
         use_all_buckets_for_few_object_spans_(false),
-        cfl_subbucket_prioritization_(CflSubbucketPrioritization::kDisabled) {
-  }
+        cfl_hugepage_occupancy_prioritization_(
+            CflHugepageOccupancyPrioritization::kDisabled) {}
 
   CentralFreeList(const CentralFreeList&) = delete;
   CentralFreeList& operator=(const CentralFreeList&) = delete;
 
-  void Init(size_t size_class,
-            CflSubbucketPrioritization cfl_subbucket_prioritization)
+  void Init(
+      size_t size_class,
+      CflHugepageOccupancyPrioritization cfl_hugepage_occupancy_prioritization)
       ABSL_LOCKS_EXCLUDED(lock_);
 
   // These methods all do internal locking.
@@ -134,7 +290,7 @@ class CentralFreeList {
   [[nodiscard]] size_t OverheadBytes() const;
 
   // Returns number of live spans currently in the nonempty_[n] list.
-  // REQUIRES: n >= 0 && n < kNumLists.
+  // REQUIRES: n >= 0 && n < SpanPriority::kNumLists.
   [[nodiscard]] size_t NumSpansInList(int n) ABSL_LOCKS_EXCLUDED(lock_);
   [[nodiscard]] SpanStats GetSpanStats() const;
 
@@ -161,15 +317,15 @@ class CentralFreeList {
  private:
   friend class CentralFreeListTestPeer;
 
-  // Release a batch of objects to a span.
+  // Release a batch of objects to a span on a hugepage of occupancy tier
+  // `hugepage_occupancy_tier`, see SpanPriority::LookupHugepageOccupancyTier().
   //
   // Returns object's span if it become completely free.
   template <typename T>
-  [[nodiscard]] Span* absl_nullable ReleaseToSpans(absl::Span<T> batch,
-                                                   Span* absl_nonnull span,
-                                                   size_t object_size,
-                                                   uint32_t objects_per_span,
-                                                   int32_t bitmap_offset)
+  [[nodiscard]] Span* absl_nullable ReleaseToSpans(
+      absl::Span<T> batch, Span* absl_nonnull span,
+      uint8_t hugepage_occupancy_tier, size_t object_size,
+      uint32_t objects_per_span, Span::BitmapMode bitmap_mode)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
   // Populate cache by fetching from the page heap.
@@ -190,11 +346,26 @@ class CentralFreeList {
   // lists. Else, returns nullptr.
   [[nodiscard]] auto FirstNonEmptySpan() ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
-  // Returns index into nonempty_ based on the number of allocated objects for
-  // the span. Depending on the number of objects per span, either the absolute
-  // number of allocated objects or the absl::bit_width(allocated), passed as
-  // bitwidth, is used to to calculate the list index.
-  [[nodiscard]] uint8_t IndexFor(uint16_t allocated, uint8_t bitwidth);
+  // Returns the index into nonempty_ for a span with `allocated` objects
+  // (`bitwidth` is absl::bit_width(allocated)) on a hugepage of occupancy tier
+  // `hugepage_occupancy_tier`.  The index is
+  // hugepage_occupancy_tier + span_tier (or the utilization bucket without
+  // hugepage occupancy prioritization), see SpanPriority.
+  [[nodiscard]] uint8_t IndexFor(uint8_t hugepage_occupancy_tier,
+                                 uint16_t allocated, uint8_t bitwidth) const {
+    if (cfl_hugepage_occupancy_prioritization_ ==
+        CflHugepageOccupancyPrioritization::kDisabled) {
+      TC_ASSERT_EQ(hugepage_occupancy_tier, 0);
+      return SpanPriority::SpanUtilBucketFor(
+          allocated, bitwidth, use_all_buckets_for_few_object_spans_);
+    }
+    const uint8_t index =
+        hugepage_occupancy_tier +
+        SpanPriority::SpanTierFor(allocated, bitwidth,
+                                  use_all_buckets_for_few_object_spans_);
+    ASSUME(index < SpanPriority::kNumLists);
+    return index;
+  }
 
   // Records span utilization in objects_to_span_ map. Instead of using the
   // absolute number of allocated objects, it uses absl::bit_width(allocated),
@@ -220,10 +391,7 @@ class CentralFreeList {
   // Size reciprocal is used to replace division with multiplication when
   // computing object indices in the Span bitmap.
   uint32_t size_reciprocal_ = 0;
-  // >0 if the bitmap is stored at the end of the span at this byte offset;
-  // <0 if the bitmap is stored in the Span::raw_bitmap_;
-  // =0 if the linked-list or the old Span::bitmap is used.
-  int32_t bitmap_offset_ = 0;
+  Span::BitmapMode bitmap_mode_ = Span::BitmapMode::kDisabled;
   Length pages_per_span_;
 
   [[nodiscard]] size_t num_spans() const {
@@ -297,16 +465,14 @@ class CentralFreeList {
   static constexpr size_t kSpanUtilBucketCapacity = 16;
   StatsCounter objects_to_spans_[kSpanUtilBucketCapacity];
 
-  // Non-empty lists that distinguish spans based on the number of objects
-  // allocated from them. As we prioritize spans, spans may be added to any of
-  // the kNumLists nonempty_ lists based on their allocated objects.
-  // If span prioritization is disabled, we add spans to the
-  // nonempty_[kNumLists-1] list, leaving other lists unused.
-  HintedTrackerLists<Span, kNumLists> nonempty_ ABSL_GUARDED_BY(lock_);
+  // Non-empty spans, prioritized by span utilization and optionally hugepage
+  // occupancy; see SpanPriority.
+  HintedTrackerLists<Span, SpanPriority::kNumLists> nonempty_
+      ABSL_GUARDED_BY(lock_);
 
   bool use_all_buckets_for_few_object_spans_;
 
-  CflSubbucketPrioritization cfl_subbucket_prioritization_;
+  CflHugepageOccupancyPrioritization cfl_hugepage_occupancy_prioritization_;
 
   ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS Forwarder forwarder_;
 };
@@ -314,7 +480,8 @@ class CentralFreeList {
 // Like a constructor and hence we disable thread safety analysis.
 template <class Forwarder>
 inline void CentralFreeList<Forwarder>::Init(
-    size_t size_class, CflSubbucketPrioritization cfl_subbucket_prioritization)
+    size_t size_class,
+    CflHugepageOccupancyPrioritization cfl_hugepage_occupancy_prioritization)
     ABSL_NO_THREAD_SAFETY_ANALYSIS {
   TC_CHECK_EQ(size_class_, 0);
   size_class_ = size_class;
@@ -323,37 +490,45 @@ inline void CentralFreeList<Forwarder>::Init(
     return;
   }
   pages_per_span_ = forwarder_.class_to_pages(size_class);
-  // Use the new bitmap-based freelist for small objects.
-  // Will be enabled as an experiment in a follow-up CL.
-  constexpr bool kUseBitmapForSmall = false;
-  const auto [objects_per_span, bitmap_offset] =
-      Span::CalcBitmapInfo(kUseBitmapForSmall, pages_per_span_, object_size_);
+  // Use the bitmap-based freelist for small objects unless disabled by the
+  // environment variable or the ablation experiment.
+  const char* disable_env =
+      thread_safe_getenv("TCMALLOC_DISABLE_SONIC_SPAN_BITMAP");
+
+  const bool disabled_by_env = disable_env != nullptr && disable_env[0] != '\0';
+  const bool disabled_by_exp =
+      IsExperimentActive(Experiment::TCMALLOC_SONIC_SPAN_BITMAP_ABLATION);
+
+  const bool use_bitmap_for_small = !(disabled_by_env || disabled_by_exp);
+  const auto [objects_per_span, bitmap_mode] =
+      Span::CalcBitmapInfo(use_bitmap_for_small, pages_per_span_, object_size_);
   objects_per_span_ = objects_per_span;
-  bitmap_offset_ = bitmap_offset;
+  bitmap_mode_ = bitmap_mode;
   size_reciprocal_ = CalcReciprocal(object_size_);
-  use_all_buckets_for_few_object_spans_ = objects_per_span_ <= 2 * kNumLists;
+  use_all_buckets_for_few_object_spans_ =
+      objects_per_span_ <= 2 * SpanPriority::kNumLists;
 
   TC_ASSERT_LE(absl::bit_width(objects_per_span_), kSpanUtilBucketCapacity);
-  cfl_subbucket_prioritization_ = cfl_subbucket_prioritization;
+  TC_ASSERT(!IsColdSizeClass(size_class) ||
+            cfl_hugepage_occupancy_prioritization ==
+                CflHugepageOccupancyPrioritization::kDisabled);
+  cfl_hugepage_occupancy_prioritization_ =
+      cfl_hugepage_occupancy_prioritization;
 }
 
 template <class Forwarder>
 template <typename T>
 inline Span* CentralFreeList<Forwarder>::ReleaseToSpans(
-    absl::Span<T> batch, Span* span, size_t object_size,
-    uint32_t objects_per_span, int32_t bitmap_offset) {
-  // By default, we prepend (AddFront) to the nonempty_ list. When the
-  // CflSubbucketPrioritization feature is enabled, we append (AddBack).
-  const bool use_prepend =
-      cfl_subbucket_prioritization_ == CflSubbucketPrioritization::kDisabled;
-
+    absl::Span<T> batch, Span* span, uint8_t hugepage_occupancy_tier,
+    size_t object_size, uint32_t objects_per_span,
+    Span::BitmapMode bitmap_mode) {
   const bool was_empty = span->FreelistEmpty(objects_per_span);
   const uint8_t prev_index = span->nonempty_index();
   const uint16_t prev_allocated = span->Allocated();
   const uint8_t prev_bitwidth =
       absl::bit_width(static_cast<unsigned>(prev_allocated));
   if (ABSL_PREDICT_FALSE(
-          !span->FreelistPushBatch(batch, object_size, bitmap_offset))) {
+          !span->FreelistPushBatch(batch, object_size, bitmap_mode))) {
     // Update the histogram as the span is full and will be removed from the
     // nonempty_ list.
     RecordSpanUtil(prev_bitwidth, /*increase=*/false);
@@ -375,13 +550,19 @@ inline Span* CentralFreeList<Forwarder>::ReleaseToSpans(
   }
   // If span allocation changes so that it moved to a different nonempty_ list,
   // we remove it from the previous list and add it to the desired list indexed
-  // by cur_index.
-  const uint8_t cur_index = IndexFor(cur_allocated, cur_bitwidth);
+  // by cur_index.  The span takes the hugepage occupancy tier that InsertRange
+  // looked up.
+  //
+  // Unlike the allocation paths, which prepend, we append here: a span that
+  // just had objects returned to it goes to the back of its list, so it is
+  // deprioritized for allocation and has a chance to drain.
+  const uint8_t cur_index =
+      IndexFor(hugepage_occupancy_tier, cur_allocated, cur_bitwidth);
   if (ABSL_PREDICT_FALSE(was_empty)) {
-    nonempty_.Add(span, cur_index, use_prepend);
+    nonempty_.Add(span, cur_index, /*prepend=*/false);
     span->set_nonempty_index(cur_index);
   } else if (ABSL_PREDICT_FALSE(cur_index != prev_index)) {
-    nonempty_.Move(span, prev_index, cur_index, use_prepend);
+    nonempty_.Move(span, prev_index, cur_index, /*prepend=*/false);
     span->set_nonempty_index(cur_index);
   }
   return nullptr;
@@ -389,61 +570,16 @@ inline Span* CentralFreeList<Forwarder>::ReleaseToSpans(
 
 template <class Forwarder>
 inline auto CentralFreeList<Forwarder>::FirstNonEmptySpan() {
-  // Scan nonempty_ lists in the range [0, kNumLists) and return the span from
-  // a non-empty list if one exists. If all the lists are empty, return
-  // nullptr.
+  // Scan nonempty_ lists in the range [0, SpanPriority::kNumLists) and return
+  // the span from a non-empty list if one exists. If all the lists are empty,
+  // return nullptr.
   return nonempty_.PeekLeast(0);
-}
-
-template <class Forwarder>
-inline uint8_t CentralFreeList<Forwarder>::IndexFor(uint16_t allocated,
-                                                    uint8_t bitwidth) {
-  // We would like to index into the nonempty_ list based on the number of
-  // allocated objects from the span. Given a span with fewer allocated objects
-  // (i.e. when it is more likely to be freed), we would like to map it to a
-  // higher index in the nonempty_ list.
-  //
-  // The number of objects per span is less than or equal to 2 * kNumlists.
-  // We index such spans by just the number of allocated objects.  When the
-  // allocated objects are in the range [1, 8], then we map the spans to buckets
-  // 7, 6, ... 0 respectively.  When the allocated objects are more than
-  // kNumlists, then we map the span to bucket 0.
-  //
-  // Note: This means that we may have empty, low-indexed lists.  Since our
-  // hinted list bitmap fits into a single word (`kNumLists<=64`), we do not
-  // track it to avoid a dependent load.
-  static_assert(kNumLists <= 64,
-                "kNumLists should fit into a single word to avoid the need for "
-                "tracking the first non-empty list on lookups.");
-  ASSUME(allocated > 0);
-  if (use_all_buckets_for_few_object_spans_) {
-    if (allocated <= kNumLists) {
-      return kNumLists - allocated;
-    }
-    return 0;
-  }
-  // Depending on the number of kNumLists and the number of objects per span, we
-  // may have to clamp multiple buckets in index 0. It should be ok to do that
-  // because it is less beneficial to differentiate between spans that have 128
-  // vs 256 allocated objects, compared to those that have 16 vs 32 allocated
-  // objects.
-  //
-  // Consider objects_per_span = 1024 and kNumLists = 8. The following examples
-  // show spans with allocated objects in the range [a, b) indexed to the
-  // nonempty_[idx] list using a notation [a, b) -> idx.
-  // [1, 2) -> 7, [2, 4) -> 6, [4, 8) -> 5, [8, 16) -> 4, [16, 32) -> 3, [32,
-  // 64) -> 2, [64, 128) -> 1, [128, 1024) -> 0.
-  ASSUME(bitwidth > 0);
-  const uint8_t offset = std::min<size_t>(bitwidth, kNumLists);
-  const uint8_t index = kNumLists - offset;
-  ASSUME(index < kNumLists);
-  return index;
 }
 
 template <class Forwarder>
 inline size_t CentralFreeList<Forwarder>::NumSpansInList(int n) {
   ASSUME(n >= 0);
-  ASSUME(n < kNumLists);
+  ASSUME(n < SpanPriority::kNumLists);
   CentralFreeListLockHolder h(lock_);
   return nonempty_.SizeOfList(n);
 }
@@ -470,11 +606,27 @@ inline void CentralFreeList<Forwarder>::InsertRange(absl::Span<void*> batch) {
   const size_t object_size = object_size_;
   const uint32_t size_reciprocal = size_reciprocal_;
   const uint32_t objects_per_span = objects_per_span_;
-  const int32_t bitmap_offset = bitmap_offset_;
+  const Span::BitmapMode bitmap_mode = bitmap_mode_;
   Span::ObjIdx idx[kMaxObjectsToMove];
   Span::ObjectsToIdx(batch, spans, object_size, size_reciprocal, idx,
-                     bitmap_offset);
+                     bitmap_mode);
   int runs = 0;
+
+  // With hugepage occupancy prioritization, look up the occupancy tier of each
+  // span's hugepage outside of our mutex.  Only the first object of each run
+  // on the same span needs one, matching the runs released below.
+  const bool use_hugepage_occupancy_tiers =
+      cfl_hugepage_occupancy_prioritization_ ==
+      CflHugepageOccupancyPrioritization::kEnabled;
+  uint8_t hugepage_occupancy_tiers[kMaxObjectsToMove];
+  if (use_hugepage_occupancy_tiers) {
+    for (int i = 0; i < batch.size(); ++i) {
+      if (i == 0 || spans[i] != spans[i - 1]) {
+        hugepage_occupancy_tiers[i] = SpanPriority::LookupHugepageOccupancyTier(
+            spans[i], pages_per_span_, forwarder_);
+      }
+    }
+  }
 
   // Safe to store free spans into freed up space in span array.
   Span** free_spans = spans;
@@ -493,8 +645,10 @@ inline void CentralFreeList<Forwarder>::InsertRange(absl::Span<void*> batch) {
       const absl::Span<Span::ObjIdx> b{&idx[i], step};
       ++runs;
 
-      Span* span = ReleaseToSpans(b, spans[i], object_size, objects_per_span,
-                                  bitmap_offset);
+      Span* span = ReleaseToSpans(
+          b, spans[i],
+          use_hugepage_occupancy_tiers ? hugepage_occupancy_tiers[i] : 0,
+          object_size, objects_per_span, bitmap_mode);
       if (ABSL_PREDICT_FALSE(span)) {
         free_spans[free_count] = span;
         free_count++;
@@ -553,7 +707,7 @@ inline int CentralFreeList<Forwarder>::RemoveRange(absl::Span<void*> batch) {
     size_t object_size = object_size_;
     size_t num_spans = 0;
     size_t objects_per_span = objects_per_span_;
-    int32_t bitmap_offset = bitmap_offset_;
+    Span::BitmapMode bitmap_mode = bitmap_mode_;
 
     {
       CentralFreeListLockHolder h(lock_);
@@ -578,7 +732,7 @@ inline int CentralFreeList<Forwarder>::RemoveRange(absl::Span<void*> batch) {
         const size_t size = batch.size();
         const int here = span->FreelistPopBatch(
             absl::MakeSpan(batch.data() + result, size - result), object_size,
-            objects_per_span, bitmap_offset);
+            objects_per_span, bitmap_mode);
         ASSUME(here > 0 && "Failed to make progress.  Freelist corrupted?");
         // As the objects are being popped from the span, its utilization might
         // change. So, we remove the stale utilization from the histogram here
@@ -596,10 +750,19 @@ inline int CentralFreeList<Forwarder>::RemoveRange(absl::Span<void*> batch) {
         if (ABSL_PREDICT_FALSE(is_empty)) {
           nonempty_.Remove(span, prev_index);
         } else {
-          // If span allocation changes so that it must be moved to a different
-          // nonempty_ list, we remove it from the previous list and add it to
-          // the desired list indexed by cur_index.
-          const uint8_t cur_index = IndexFor(cur_allocated, cur_bitwidth);
+          // The span keeps the hugepage occupancy tier it is filed under:
+          // InsertRange and Populate refresh it, outside of lock_.  If the
+          // span's index changed, move it to the list indexed by cur_index.
+          uint8_t hugepage_occupancy_tier = 0;
+          if (cfl_hugepage_occupancy_prioritization_ ==
+              CflHugepageOccupancyPrioritization::kEnabled) {
+            hugepage_occupancy_tier =
+                SpanPriority::HugepageOccupancyTierFromIndex(
+                    prev_index, prev_allocated, prev_bitwidth,
+                    use_all_buckets_for_few_object_spans_);
+          }
+          const uint8_t cur_index =
+              IndexFor(hugepage_occupancy_tier, cur_allocated, cur_bitwidth);
           if (ABSL_PREDICT_FALSE(cur_index != prev_index)) {
             nonempty_.Move(span, prev_index, cur_index, /*prepend=*/true);
             span->set_nonempty_index(cur_index);
@@ -645,8 +808,8 @@ inline int CentralFreeList<Forwarder>::Populate(absl::Span<void*> batch) {
     return 0;
   }
 
-  const int result = span->BuildFreelist(object_size_, objects_per_span_, batch,
-                                         bitmap_offset_);
+  const int result =
+      span->BuildFreelist(object_size_, objects_per_span_, batch, bitmap_mode_);
   TC_ASSERT_GT(result, 0);
   // This is a cheaper check than using FreelistEmpty().
   bool span_empty = result == objects_per_span_;
@@ -656,7 +819,14 @@ inline int CentralFreeList<Forwarder>::Populate(absl::Span<void*> batch) {
   const uint8_t bitwidth = absl::bit_width(static_cast<uint32_t>(allocated));
   uint8_t index = 0;
   if (!span_empty) {
-    index = IndexFor(allocated, bitwidth);
+    // May look up the hugepage occupancy; lock_ is not held here.
+    uint8_t hugepage_occupancy_tier = 0;
+    if (cfl_hugepage_occupancy_prioritization_ ==
+        CflHugepageOccupancyPrioritization::kEnabled) {
+      hugepage_occupancy_tier = SpanPriority::LookupHugepageOccupancyTier(
+          span, pages_per_span_, forwarder_);
+    }
+    index = IndexFor(hugepage_occupancy_tier, allocated, bitwidth);
     span->set_nonempty_index(index);
   }
 
@@ -748,16 +918,16 @@ inline void CentralFreeList<Forwarder>::PrintSpanUtilStats(Printer& out) {
   }
   out.printf("\n");
   out.printf("class %3d [ %8zu bytes ] : ", size_class_, object_size_);
-  size_t spans_in_list[kNumLists];
+  size_t spans_in_list[SpanPriority::kNumLists];
   {
     CentralFreeListLockHolder h(lock_);
-    for (size_t i = 0; i < kNumLists; ++i) {
+    for (size_t i = 0; i < SpanPriority::kNumLists; ++i) {
       spans_in_list[i] = nonempty_.SizeOfList(i);
     }
   }
-  for (size_t i = 0; i < kNumLists; ++i) {
+  for (size_t i = 0; i < SpanPriority::kNumLists; ++i) {
     out.printf("%6zu: %zu", i, spans_in_list[i]);
-    if (i < kNumLists - 1) {
+    if (i < SpanPriority::kNumLists - 1) {
       out.printf(",");
     }
   }
@@ -790,14 +960,14 @@ inline void CentralFreeList<Forwarder>::PrintSpanUtilStatsInPbtxt(
     histogram.PrintI64("value", NumSpansWith(i));
   }
 
-  size_t spans_in_list[kNumLists];
+  size_t spans_in_list[SpanPriority::kNumLists];
   {
     CentralFreeListLockHolder h(lock_);
-    for (size_t i = 0; i < kNumLists; ++i) {
+    for (size_t i = 0; i < SpanPriority::kNumLists; ++i) {
       spans_in_list[i] = nonempty_.SizeOfList(i);
     }
   }
-  for (size_t i = 0; i < kNumLists; ++i) {
+  for (size_t i = 0; i < SpanPriority::kNumLists; ++i) {
     PbtxtRegion occupancy =
         region.CreateSubRegion("prioritization_list_occupancy");
     occupancy.PrintI64("list_index", i);

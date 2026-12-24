@@ -212,7 +212,7 @@ class SystemAllocator {
   mutable absl::base_internal::SpinLock spinlock_{
       absl::base_internal::SCHEDULE_KERNEL_ONLY};
 
-  uintptr_t rnd_ ABSL_GUARDED_BY(spinlock_) = 0;
+  ExponentialBiased::State rnd_ ABSL_GUARDED_BY(spinlock_){0};
   absl::once_flag rnd_flag_;
 
   std::array<uintptr_t, kSecurityPartitions> next_sampled_or_cold_addr_
@@ -224,6 +224,7 @@ class SystemAllocator {
 
   std::atomic<int> release_errors_{0};
   std::atomic<MadvisePreference> madvise_{MadvisePreference::kNever};
+  std::atomic<bool> has_custom_region_factory_{false};
   bool unlock_vmas_ = false;
 
   void DiscardMappedRegions() ABSL_EXCLUSIVE_LOCKS_REQUIRED(spinlock_);
@@ -392,6 +393,9 @@ void SystemAllocator<Topology, NormalPartitions>::SetRegionFactory(
   AllocationGuardSpinLockHolder lock_holder(spinlock_);
   DiscardMappedRegions();
   region_factory_ = factory;
+  if (factory != &mmap_factory_.factory) {
+    has_custom_region_factory_.store(true, std::memory_order_relaxed);
+  }
 }
 
 template <typename Topology, size_t NormalPartitions>
@@ -866,9 +870,10 @@ uintptr_t SystemAllocator<Topology, NormalPartitions>::RandomMmapHint(
           TC_BUG("Initial mmap() reservation failed (errno=%v, size=%v)", errno,
                  page_size);
         }
+        const uintptr_t seed_value = reinterpret_cast<uintptr_t>(seed);
         munmap(seed, page_size);
         spinlock_.AssertHeld();
-        rnd_ = reinterpret_cast<uintptr_t>(seed);
+        rnd_ = ExponentialBiased::State{seed_value};
       });
 
 #if !defined(ABSL_HAVE_MEMORY_SANITIZER) && !defined(ABSL_HAVE_THREAD_SANITIZER)
@@ -892,12 +897,21 @@ uintptr_t SystemAllocator<Topology, NormalPartitions>::RandomMmapHint(
   // tag.
   alignment = absl::bit_ceil(std::max(alignment, size));
 
-  uintptr_t addr;
-  do {
-    rnd_ = ExponentialBiased::NextRandom(rnd_);
-    addr = rnd_ & kAddrMask & ~(alignment - 1) & ~kTagMask;
-    addr |= static_cast<uintptr_t>(tag) << kTagShift;
-  } while (addr == 0);
+  auto next_addr = [&](uintptr_t mask) ABSL_EXCLUSIVE_LOCKS_REQUIRED(
+                       spinlock_) GOOGLE_MALLOC_SECTION {
+    uintptr_t a;
+    do {
+      rnd_ = ExponentialBiased::NextRandom(rnd_);
+      const uintptr_t rnd_addr =
+          static_cast<uintptr_t>(ExponentialBiased::GetRandom(rnd_))
+          << (ExponentialBiased::kStateBits - ExponentialBiased::kRandomBits);
+      a = rnd_addr & mask & ~(alignment - 1) & ~kTagMask;
+      a |= static_cast<uintptr_t>(tag) << kTagShift;
+    } while (a == 0);
+    return a;
+  };
+
+  uintptr_t addr = next_addr(kAddrMask);
 
 #if defined(ABSL_HAVE_THREAD_SANITIZER)
 #if defined(__x86_64__)
@@ -930,11 +944,7 @@ uintptr_t SystemAllocator<Topology, NormalPartitions>::RandomMmapHint(
   };
 
   for (int i = 0; i < 10 && !reserved_for_app(addr); ++i) {
-    do {
-      rnd_ = ExponentialBiased::NextRandom(rnd_);
-      addr = rnd_ & kHiAppMask & ~(alignment - 1) & ~kTagMask;
-      addr |= static_cast<uintptr_t>(tag) << kTagShift;
-    } while (addr == 0);
+    addr = next_addr(kHiAppMask);
   }
 #endif
 
@@ -958,7 +968,6 @@ SystemAllocator<Topology, NormalPartitions>::ReleasePages(void* start,
     return ReleaseStatus::kFailure;
   }
 
-  int ret;
   // Note -- ignoring most return codes, because if this fails it
   // doesn't matter...
   // Moreover, MADV_REMOVE *will* fail (with EINVAL) on private memory,
@@ -966,15 +975,23 @@ SystemAllocator<Topology, NormalPartitions>::ReleasePages(void* start,
 #ifdef MADV_REMOVE
   // MADV_REMOVE deletes any backing storage for tmpfs or anonymous shared
   // memory.
-  do {
-    ret = madvise(start, length, MADV_REMOVE);
-  } while (ret == -1 && errno == EAGAIN);
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  if (ABSL_PREDICT_FALSE(
+          has_custom_region_factory_.load(std::memory_order_relaxed)))
+#endif
+  {
+    int ret;
+    do {
+      ret = madvise(start, length, MADV_REMOVE);
+    } while (ret == -1 && errno == EAGAIN);
 
-  if (ret == 0) {
-    return ReleaseStatus::kSuccess;
+    if (ret == 0) {
+      return ReleaseStatus::kSuccess;
+    }
   }
 #endif
 
+  ReleaseStatus status = ReleaseStatus::kFailure;
 #ifdef MADV_FREE
   const bool do_madvfree = [&]() {
     switch (madvise_preference()) {
@@ -990,12 +1007,18 @@ SystemAllocator<Topology, NormalPartitions>::ReleasePages(void* start,
   }();
 
   if (do_madvfree) {
+    int ret;
     do {
       ret = madvise(start, length, MADV_FREE);
     } while (ret == -1 && errno == EAGAIN);
+
+    if (ret == 0) {
+      status = ReleaseStatus::kSuccess;
+    } else if (errno == EINVAL) {
+      status = ReleaseStatus::kRetryAfterMunlock;
+    }
   }
 #endif
-  ReleaseStatus status = ReleaseStatus::kFailure;
 #ifdef MADV_DONTNEED
   const bool do_madvdontneed = [&]() {
     switch (madvise_preference()) {
@@ -1013,18 +1036,18 @@ SystemAllocator<Topology, NormalPartitions>::ReleasePages(void* start,
   // MADV_DONTNEED drops page table info and any anonymous pages.
   if (do_madvdontneed) {
     const int advice = system_allocator_internal::MadvDontNeedAdviceAvailable();
+    int ret;
     do {
       ret = madvise(start, length, advice);
     } while (ret == -1 && errno == EAGAIN);
 
-    if (advice == MADV_DONTNEED) {
-      status = ReleaseStatus::kRetryAfterMunlock;
+    if (ret == 0) {
+      return ReleaseStatus::kSuccess;
     }
+    status = advice == MADV_DONTNEED ? ReleaseStatus::kRetryAfterMunlock
+                                     : ReleaseStatus::kFailure;
   }
 #endif
-  if (ret == 0) {
-    return ReleaseStatus::kSuccess;
-  }
 
   return status;
 }

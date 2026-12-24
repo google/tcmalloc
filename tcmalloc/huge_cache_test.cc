@@ -51,14 +51,21 @@ class HugeCacheTest : public testing::TestWithParam<absl::Duration> {
  private:
   // Allow tests to modify the clock used by the cache.
   static int64_t clock_;
+  static int64_t now_calls_;
 
-  static int64_t FakeClock() { return clock_; }
+  static int64_t FakeClock() {
+    ++now_calls_;
+    return clock_;
+  }
 
   static double GetFakeClockFrequency() {
     return absl::ToDoubleNanoseconds(absl::Seconds(2));
   }
 
-  static void ResetClock() { clock_ = 1234; }
+  static void ResetClock() {
+    clock_ = 1234;
+    now_calls_ = 0;
+  }
 
   // Helper struct whose sole purpose is to call ResetClock() upon construction.
   struct ClockResetter {
@@ -90,6 +97,8 @@ class HugeCacheTest : public testing::TestWithParam<absl::Duration> {
     clock_ += absl::ToDoubleSeconds(d) * GetFakeClockFrequency();
   }
 
+  static int64_t now_calls() { return now_calls_; }
+
   absl::Duration GetCacheTime() { return GetParam(); }
   void Release(HugeRange r) { cache_.Release(r); }
 
@@ -101,6 +110,7 @@ class HugeCacheTest : public testing::TestWithParam<absl::Duration> {
 };
 
 int64_t HugeCacheTest::clock_{1234};
+int64_t HugeCacheTest::now_calls_{0};
 
 TEST_P(HugeCacheTest, Basic) {
   bool from;
@@ -495,73 +505,6 @@ TEST_P(HugeCacheTest, Usage) {
   EXPECT_EQ(NHugePages(0), cache_.usage());
 }
 
-class MinMaxTrackerTest : public testing::Test {
- protected:
-  void Advance(absl::Duration d) {
-    clock_ += absl::ToDoubleSeconds(d) * GetFakeClockFrequency();
-  }
-
-  static int64_t FakeClock() { return clock_; }
-
-  static double GetFakeClockFrequency() {
-    return absl::ToDoubleNanoseconds(absl::Seconds(2));
-  }
-
- private:
-  static int64_t clock_;
-};
-
-int64_t MinMaxTrackerTest::clock_{0};
-
-TEST_F(MinMaxTrackerTest, Works) {
-  const absl::Duration kDuration = absl::Seconds(2);
-  MinMaxTracker<> tracker{
-      Clock{.now = FakeClock, .freq = GetFakeClockFrequency}, kDuration};
-
-  tracker.Report(NHugePages(0));
-  EXPECT_EQ(NHugePages(0), tracker.MaxOverTime(kDuration));
-  EXPECT_EQ(NHugePages(0), tracker.MinOverTime(kDuration));
-
-  tracker.Report(NHugePages(10));
-  EXPECT_EQ(NHugePages(10), tracker.MaxOverTime(kDuration));
-  EXPECT_EQ(NHugePages(0), tracker.MinOverTime(kDuration));
-
-  tracker.Report(NHugePages(5));
-  EXPECT_EQ(NHugePages(10), tracker.MaxOverTime(kDuration));
-  EXPECT_EQ(NHugePages(0), tracker.MinOverTime(kDuration));
-
-  tracker.Report(NHugePages(100));
-  EXPECT_EQ(NHugePages(100), tracker.MaxOverTime(kDuration));
-  EXPECT_EQ(NHugePages(0), tracker.MinOverTime(kDuration));
-
-  // Some tests for advancing time
-  Advance(kDuration / 3);
-  tracker.Report(NHugePages(2));
-  EXPECT_EQ(NHugePages(2), tracker.MaxOverTime(absl::Nanoseconds(1)));
-  EXPECT_EQ(NHugePages(100), tracker.MaxOverTime(kDuration / 2));
-  EXPECT_EQ(NHugePages(100), tracker.MaxOverTime(kDuration));
-  EXPECT_EQ(NHugePages(2), tracker.MinOverTime(absl::Nanoseconds(1)));
-  EXPECT_EQ(NHugePages(0), tracker.MinOverTime(kDuration / 2));
-  EXPECT_EQ(NHugePages(0), tracker.MinOverTime(kDuration));
-
-  Advance(kDuration / 3);
-  tracker.Report(NHugePages(5));
-  EXPECT_EQ(NHugePages(5), tracker.MaxOverTime(absl::Nanoseconds(1)));
-  EXPECT_EQ(NHugePages(5), tracker.MaxOverTime(kDuration / 2));
-  EXPECT_EQ(NHugePages(100), tracker.MaxOverTime(kDuration));
-  EXPECT_EQ(NHugePages(5), tracker.MinOverTime(absl::Nanoseconds(1)));
-  EXPECT_EQ(NHugePages(2), tracker.MinOverTime(kDuration / 2));
-  EXPECT_EQ(NHugePages(0), tracker.MinOverTime(kDuration));
-
-  // This should annihilate everything.
-  Advance(kDuration * 2);
-  tracker.Report(NHugePages(1));
-  EXPECT_EQ(NHugePages(1), tracker.MaxOverTime(absl::Nanoseconds(1)));
-  EXPECT_EQ(NHugePages(1), tracker.MinOverTime(absl::Nanoseconds(1)));
-  EXPECT_EQ(NHugePages(1), tracker.MaxOverTime(kDuration));
-  EXPECT_EQ(NHugePages(1), tracker.MinOverTime(kDuration));
-}
-
 TEST_P(HugeCacheTest, Contains) {
   bool from;
   HugeRange r = cache_.Get(NHugePages(4), &from);
@@ -581,6 +524,39 @@ TEST_P(HugeCacheTest, Contains) {
 
   EXPECT_FALSE(cache_.Contains(r.start() - NHugePages(1)));
   EXPECT_FALSE(cache_.Contains(r.start() + NHugePages(4)));
+}
+
+TEST_P(HugeCacheTest, ClockCalls) {
+  bool from;
+  const int64_t before_miss = now_calls();
+  HugeRange r = cache_.Get(NHugePages(1), &from);
+  ASSERT_TRUE(from);
+  const int64_t miss_calls = now_calls() - before_miss;
+
+  const int64_t before_release = now_calls();
+  Release(r);
+  const int64_t release_calls = now_calls() - before_release;
+
+  const int64_t before_hit = now_calls();
+  r = cache_.Get(NHugePages(1), &from);
+  ASSERT_FALSE(from);
+  const int64_t hit_calls = now_calls() - before_hit;
+
+  const int64_t before_release_unbacked = now_calls();
+  cache_.ReleaseUnbacked(r);
+  const int64_t release_unbacked_calls = now_calls() - before_release_unbacked;
+
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  EXPECT_EQ(miss_calls, 3);
+  EXPECT_EQ(release_calls, 5);
+  EXPECT_EQ(hit_calls, 4);
+  EXPECT_EQ(release_unbacked_calls, 3);
+#else
+  EXPECT_EQ(miss_calls, 1);
+  EXPECT_EQ(release_calls, 3);
+  EXPECT_EQ(hit_calls, 2);
+  EXPECT_EQ(release_unbacked_calls, 1);
+#endif
 }
 
 INSTANTIATE_TEST_SUITE_P(All, HugeCacheTest,

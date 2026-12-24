@@ -17,11 +17,15 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <limits>
 
 #include "absl/base/internal/cycleclock.h"
 #include "absl/time/time.h"
 #include "tcmalloc/internal/config.h"
+#include "tcmalloc/internal/logging.h"
 
 GOOGLE_MALLOC_SECTION_BEGIN
 namespace tcmalloc {
@@ -79,9 +83,7 @@ class Cycles32 {
   [[nodiscard]] absl::Duration AsDuration(Clock::Snapshot snap) const {
     const uint32_t last = val_.load(std::memory_order_relaxed);
     if (last == 0) return absl::InfiniteDuration();
-    const uint32_t now_32 = static_cast<uint32_t>(snap.now >> kShift);
-    // Unsigned 32-bit modular subtraction across wraparound is safe.
-    const uint32_t elapsed_ticks = now_32 - last;
+    const uint32_t elapsed_ticks = Elapsed(snap.now);
     const double elapsed_cycles =
         static_cast<double>(elapsed_ticks) * (1 << kShift);
     return absl::Seconds(elapsed_cycles / snap.freq);
@@ -90,6 +92,26 @@ class Cycles32 {
   // Convenience overload: takes a fresh clock snapshot.
   [[nodiscard]] absl::Duration AsDuration(Clock clock = Clock{}) const {
     return AsDuration(clock.GetSnapshot());
+  }
+
+  // Time elapsed (in ticks) between this snapshot and the current time.
+  // Can be compared with values from AsShiftedCycles() below.
+  // Performs no floating-point operations. Value must be initialized.
+  [[nodiscard]] uint32_t Elapsed(int64_t now) const {
+    const uint32_t last = val_.load(std::memory_order_relaxed);
+    TC_CHECK_NE(last, 0);
+    const uint32_t now_32 = static_cast<uint32_t>(now >> kShift);
+    // Unsigned 32-bit modular subtraction across wraparound is safe.
+    return now_32 - last;
+  }
+
+  // Converts a duration to a value suitable for comparison with Elapsed().
+  static uint32_t AsShiftedCycles(absl::Duration duration, Clock clock) {
+    const double ticks =
+        absl::ToDoubleSeconds(duration) * clock.freq() / (1 << kShift);
+    TC_CHECK_GE(ticks, 0);
+    TC_CHECK_LT(ticks, std::numeric_limits<uint32_t>::max());
+    return std::max<uint32_t>(std::lrint(ticks), 1);
   }
 
   // Returns true if this timestamp occurred after or at the same time as other

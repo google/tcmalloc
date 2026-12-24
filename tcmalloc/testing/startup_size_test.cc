@@ -51,7 +51,6 @@ TEST(StartupSizeTest, Basic) {
   const auto map = MallocExtension::GetProperties();
   ASSERT_NE(map.count("tcmalloc.metadata_bytes"), 0)
       << "couldn't run - no tcmalloc data. Check your malloc configuration.";
-  size_t percpu = Property(map, "tcmalloc.cpu_free");
 #ifdef __powerpc64__
   size_t metadata_limit = 36.5 * MiB;
 #else
@@ -59,7 +58,7 @@ TEST(StartupSizeTest, Basic) {
 #endif
   // Check whether per-cpu is active
   size_t upper_percpu_limit = 0;
-  if (percpu > 0) {
+  if (MallocExtension::PerCpuCachesActive()) {
     // Account for 16KiB per cpu slab
     upper_percpu_limit = tcmalloc_internal::NumCPUs() * 32 * 1024;
   }

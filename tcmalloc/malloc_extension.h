@@ -92,7 +92,7 @@ enum class TokenId : uint8_t {
 };
 
 constexpr hot_cold_t kDefaultMinHotAccessHint =
-    static_cast<tcmalloc::hot_cold_t>(1);
+    static_cast<tcmalloc::hot_cold_t>(2);
 
 }  // namespace tcmalloc
 
@@ -559,6 +559,7 @@ class MallocExtension final {
   // Gets the current maximum cache size per CPU cache.
   [[nodiscard]] static int32_t GetMaxPerCpuCacheSize();
   // Sets the maximum cache size per CPU cache.  This is a per-core limit.
+  // Ignored if capacity PI mode is active.
   static void SetMaxPerCpuCacheSize(int32_t value);
 
   // Gets the current maximum thread cache.
@@ -738,7 +739,7 @@ extern "C" [[nodiscard]] size_t nallocx(size_t size, int flags) noexcept;
 extern "C" void sdallocx(void* absl_nullable ptr, size_t size,
                          int flags) noexcept;
 
-#if defined(__GLIBC__) || defined(__Fuchsia__)
+#if defined(__GLIBC__) || defined(__Fuchsia__) || defined(__LLVM_LIBC__)
 #define TCMALLOC_FREE_SIZED_NOEXCEPT noexcept
 #else
 #define TCMALLOC_FREE_SIZED_NOEXCEPT

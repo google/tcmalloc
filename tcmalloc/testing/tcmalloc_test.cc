@@ -72,6 +72,7 @@
 #include "tcmalloc/alloc_at_least.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/huge_pages.h"
+#include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/declarations.h"
 #include "tcmalloc/internal/is_aligned_to.h"
@@ -94,6 +95,8 @@
 const int kLogMaxMemalign = 18;
 
 extern "C" void* reallocarray(void* ptr, size_t nmemb, size_t size);
+extern "C" void* __alloc_token_0_pvalloc(size_t size) noexcept;
+extern "C" void* __alloc_token_1_pvalloc(size_t size) noexcept;
 
 #if !defined(__GLIBC__)
 extern "C" int malloc_trim(size_t pad);
@@ -188,13 +191,17 @@ TEST(TcmallocTest, Calloc) {
   }
 }
 
+constexpr int kReallocLargeSize = (1 << 20) - (1 << 10);
+static_assert(kReallocLargeSize > tcmalloc_internal::kMaxSize);
+// 9900 is arbitrary, chosen so the tested deltas stay within a single size
+// class across all size-class configurations (avoiding the 9984-byte boundary
+// in 256 KiB page flexible size classes).
+constexpr int kStartSizes[] = {100, 1000, 9900, 100000, kReallocLargeSize};
+constexpr int kDeltas[] = {1,   -2, 4,    -8,      16,
+                           -32, 64, -128, 1 << 10, -(2 << 10)};
+
 TEST(TcmallocTest, Realloc) {
   // Test that realloc doesn't always reallocate and copy memory.
-  constexpr int kLargeSize = (1 << 20) - (1 << 10);
-  ASSERT_GT(kLargeSize, tcmalloc_internal::kMaxSize);
-  constexpr int start_sizes[] = {100, 1000, 10000, 100000, kLargeSize};
-  constexpr int deltas[] = {1,   -2, 4,    -8,      16,
-                            -32, 64, -128, 1 << 10, -(2 << 10)};
 
   // When sampling, we always allocate in units of page-size, which makes
   // reallocs of small sizes do extra work (thus, failing these checks).
@@ -203,8 +210,8 @@ TEST(TcmallocTest, Realloc) {
   // reallocated even with sampling.
   ScopedNeverSample never_sample;
 
-  for (int s = 0; s < sizeof(start_sizes) / sizeof(*start_sizes); ++s) {
-    void* p = malloc(start_sizes[s]);
+  for (int s = 0; s < std::size(kStartSizes); ++s) {
+    void* p = malloc(kStartSizes[s]);
     // We stash a copy of the pointer p so we can reference it later.  We must
     // work with the return value of p.
     //
@@ -217,7 +224,7 @@ TEST(TcmallocTest, Realloc) {
     ASSERT_NE(p, nullptr);
     // The larger the start-size, the larger the non-reallocing delta.
     for (int d = 0; d < (s + 1) * 2; ++d) {
-      p = realloc(p, start_sizes[s] + deltas[d]);
+      p = realloc(p, kStartSizes[s] + kDeltas[d]);
       const intptr_t new_ptr = absl::bit_cast<intptr_t>(p);
       benchmark::DoNotOptimize(p);
 
@@ -228,11 +235,11 @@ TEST(TcmallocTest, Realloc) {
 
       ASSERT_EQ(orig_ptr, new_ptr)
           << ": realloc should not allocate new memory"
-          << " (" << start_sizes[s] << " + " << deltas[d] << ")";
+          << " (" << kStartSizes[s] << " + " << kDeltas[d] << ")";
     }
     // Test again, but this time reallocing smaller first.
     for (int d = 0; d < s * 2; ++d) {
-      p = realloc(p, start_sizes[s] - deltas[d]);
+      p = realloc(p, kStartSizes[s] - kDeltas[d]);
       const intptr_t new_ptr = absl::bit_cast<intptr_t>(p);
       benchmark::DoNotOptimize(p);
 
@@ -243,7 +250,7 @@ TEST(TcmallocTest, Realloc) {
 
       ASSERT_EQ(orig_ptr, new_ptr)
           << ": realloc should not allocate new memory"
-          << " (" << start_sizes[s] << " + " << -deltas[d] << ")";
+          << " (" << kStartSizes[s] << " + " << -kDeltas[d] << ")";
     }
     free(p);
   }
@@ -258,11 +265,8 @@ TEST(TcmallocTest, ReallocArray) {
   // to us here.
   ScopedNeverSample never_sample;
 
-  constexpr int start_sizes[] = {100, 1000, 10000, 100000};
-  constexpr int deltas[] = {1, -2, 4, -8, 16, -32, 64, -128};
-
-  for (int s = 0; s < sizeof(start_sizes) / sizeof(*start_sizes); ++s) {
-    void* p = malloc(start_sizes[s]);
+  for (int s = 0; s < std::size(kStartSizes); ++s) {
+    void* p = malloc(kStartSizes[s]);
     // We stash a copy of the pointer p so we can reference it later.  We must
     // work with the return value of p.
     //
@@ -275,7 +279,7 @@ TEST(TcmallocTest, ReallocArray) {
     ASSERT_NE(p, nullptr);
     // The larger the start-size, the larger the non-reallocing delta.
     for (int d = 0; d < (s + 1) * 2; ++d) {
-      p = reallocarray(p, start_sizes[s] + deltas[d], 1);
+      p = reallocarray(p, kStartSizes[s] + kDeltas[d], 1);
       const intptr_t new_ptr = absl::bit_cast<intptr_t>(p);
       benchmark::DoNotOptimize(p);
 
@@ -286,11 +290,11 @@ TEST(TcmallocTest, ReallocArray) {
 
       ASSERT_EQ(orig_ptr, new_ptr)
           << ": reallocarray should not allocate new memory"
-          << " (" << start_sizes[s] << " + " << deltas[d] << ")";
+          << " (" << kStartSizes[s] << " + " << kDeltas[d] << ")";
     }
     // Test again, but this time reallocing smaller first.
     for (int d = 0; d < s * 2; ++d) {
-      p = reallocarray(p, start_sizes[s] - deltas[d], 1);
+      p = reallocarray(p, kStartSizes[s] - kDeltas[d], 1);
       const intptr_t new_ptr = absl::bit_cast<intptr_t>(p);
       benchmark::DoNotOptimize(p);
 
@@ -301,7 +305,7 @@ TEST(TcmallocTest, ReallocArray) {
 
       ASSERT_EQ(orig_ptr, new_ptr)
           << ": reallocarray should not allocate new memory"
-          << " (" << start_sizes[s] << " + " << -deltas[d] << ")";
+          << " (" << kStartSizes[s] << " + " << -kDeltas[d] << ")";
     }
     free(p);
   }
@@ -397,6 +401,24 @@ TEST(TCMallocTest, EnormousAllocations) {
     ASSERT_EQ(nullptr, p);
     EXPECT_EQ(ENOMEM, errno);
 
+    errno = 0;
+    p = pvalloc(size);
+    EXPECT_EQ(nullptr, p);
+    EXPECT_EQ(ENOMEM, errno);
+    free(p);
+
+    errno = 0;
+    p = __alloc_token_0_pvalloc(size);
+    EXPECT_EQ(nullptr, p);
+    EXPECT_EQ(ENOMEM, errno);
+    free(p);
+
+    errno = 0;
+    p = __alloc_token_1_pvalloc(size);
+    EXPECT_EQ(nullptr, p);
+    EXPECT_EQ(ENOMEM, errno);
+    free(p);
+
     p = ::operator new(size, std::nothrow);
     ASSERT_EQ(nullptr, p);
     p = ::operator new(size, static_cast<std::align_val_t>(16), std::nothrow);
@@ -417,6 +439,18 @@ TEST(TCMallocTest, EnormousAllocations) {
     p = malloc(kMaxSignedSize + i);
     free(p);
     p = malloc(kMaxSignedSize - i);
+    free(p);
+    p = pvalloc(kMaxSignedSize + i);
+    free(p);
+    p = pvalloc(kMaxSignedSize - i);
+    free(p);
+    p = __alloc_token_0_pvalloc(kMaxSignedSize + i);
+    free(p);
+    p = __alloc_token_0_pvalloc(kMaxSignedSize - i);
+    free(p);
+    p = __alloc_token_1_pvalloc(kMaxSignedSize + i);
+    free(p);
+    p = __alloc_token_1_pvalloc(kMaxSignedSize - i);
     free(p);
   }
 
@@ -524,7 +558,7 @@ TEST(TCMallocTest, NothrowSizedDeleteArray) {
   static_assert(sizeof(Foo) == 8, "Unexpected size for Foo");
   // With a non-trivially destructible type, we expect the compiler to insert a
   // size cookie so it can invoke sized delete[].
-  static_assert(!std::is_trivially_destructible<Foo>::value,
+  static_assert(!std::is_trivially_destructible_v<Foo>,
                 "Foo should not be trivially destructable, for sized delete[]");
 
   static constexpr int kNum = 100;
@@ -1040,20 +1074,31 @@ void ExpectSameAddresses(T1 v1, T2 v2) {
 }
 }  // end unnamed namespace
 
+#if ABSL_HAVE_FEATURE(kcfi)
+extern "C" char kDeleteNothrow[] asm("_ZdlPvRKSt9nothrow_t");
+extern "C" char kDeleteArrayNothrow[] asm("_ZdaPvRKSt9nothrow_t");
+#endif
+
 TEST(TCMallocTest, TestAliasedFunctions) {
   if (kSanitizerPresent) {
     GTEST_SKIP() << "Skipping under sanitizers";
   }
   void (*operator_delete)(void*) = &::operator delete;
+  void (*operator_delete_array)(void*) = &::operator delete[];
+#if ABSL_HAVE_FEATURE(kcfi)
+  ExpectSameAddresses(operator_delete, kDeleteNothrow);
+  ExpectSameAddresses(operator_delete, operator_delete_array);
+  ExpectSameAddresses(operator_delete, kDeleteArrayNothrow);
+#else
   void (*operator_delete_nothrow)(void*, const std::nothrow_t&) =
       &::operator delete;
-  void (*operator_delete_array)(void*) = &::operator delete[];
   void (*operator_delete_array_nothrow)(void*, const std::nothrow_t&) =
       &::operator delete[];
 
   ExpectSameAddresses(operator_delete, operator_delete_nothrow);
   ExpectSameAddresses(operator_delete, operator_delete_array);
   ExpectSameAddresses(operator_delete, operator_delete_array_nothrow);
+#endif
 }
 
 // This test is extremely slow on riscv.
@@ -1631,6 +1676,8 @@ TYPED_TEST(HotColdTest, HotColdNewMinHotFlag) {
     GTEST_SKIP() << "Cold allocations not enabled";
   }
   // Test using a non-default threshold.
+  const tcmalloc::hot_cold_t orig_min_hot_access_hint =
+      Parameters::min_hot_access_hint();
   constexpr tcmalloc::hot_cold_t kNonDefaultMinHotAccessHint =
       static_cast<tcmalloc::hot_cold_t>(10);
   Parameters::set_min_hot_access_hint(kNonDefaultMinHotAccessHint);
@@ -1677,8 +1724,8 @@ TYPED_TEST(HotColdTest, HotColdNewMinHotFlag) {
     }
   }
 
-  // Reset parameter to default.
-  Parameters::set_min_hot_access_hint(kDefaultMinHotAccessHint);
+  // Reset parameter to original value.
+  Parameters::set_min_hot_access_hint(orig_min_hot_access_hint);
 }
 
 TYPED_TEST(HotColdTest, SampleHasRuntimeHint) {
@@ -1807,11 +1854,19 @@ TEST(TCMalloc, GetPageAllocationStatus) {
   // allocated.
   const size_t kAllocSize = 128 * 1024;
   void* ptr;
+  void* dense_ptr;
+  void* raw_hp_ptr;
+  const size_t kDenseSize = 64;
+  const size_t kRawHpSize = 4 * 1024 * 1024;
   {
     ScopedNeverSample never;
     ptr = ::operator new(kAllocSize);
+    dense_ptr = ::operator new(kDenseSize);
+    raw_hp_ptr = ::operator new(kRawHpSize);
   }
   ASSERT_NE(ptr, nullptr);
+  ASSERT_NE(dense_ptr, nullptr);
+  ASSERT_NE(raw_hp_ptr, nullptr);
 
   HugePage hp = HugePageContaining(ptr);
 
@@ -1826,6 +1881,7 @@ TEST(TCMalloc, GetPageAllocationStatus) {
     EXPECT_EQ(status, std::nullopt);
   } else {
     ASSERT_TRUE(status.has_value());
+    EXPECT_EQ(status->suballocator, PageSuballocator::kFillerSparse);
 
     const size_t hardware_page_size = GetPageSize();
     const size_t start_page = (reinterpret_cast<uintptr_t>(ptr) -
@@ -1835,8 +1891,26 @@ TEST(TCMalloc, GetPageAllocationStatus) {
 
     // All pages overlapping with ptr must be allocated in the bitmap.
     EXPECT_EQ(status->allocated.CountBits(start_page, num_pages), num_pages);
+
+    HugePage dense_hp = HugePageContaining(dense_ptr);
+    auto dense_status = GetPageAllocationStatus(dense_hp.start_addr());
+    ASSERT_TRUE(dense_status.has_value());
+    EXPECT_EQ(dense_status->suballocator, PageSuballocator::kFillerDense);
+    const size_t dense_page =
+        (reinterpret_cast<uintptr_t>(dense_ptr) -
+         reinterpret_cast<uintptr_t>(dense_hp.start_addr())) /
+        hardware_page_size;
+    EXPECT_TRUE(dense_status->allocated.GetBit(dense_page));
+
+    HugePage raw_hp = HugePageContaining(raw_hp_ptr);
+    auto raw_status = GetPageAllocationStatus(raw_hp.start_addr());
+    ASSERT_TRUE(raw_status.has_value());
+    EXPECT_EQ(raw_status->suballocator, PageSuballocator::kRawHugepages);
+    EXPECT_EQ(raw_status->allocated.CountBits(0, 512), 512);
   }
 
+  ::operator delete(raw_hp_ptr, kRawHpSize);
+  ::operator delete(dense_ptr, kDenseSize);
   ::operator delete(ptr, kAllocSize);
 
   // Random addresses do not crash and unmanaged addresses return std::nullopt.
@@ -1859,6 +1933,118 @@ TEST(TCMallocTest, ReallocOveralignedToSmallSizeClass) {
   EXPECT_EQ(static_cast<unsigned char*>(p)[0], 0xAB);
   EXPECT_EQ(static_cast<unsigned char*>(p)[page_size - 1], 0xAB);
   free_sized(p, page_size);
+}
+
+TEST(TCMallocTest, RoundEnormousAllocsToHugepage) {
+  if (kSanitizerPresent) {
+    GTEST_SKIP() << "Sanitizer replaces TCMalloc.";
+  }
+
+  ScopedGuardedSamplingInterval gs(-1);
+  ScopedRoundEnormousAllocsToHugepage round_enormous_allocs(false);
+
+  constexpr size_t kRegionBytes = HugeRegion::size().in_bytes();
+  constexpr size_t kJustOverRegion = kRegionBytes + 1;
+  constexpr size_t kOnePageOverRegion = kRegionBytes + kPageSize;
+  constexpr size_t kOneHugePageOverRegion = kRegionBytes + kHugePageSize;
+
+  // Disabled: sizes above 1 GiB round only to kPageSize and donate their tail.
+  EXPECT_EQ(nallocx(kRegionBytes, 0), kRegionBytes);
+  EXPECT_EQ(nallocx(kJustOverRegion, 0), kOnePageOverRegion);
+  EXPECT_EQ(nallocx(kOnePageOverRegion, 0), kOnePageOverRegion);
+  EXPECT_EQ(MallocExtension::GetEstimatedAllocatedSize(kJustOverRegion),
+            kOnePageOverRegion);
+
+  {
+    ScopedNeverSample never;
+    void* p = ::operator new(kOnePageOverRegion);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(MallocExtension::GetAllocatedSize(p), kOnePageOverRegion);
+    auto tail_status =
+        GetPageAllocationStatus(static_cast<char*>(p) + kRegionBytes);
+    ASSERT_TRUE(tail_status.has_value());
+    EXPECT_EQ(tail_status->suballocator, PageSuballocator::kFillerDonated);
+
+    // Flipping the parameter on while an unrounded >1 GiB allocation is live
+    // must keep sized delete valid.
+    Parameters::set_round_enormous_allocs_to_hugepage(true);
+    ::operator delete(p, kOnePageOverRegion);
+  }
+
+  // Enabled: 1 GiB itself is unchanged; anything >1 GiB rounds to 2 MiB.
+  Parameters::set_round_enormous_allocs_to_hugepage(true);
+  EXPECT_EQ(nallocx(kRegionBytes, 0), kRegionBytes);
+  EXPECT_EQ(nallocx(kJustOverRegion, 0), kOneHugePageOverRegion);
+  EXPECT_EQ(nallocx(kOnePageOverRegion, 0), kOneHugePageOverRegion);
+  EXPECT_EQ(nallocx(kOneHugePageOverRegion, 0), kOneHugePageOverRegion);
+  EXPECT_EQ(nallocx(kJustOverRegion, MALLOCX_LG_ALIGN(kPageShift)),
+            kOneHugePageOverRegion);
+  EXPECT_EQ(MallocExtension::GetEstimatedAllocatedSize(kJustOverRegion),
+            kOneHugePageOverRegion);
+
+  // Sizes near SIZE_MAX must not wrap to 0 when rounded.
+  constexpr size_t kMaxSizeT = std::numeric_limits<size_t>::max();
+  constexpr size_t kNearMax = kMaxSizeT - kHugePageSize + 1;
+  EXPECT_GE(nallocx(kNearMax, 0), kNearMax);
+  EXPECT_GE(MallocExtension::GetEstimatedAllocatedSize(kNearMax), kNearMax);
+  for (size_t overflow_size : {kMaxSizeT - kPageSize + 2, kMaxSizeT}) {
+    EXPECT_EQ(nallocx(overflow_size, 0), overflow_size);
+    EXPECT_EQ(MallocExtension::GetEstimatedAllocatedSize(overflow_size),
+              overflow_size);
+  }
+  EXPECT_EQ(malloc(kMaxSizeT - 10), nullptr);
+
+  // Unsampled >1 GiB allocation: no donated tail, in-place realloc within the
+  // rounded hugepage, and sized delete remains valid after flipping back off.
+  {
+    ScopedNeverSample never;
+    void* p = malloc(kJustOverRegion);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(MallocExtension::GetAllocatedSize(p), kOneHugePageOverRegion);
+    auto tail_status =
+        GetPageAllocationStatus(static_cast<char*>(p) + kRegionBytes);
+    ASSERT_TRUE(tail_status.has_value());
+    EXPECT_EQ(tail_status->suballocator, PageSuballocator::kRawHugepages);
+
+    // Expanding within the rounded 2 MiB tail must stay in place without copy.
+    void* reallocated = realloc(p, kOnePageOverRegion);
+    EXPECT_EQ(reallocated, p);
+
+    // Overaligned >1 GiB allocations also round to whole hugepages.
+    constexpr std::align_val_t kTwoPages{kPageSize * 2};
+    void* aligned = ::operator new(kOnePageOverRegion, kTwoPages);
+    ASSERT_NE(aligned, nullptr);
+    EXPECT_EQ(MallocExtension::GetAllocatedSize(aligned),
+              kOneHugePageOverRegion);
+    auto aligned_tail =
+        GetPageAllocationStatus(static_cast<char*>(aligned) + kRegionBytes);
+    ASSERT_TRUE(aligned_tail.has_value());
+    EXPECT_EQ(aligned_tail->suballocator, PageSuballocator::kRawHugepages);
+
+    // Flipping off while the rounded allocations are live must not trigger a
+    // mismatched sized delete.
+    Parameters::set_round_enormous_allocs_to_hugepage(false);
+    free_sized(reallocated, kOnePageOverRegion);
+    ::operator delete(aligned, kOnePageOverRegion, kTwoPages);
+  }
+
+  // Sampled >1 GiB allocation (both plain new and size-returning new) across a
+  // mid-lifetime flip from enabled -> disabled.
+  Parameters::set_round_enormous_allocs_to_hugepage(true);
+  {
+    ScopedProfileSamplingInterval always_sample(1);
+    void* p = ::operator new(kJustOverRegion);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(MallocExtension::GetAllocatedSize(p), kOneHugePageOverRegion);
+
+    sized_ptr_t sr = __size_returning_new(kJustOverRegion);
+    ASSERT_NE(sr.p, nullptr);
+    EXPECT_EQ(sr.n, kOneHugePageOverRegion);
+
+    Parameters::set_round_enormous_allocs_to_hugepage(false);
+    ::operator delete(p, kJustOverRegion);
+    ::operator delete(sr.p, sr.n);
+  }
 }
 
 }  // namespace

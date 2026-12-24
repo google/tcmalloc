@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
@@ -140,7 +139,8 @@ class PageTracker : public TList<PageTracker>::Elem {
   //
   // Returns a PageId i and a count of previously unbacked pages in the range
   // [i, i+n) in previously_unbacked.
-  [[nodiscard]] PageAllocation Get(Length n, SpanAllocInfo span_alloc_info)
+  [[nodiscard]] PageAllocation Get(Length n, SpanAllocInfo span_alloc_info,
+                                   PreferBackedPages prefer_backed)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
 
   // REQUIRES: r was the result of a previous call to Get(n)
@@ -193,10 +193,18 @@ class PageTracker : public TList<PageTracker>::Elem {
   // These statistics help us measure the fragmentation of a hugepage and
   // the desirability of allocating from this hugepage.
   [[nodiscard]] Length longest_free_range() const {
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+    if (ABSL_PREDICT_FALSE(has_dense_spans_)) {
+      return Length(tracker_.ComputeLongestFree());
+    }
+#endif
     return Length(tracker_.longest_free());
   }
   [[nodiscard]] size_t nallocs() const { return tracker_.allocs(); }
   [[nodiscard]] size_t nobjects() const { return num_objects_; }
+  // Exact when called with pageheap_lock held.  Also callable without the
+  // lock, in which case the result may be stale; CentralFreeList uses it that
+  // way as a hint to prioritize spans.
   [[nodiscard]] Length used_pages() const { return Length(tracker_.used()); }
   [[nodiscard]] Length released_pages() const {
     return Length(released_count_);
@@ -205,8 +213,15 @@ class PageTracker : public TList<PageTracker>::Elem {
   [[nodiscard]] double last_page_allocation_time() const {
     return last_page_allocation_time_;
   }
+  [[nodiscard]] double LastAllocationTime() const {
+    return std::max(alloctime_, last_page_allocation_time_);
+  }
   [[nodiscard]] bool fully_freed() const {
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
     return longest_free_range() == kPagesPerHugePage;
+#else
+    return empty();
+#endif
   }
   [[nodiscard]] Length free_pages() const;
   [[nodiscard]] bool empty() const;
@@ -296,14 +311,35 @@ class PageTracker : public TList<PageTracker>::Elem {
     hugepage_residency_state_ = state;
   }
 
-  [[nodiscard]] HugePageResidencyState GetHugePageResidencyState() const {
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  [[nodiscard]] HugePageResidencyState GetHugePageResidencyState() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
     return hugepage_residency_state_;
   }
+#else
+  [[nodiscard]] const HugePageResidencyState& GetHugePageResidencyState() const
+      ABSL_ATTRIBUTE_LIFETIME_BOUND
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
+    return hugepage_residency_state_;
+  }
+#endif
   // Called by a treatment pass when it selects this tracker under
   // pageheap_lock; ReleaseFree sets the flag again if it releases pages from
   // the hugepage before the pass restores its findings.
   void ClearReleasedSinceSelected() {
     hugepage_residency_state_.released_since_selected = false;
+  }
+
+  // Called by a treatment pass when it pins or unpins this tracker under
+  // pageheap_lock; Put sets this flag if any pages are freed while the tracker
+  // is pinned so unbacked subrelease skips the tracker when its residency
+  // snapshot may be stale.
+  void ClearFreedSinceSelected() ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
+    freed_since_selected_ = false;
+  }
+  [[nodiscard]] bool freed_since_selected() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
+    return freed_since_selected_;
   }
 
   void SetBeingCollapsed(bool value) {
@@ -340,6 +376,12 @@ class PageTracker : public TList<PageTracker>::Elem {
   [[nodiscard]] bool DontFreeTracker() const {
     return dont_free_tracker_mask_ != 0 || release_pins_ != 0;
   }
+  // Whether treatment `type` in particular holds a pin.  Release pins are a
+  // separate count (PinnedForRelease), so this must not decide whether to
+  // free a tracker; DontFreeTracker() covers both.
+  [[nodiscard]] bool PinnedByTreatment(HugePageTreatmentType type) const {
+    return (dont_free_tracker_mask_ & static_cast<uint8_t>(type)) != 0;
+  }
   // Pins held by HugePageFiller::ReleasePages on each candidate it keeps a
   // pointer to while pageheap_lock is dropped.  Unlike the treatment pins
   // above, concurrent ReleasePages calls may select the same candidate, so
@@ -363,7 +405,8 @@ class PageTracker : public TList<PageTracker>::Elem {
   void SetTagState(const TagState& state) { tagged_state_ = state; }
 
   void SetAnonVmaName(MemoryTagFunction& set_anon_vma_name,
-                      std::optional<absl::string_view> name);
+                      std::optional<absl::string_view> name)
+      ABSL_LOCKS_EXCLUDED(pageheap_lock);
 
   struct HardwarePageResidencyInfo {
     HardwareLength n_free_swapped;
@@ -380,14 +423,6 @@ class PageTracker : public TList<PageTracker>::Elem {
 
  private:
   friend class PageTrackerTestPeer;
-
-  // Whether treatment `type` in particular holds a pin.  Release pins are a
-  // separate count (PinnedForRelease), so this must not decide whether to
-  // free a tracker; DontFreeTracker() covers both.  Exposed to tests only,
-  // through PageTrackerTestPeer.
-  [[nodiscard]] bool PinnedByTreatment(HugePageTreatmentType type) const {
-    return (dont_free_tracker_mask_ & static_cast<uint8_t>(type)) != 0;
-  }
 
   HugePage location_;
 
@@ -453,6 +488,12 @@ class PageTracker : public TList<PageTracker>::Elem {
 
   HugePageResidencyState hugepage_residency_state_;
 
+  // Set when pages are freed via Put while HugePageTreatmentType::kCollapse
+  // holds a pin on this tracker. Any free page that was faulted in after a
+  // treatment pass read /proc/self/pagemap and then returned to this tracker
+  // before Restore() must have passed through Put during this window.
+  bool freed_since_selected_ = false;
+
   [[nodiscard]] bool ReleasePages(Range r, MemoryModifyFunction& unback) {
     bool success = unback(r).success;
     if (ABSL_PREDICT_TRUE(success)) {
@@ -463,8 +504,59 @@ class PageTracker : public TList<PageTracker>::Elem {
 };
 
 inline typename PageTracker::PageAllocation PageTracker::Get(
-    Length n, SpanAllocInfo span_alloc_info) {
-  Length index = Length(tracker_.FindAndMark(n.raw_num()));
+    Length n, SpanAllocInfo span_alloc_info, PreferBackedPages prefer_backed) {
+  Length index;
+  bool found_backed = false;
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  if (has_dense_spans_) {
+    // Dense hugepages only serve 1-page spans and are indexed by nallocs()
+    // rather than longest_free_range(), so avoid scanning the full bitmap.
+    TC_ASSERT_EQ(n, Length(1));
+    if (ABSL_PREDICT_FALSE(prefer_backed == PreferBackedPages::kEnabled &&
+                           released_count_ > 0)) {
+      const size_t pos =
+          (allocated_pages_bitmap() | released_by_page_).FindClear(0);
+      if (pos < kPagesPerHugePage.raw_num()) {
+        tracker_.Mark<LongestFreeMode::kLazy>(pos, /*n=*/1);
+        index = Length(pos);
+        found_backed = true;
+      } else {
+        index = Length(tracker_.FindAndMark<LongestFreeMode::kLazy>(/*n=*/1));
+      }
+    } else {
+      index = Length(tracker_.FindAndMark<LongestFreeMode::kLazy>(/*n=*/1));
+    }
+  } else if (ABSL_PREDICT_FALSE(prefer_backed == PreferBackedPages::kEnabled &&
+                                released_count_ > 0)) {
+#else
+  if (ABSL_PREDICT_FALSE(prefer_backed == PreferBackedPages::kEnabled &&
+                         released_count_ > 0)) {
+#endif
+    PageBitmap allocated_or_released =
+        allocated_pages_bitmap() | released_by_page_;
+    size_t best_pos = 0;
+    size_t best_len = std::numeric_limits<size_t>::max();
+    size_t idx = 0;
+    size_t pos;
+    size_t len;
+    while (allocated_or_released.NextFreeRange(idx, &pos, &len)) {
+      if (len >= n.raw_num() && len < best_len) {
+        best_pos = pos;
+        best_len = len;
+      }
+      idx = pos + len;
+    }
+    if (best_len != std::numeric_limits<size_t>::max()) {
+      tracker_.Mark<LongestFreeMode::kEager>(best_pos, n.raw_num());
+      index = Length(best_pos);
+      found_backed = true;
+    } else {
+      index =
+          Length(tracker_.FindAndMark<LongestFreeMode::kEager>(n.raw_num()));
+    }
+  } else {
+    index = Length(tracker_.FindAndMark<LongestFreeMode::kEager>(n.raw_num()));
+  }
   num_objects_ += span_alloc_info.objects_per_span;
 
   TC_ASSERT_EQ(released_by_page_.CountBits(), released_count_);
@@ -476,11 +568,16 @@ inline typename PageTracker::PageAllocation PageTracker::Get(
   //
   // This is a performance optimization, not a logical requirement.
   if (ABSL_PREDICT_FALSE(released_count_ > 0)) {
-    unbacked =
-        Length(released_by_page_.CountBits(index.raw_num(), n.raw_num()));
-    released_by_page_.ClearRange(index.raw_num(), n.raw_num());
-    TC_ASSERT_GE(Length(released_count_), unbacked);
-    released_count_ -= unbacked.raw_num();
+    if (found_backed) {
+      TC_ASSERT_EQ(released_by_page_.CountBits(index.raw_num(), n.raw_num()),
+                   0);
+    } else {
+      unbacked =
+          Length(released_by_page_.CountBits(index.raw_num(), n.raw_num()));
+      released_by_page_.ClearRange(index.raw_num(), n.raw_num());
+      TC_ASSERT_GE(Length(released_count_), unbacked);
+      released_count_ -= unbacked.raw_num();
+    }
   }
 
   TC_ASSERT_EQ(released_by_page_.CountBits(), released_count_);
@@ -524,7 +621,19 @@ inline PageTracker::HardwarePageResidencyInfo PageTracker::CountInfoInHugePage(
 
 inline void PageTracker::Put(Range r, SpanAllocInfo span_alloc_info) {
   Length index = r.p - location_.first_page();
-  tracker_.Unmark(index.raw_num(), r.n.raw_num());
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  if (has_dense_spans_) {
+    TC_ASSERT_EQ(r.n, Length(1));
+    tracker_.Unmark<LongestFreeMode::kLazy>(index.raw_num(), /*n=*/1);
+  } else {
+    tracker_.Unmark<LongestFreeMode::kEager>(index.raw_num(), r.n.raw_num());
+  }
+#else
+  tracker_.Unmark<LongestFreeMode::kEager>(index.raw_num(), r.n.raw_num());
+#endif
+  if (ABSL_PREDICT_FALSE(PinnedByTreatment(HugePageTreatmentType::kCollapse))) {
+    freed_since_selected_ = true;
+  }
   TC_ASSERT_GE(num_objects_, span_alloc_info.objects_per_span);
   num_objects_ -= span_alloc_info.objects_per_span;
 }
@@ -584,15 +693,17 @@ inline Length PageTracker::ReleaseFree(MemoryModifyFunction& unback) {
 }
 
 inline Length PageTracker::MarkSubreleased(const PageBitmap& unbacked) {
+  // The residency bitmap was captured outside pageheap_lock. Skip this tracker
+  // if any page was freed via Put() since it was selected for treatment, as a
+  // page may have been allocated and faulted in after /proc/self/pagemap was
+  // read.
+  if (ABSL_PREDICT_FALSE(freed_since_selected_)) {
+    return Length(0);
+  }
+
   // tracker_'s bits are set for allocated pages and clear for free pages.
   const PageBitmap& used = tracker_.bits();
 
-  // TODO(b/525422238): The residency bitmap was captured outside of the
-  // lock. So, in a rare case, it's possible that the page was allocated,
-  // backed and then freed. So, the free page here is actually backed.
-  // While we currently ignore this case (resulting in underestimating
-  // RSS), we can potentially fix this by re-investigating the bitmaps
-  // and marking the pages back to backed to eventually fix this.
   auto to_release = (~used) & (~released_by_page_) & unbacked;
   released_by_page_ = released_by_page_ | to_release;
 

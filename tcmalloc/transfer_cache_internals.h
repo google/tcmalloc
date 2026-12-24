@@ -33,6 +33,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/types/span.h"
 #include "tcmalloc/arena.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/internal/allocation_guard.h"
 #include "tcmalloc/internal/atomic_stats_counter.h"
@@ -83,7 +84,7 @@ class MissCounts {
 // sizemap.num_objects_to_move(size_class) back and forth between
 // thread caches and the central cache for a given size class.
 template <typename CentralFreeList, typename ForwarderT>
-class TransferCache {
+class ABSL_CACHELINE_ALIGNED TransferCache {
  public:
   using Forwarder = ForwarderT;
   using FreeList = CentralFreeList;
@@ -103,7 +104,15 @@ class TransferCache {
         slots_(nullptr),
         forwarder_(),
         max_capacity_(capacity.max_capacity) {
-    freelist().Init(size_class, Parameters::cfl_subbucket_prioritization());
+    // Cold size classes are backed by MADV_NOHUGEPAGE (4 KiB) pages, where
+    // returning any span already allows subrelease without draining a 2 MiB
+    // hugepage, so keep pure span-utilization prioritization.
+    const auto prioritization =
+        IsColdSizeClass(size_class)
+            ? central_freelist_internal::CflHugepageOccupancyPrioritization::
+                  kDisabled
+            : Parameters::cfl_hugepage_occupancy_prioritization();
+    freelist().Init(size_class, prioritization);
     slots_ = max_capacity_ != 0
                  ? reinterpret_cast<void**>(forwarder_.Alloc(
                        ArenaAlloc::kTransferCache,
@@ -255,12 +264,16 @@ class TransferCache {
       memcpy(buf, entry, sizeof(void*) * num_to_move);
       info.used -= num_to_move;
       to_return -= num_to_move;
-      low_water_mark_ = info.used;
+      low_water_mark_ = std::min(low_water_mark_, static_cast<int>(info.used));
       SetSlotInfo(info);
       lock_.unlock();
 
       freelist().InsertRange({buf, num_to_move});
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+      if (to_return == 0) return;
+#endif
       if (!lock_.try_lock()) return;
+      to_return = std::min(to_return, low_water_mark_);
     }
     lock_.unlock();
   }
@@ -443,7 +456,7 @@ class TransferCache {
   // CentralFreeList carries its own lock at offset 0, so start it on a fresh
   // cacheline to keep it from false sharing with lock_ or the miss counters.
   alignas(ABSL_CACHELINE_SIZE) FreeList freelist_do_not_access_directly_;
-} ABSL_CACHELINE_ALIGNED;
+};
 
 template <typename Manager>
 void ResizeCaches(Manager& manager, int start_size_class) {

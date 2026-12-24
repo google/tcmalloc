@@ -22,6 +22,19 @@
 #define CFI(...)
 #endif
 
+// Include <cet.h> on ELF x86 builds with Intel CET enabled so that this
+// translation unit emits the matching NT_GNU_PROPERTY_TYPE_0 note (IBT and/or
+// SHSTK) and defines _CET_ENDBR for percpu_rseq_x86_64.S. Keep this outside
+// TCMALLOC_PERCPU_RSEQ_SUPPORTED_PLATFORM so non-RSEQ ELF x86 builds still
+// preserve CET property notes at link time.
+#if defined(__ELF__) && (defined(__x86_64__) || defined(__i386__)) && \
+    defined(__CET__)
+#include <cet.h>
+#endif
+#ifndef _CET_ENDBR
+#define _CET_ENDBR
+#endif
+
 #if TCMALLOC_PERCPU_RSEQ_SUPPORTED_PLATFORM
 #if defined(__x86_64__)
 #include "tcmalloc/internal/percpu_rseq_x86_64.S"

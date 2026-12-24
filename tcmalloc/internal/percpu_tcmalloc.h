@@ -57,14 +57,13 @@
 #define TCMALLOC_INTERNAL_PERCPU_USE_TLS_WORKAROUND 0
 #endif
 
+#ifndef TCMALLOC_INTERNAL_WRITE_PREFETCH
+#define TCMALLOC_INTERNAL_WRITE_PREFETCH 1
+#endif
+
 GOOGLE_MALLOC_SECTION_BEGIN
 namespace tcmalloc {
 namespace tcmalloc_internal {
-
-struct PerSizeClassMaxCapacity {
-  size_t size_class;
-  size_t max_capacity;
-};
 
 struct PerCPUMetadataState {
   size_t virtual_size;
@@ -152,45 +151,26 @@ class TcmallocSlab {
   // other than Push/Pop/PushBatch/PopBatch are invalid.
   void InitCpu(int cpu, absl::FunctionRef<size_t(size_t)> capacity);
 
-  // Update maximum capacities allocated to each size class.
-  // Build and initialize <new_slabs> so as to use new maximum capacities
-  // provided by <capacity> callback for the <size_class>.
-  // <capacity> should return the new maximum capacity for the given size
-  // class, regardless of whether <update_capacity> has been called or not.
-  // <update_capacity> updates capacities for the <size_class> with the new
-  // <cap> once the slabs are initialized.
-  // <populated> returns whether the given cpu's slab is populated. The
-  // return value should remain constant for the duration of the call.
-  // <new_max_capacity> provides an array of new maximum capacities to be
-  // updated for size classes.
-  // <classes_to_resize> provides the number of size classes for which the
-  // capacity needs to be updated.
-  // <drain_handler> callback drains the old slab.
-  [[nodiscard]] ResizeSlabsInfo UpdateMaxCapacities(
-      void* new_slabs, absl::FunctionRef<size_t(size_t)> capacity,
-      absl::FunctionRef<void(int, uint16_t)> update_capacity,
-      absl::FunctionRef<bool(size_t)> populated, DrainHandler drain_handler,
-      PerSizeClassMaxCapacity* new_max_capacity, int classes_to_resize);
-
-  // Grows or shrinks the size of the slabs to use the <new_shift> value. First
-  // we initialize <new_slabs>, then lock all headers on the old slabs,
-  // atomically update to use the new slabs, and teardown the old slabs. Returns
-  // a pointer to old slabs to be madvised away along with the size of the old
-  // slabs and the number of bytes that were reused.
+  // Creates new slabs, either to grow/shrink them, change max capacities,
+  // or both. Returns a pointer to old slabs to be madvised away along with
+  // the size of the old slabs and the number of bytes that were reused.
+  // The old data and capacities are moved to the new slab, to the extent
+  // allowed by the new max capacities.
   //
-  // <alloc> is memory allocation callback (e.g. malloc).
-  // <capacity> callback returns max capacity for size class <cl>.
+  // <max_capacity> should return the new maximum capacity for the given size
+  //   class, regardless of whether <commit_new_capacities> has been called
+  //   or not.
   // <commit_new_capacities> callback is called with the CPUs stopped,
   //   allowing the caller to persist the new max capacities without
-  //   other CPUs interfering. (<capacity> must return the right value
-  //   even if commit_new_capacities() has not been called yet.)
-  // <populated> returns whether the corresponding cpu has been populated.
+  //   other CPUs interfering.
+  // <populated> returns whether the corresponding CPU has been populated.
+  // <drain_handler> callback drains the old slab.
   //
   // Caller must ensure that there are no concurrent calls to InitCpu,
   // ShrinkOtherCache, or Drain.
-  [[nodiscard]] ResizeSlabsInfo ResizeSlabs(
+  [[nodiscard]] ResizeSlabsInfo CreateNewSlabs(
       Shift new_shift, void* new_slabs,
-      absl::FunctionRef<size_t(size_t)> capacity,
+      absl::FunctionRef<size_t(size_t)> max_capacity,
       absl::FunctionRef<void()> commit_new_capacities,
       absl::FunctionRef<bool(size_t)> populated, DrainHandler drain_handler);
 
@@ -221,7 +201,8 @@ class TcmallocSlab {
 
   // Remove an item (LIFO) from the current CPU's slab. If the slab is empty,
   // invokes <underflow_handler> and returns its result.
-  [[nodiscard]] void* Pop(size_t size_class);
+  // `size` is the requested allocation size, used only as a prefetch hint.
+  [[nodiscard]] void* Pop(size_t size_class, size_t size);
 
   // Add up to <len> items to the current cpu slab from the array located at
   // <batch>. Returns the number of items that were added (possibly 0). All
@@ -330,7 +311,7 @@ class TcmallocSlab {
       absl::FunctionRef<size_t(size_t)> capacity);
 
   // Gets the current shift of the slabs. Intended for use by the thread that
-  // calls ResizeSlabs().
+  // calls CreateNewSlabs().
   [[nodiscard]] uint8_t GetShift() const {
     return ToUint8(GetSlabsAndShift(std::memory_order_relaxed).second);
   }
@@ -422,6 +403,15 @@ class TcmallocSlab {
       }
       return (current - begin) + remaining_capacity;
     }
+
+    // Number of elements currently in this freelist.
+    [[nodiscard]] uint16_t length(uint16_t begin) const {
+      if (current < begin) {
+        // Uninitialized; special case.
+        return 0;
+      }
+      return current - begin;
+    }
   };
 
   using AtomicHeader = std::atomic<int32_t>;
@@ -454,8 +444,13 @@ class TcmallocSlab {
   void DrainOldSlabs(void* slabs, Shift shift, int cpu,
                      const std::array<uint16_t, NumClasses>& old_begins,
                      DrainHandler drain_handler);
+  void TransferFreelistsToNewSlabs(
+      void* old_slabs, void* new_slabs,
+      const std::array<uint16_t, NumClasses>& old_begins, Shift old_shift,
+      Shift new_shift, absl::FunctionRef<size_t(size_t)> max_capacity,
+      absl::FunctionRef<bool(size_t)> populated);
 
-  // Implementation of InitCpu() allowing for reuse in ResizeSlabs().
+  // Implementation of InitCpu() allowing for reuse in CreateNewSlabs().
   void InitCpuImpl(void* slabs, Shift shift, int cpu,
                    absl::FunctionRef<size_t(size_t)> capacity);
 
@@ -519,6 +514,10 @@ inline size_t TcmallocSlab<NumClasses>::Capacity(int cpu,
 
 #if defined(__x86_64__)
 #define TCMALLOC_RSEQ_RELOC_TYPE "R_X86_64_NONE"
+// Encode the 4-byte rseq signature as the displacement of a 7-byte
+// `nopl disp32(%rip)` so linear disassembly stays synchronized across
+// trampolines in `.text.unlikely`.
+#define TCMALLOC_RSEQ_SIGN_ABORT ".byte 0x0f, 0x1f, 0x05\n"
 #define TCMALLOC_RSEQ_JUMP "jmp"
 
 #if TCMALLOC_INTERNAL_PERCPU_USE_TLS_WORKAROUND
@@ -565,14 +564,15 @@ inline size_t TcmallocSlab<NumClasses>::Capacity(int cpu,
 #endif
 #define TCMALLOC_RSEQ_CLOBBER "x16", "x17"
 #define TCMALLOC_RSEQ_RELOC_TYPE "R_AARCH64_NONE"
+#define TCMALLOC_RSEQ_SIGN_ABORT ""
 #define TCMALLOC_RSEQ_JUMP "b"
-#define TCMALLOC_RSEQ_SET_CS(name)                     \
-  TCMALLOC_RSEQ_TRAMPLINE_SMASH                        \
-  "adrp %[scratch], __rseq_cs_" #name                  \
-  "_%=\n"                                              \
-  "add %[scratch], %[scratch], :lo12:__rseq_cs_" #name \
-  "_%=\n"                                              \
+// clang-format off
+#define TCMALLOC_RSEQ_SET_CS(name)                                   \
+  TCMALLOC_RSEQ_TRAMPLINE_SMASH                                      \
+  "adrp %[scratch], :got:__rseq_cs_" #name "_%=\n"                   \
+  "ldr %[scratch], [%[scratch], :got_lo12:__rseq_cs_" #name "_%=]\n" \
   "str %[scratch], %[rseq_cs_addr]\n"
+// clang-format on
 #endif  // defined(__aarch64__)
 
 #if !defined(__clang_major__) || __clang_major__ >= 9
@@ -619,6 +619,7 @@ inline size_t TcmallocSlab<NumClasses>::Capacity(int cpu,
                                               annotate valid abort IPs (since \
                                               rseq_cs could live in a         \
                                               user-writable segment). */      \
+      TCMALLOC_RSEQ_SIGN_ABORT                                                \
   ".long %c[rseq_sig]\n"                                                      \
   ".local " #name                                                             \
   "_trampoline_PREEMPTION_OR_SIGNAL_BASED_PROFILER_ACTIVE_%=\n"               \
@@ -840,7 +841,7 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE bool TcmallocSlab<NumClasses>::Push(
 // It is in a distinct, always-lined method to make its cost more transparent
 // when profiling with debug information.
 inline ABSL_ATTRIBUTE_ALWAYS_INLINE void PrefetchNextObject(
-    void* prefetch_target) {
+    void* prefetch_target, [[maybe_unused]] size_t size) {
   // A note about prefetcht0 in Pop:  While this prefetch may appear costly,
   // trace analysis shows the target is frequently used (b/70294962). Stalling
   // on a TLB miss at the prefetch site (which has no deps) and prefetching the
@@ -850,15 +851,32 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void PrefetchNextObject(
   // See "Beyond malloc efficiency to fleet efficiency"
   // (https://research.google/pubs/pub50370/), section 6.4 for additional
   // details.
-  //
+#if TCMALLOC_INTERNAL_WRITE_PREFETCH
+  // Prefetch the first two cache lines of the next object with write intent,
+  // capped by `size` without branches (compiles to CMOV/CSEL): for objects <= 1
+  // cache line this stays on the same line (or covers a straddled boundary),
+  // while larger objects prefetch the second cache line.
+  // Do the arithmetic in uintptr_t (with left-associative `(p + min) - 1`) to
+  // avoid C++ pointer-arithmetic UB when `size == 0`; prefetching `p - 1` for
+  // rare zero-sized allocations is intentional to avoid adding instructions to
+  // the hot path. Callers pass small sizes (<= kMaxSize), which fit in
+  // uint32_t without truncation.
+  const uintptr_t p = reinterpret_cast<uintptr_t>(prefetch_target);
+  PrefetchWT0(prefetch_target);
+  PrefetchWT0(reinterpret_cast<const void*>(
+      p +
+      std::min<uint32_t>(static_cast<uint32_t>(size), ABSL_CACHELINE_SIZE + 1) -
+      1));
+#else
   // TODO(b/214608320): Evaluate prefetch for write.
   __builtin_prefetch(prefetch_target, 0, 3);
+#endif
 }
 
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ && defined(__x86_64__)
 template <size_t NumClasses>
 inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
-    size_t size_class) {
+    size_t size_class, size_t size) {
   TC_ASSERT_NE(size_class, 0);
   void* next;
   void* result;
@@ -895,7 +913,7 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
   // The next pop will be from current-2, but because we prefetch the previous
   // element we've already just read that, so prefetch current-3.
   PrefetchSlabMemory(tcmalloc_slabs_addr + (current - 3) * sizeof(void*));
-  PrefetchNextObject(next);
+  PrefetchNextObject(next, size);
   return AssumeNotNull(result);
 underflow_path:
   return nullptr;
@@ -905,7 +923,7 @@ underflow_path:
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ && defined(__aarch64__)
 template <size_t NumClasses>
 inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
-    size_t size_class) {
+    size_t size_class, size_t size) {
   TC_ASSERT_NE(size_class, 0);
   void* result;
   void* region_start;
@@ -953,7 +971,7 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
   // The next pop will be from current-2, but because we prefetch the previous
   // element we've already just read that, so prefetch current-3.
   PrefetchSlabMemory(current_plus_slabs_addr - 3 * sizeof(void*));
-  PrefetchNextObject(prefetch);
+  PrefetchNextObject(prefetch, size);
   return AssumeNotNull(result);
 underflow_path:
   return nullptr;
@@ -963,7 +981,7 @@ underflow_path:
 #if !TCMALLOC_INTERNAL_PERCPU_USE_RSEQ
 template <size_t NumClasses>
 inline ABSL_ATTRIBUTE_ALWAYS_INLINE void* TcmallocSlab<NumClasses>::Pop(
-    size_t size_class) {
+    [[maybe_unused]] size_t size_class, [[maybe_unused]] size_t size) {
   return nullptr;
 }
 #endif
@@ -982,10 +1000,17 @@ inline size_t TcmallocSlab<NumClasses>::Grow(
     return 0;
   }
   uint16_t n = std::min<uint16_t>(len, have);
+  // 0xffff is a reserved index, so the capacity must stop short of it.  Grow()
+  // runs without the resize lock: on a 2^19-byte slab whose legal layouts end
+  // at slot 0xfffe, pairing a header from one layout with <begin> or
+  // <max_capacity> from a concurrent resize can reach 0xffff before
+  // StoreCurrentCpu() rejects the store.  Decline rather than assert.
+  if (ABSL_PREDICT_FALSE(static_cast<int>(hdr.current) +
+                             hdr.remaining_capacity + n >=
+                         Header::kReservedIndexValue)) {
+    return 0;
+  }
   hdr.remaining_capacity += n;
-  // 0xffff is an invalid value, so we must not be able to grow to or past that.
-  TC_ASSERT_LT(static_cast<int>(hdr.current) + hdr.remaining_capacity,
-               Header::kReservedIndexValue);
   return StoreCurrentCpu(hdrp, hdr) ? n : 0;
 }
 
@@ -1230,11 +1255,11 @@ std::pair<int, bool> TcmallocSlab<NumClasses>::CacheCpuSlabSlow() {
     if (!StoreCurrentCpu(&tcmalloc_slabs, new_val)) {
       continue;
     }
-    // If ResizeSlabs is concurrently modifying slabs_and_shift_, we may
+    // If CreateNewSlabs is concurrently modifying slabs_and_shift_, we may
     // cache the offset with the shift that won't match slabs pointer used
     // by Push/Pop operations later. To avoid this, we check
     // state_[vcpu].stopped after the calculation. Coupled with setting of
-    // stopped_ and a Fence in ResizeSlabs, this prevents possibility of
+    // stopped_ and a Fence in CreateNewSlabs, this prevents possibility of
     // mismatching shift/slabs.
     CompilerBarrier();
     if (state_[vcpu].stopped.load(std::memory_order_acquire)) {
@@ -1244,7 +1269,7 @@ std::pair<int, bool> TcmallocSlab<NumClasses>::CacheCpuSlabSlow() {
     // Ensure that we've cached the current slabs pointer.
     // Without this check the following bad interleaving is possible.
     //
-    // Thread 1: Executes ResizeSlabs, stops all CPUs and executes Fence.
+    // Thread 1: Executes CreateNewSlabs, stops all CPUs and executes Fence.
     //
     // Thread 2: Executes CacheCpuSlabSlow, reads old slabs and caches
     //           the pointer.
@@ -1332,67 +1357,78 @@ void TcmallocSlab<NumClasses>::DrainOldSlabs(
   }
 }
 
+// Note that since we are always moving and never copying or dropping,
+// none of these will change the amount of RAM that we are using,
+// so we will not need to call back into CpuCache to update the available
+// counter, nor will we need to worry about going over that limit.
 template <size_t NumClasses>
-ResizeSlabsInfo TcmallocSlab<NumClasses>::UpdateMaxCapacities(
-    void* new_slabs, absl::FunctionRef<size_t(size_t)> capacity,
-    absl::FunctionRef<void(int, uint16_t)> update_capacity,
-    absl::FunctionRef<bool(size_t)> populated, DrainHandler drain_handler,
-    PerSizeClassMaxCapacity* new_max_capacity, int classes_to_resize) {
+void TcmallocSlab<NumClasses>::TransferFreelistsToNewSlabs(
+    void* old_slabs, void* new_slabs,
+    const std::array<uint16_t, NumClasses>& old_begins, Shift old_shift,
+    Shift new_shift, absl::FunctionRef<size_t(size_t)> max_capacity,
+    absl::FunctionRef<bool(size_t)> populated) {
   const int n_cpus = num_cpus();
-  const auto [old_slabs, shift] = GetSlabsAndShift(std::memory_order_relaxed);
-
-  // Phase 0: Initialize slabs for populated CPUs BEFORE stopping CPUs.
-  // This prefaults pages while all CPUs continue running undisturbed.
-  for (size_t cpu = 0; cpu < n_cpus; ++cpu) {
-    // populated should not change while this function runs because the caller
-    // should be holding all the CPU resize locks.
-    if (!populated(cpu)) continue;
-    InitCpuImpl(new_slabs, shift, cpu, capacity);
-  }
-
-  // Phase 1: Stop all CPUs and initialize any CPUs in the new slab that have
-  // already been populated in the old slab.
-  std::array<uint16_t, NumClasses> old_begins;
-  for (int size_class = 1; size_class < NumClasses; ++size_class) {
-    old_begins[size_class] =
-        begins_[size_class].load(std::memory_order_relaxed);
-  }
-
-  StopAllCpus();
-
-#ifdef TCMALLOC_INTERNAL_LATENCY_INJECTION
-  // TODO(b/29448043): Remove latency injection.
-  ScopedDelay delay(ScopedDelay::update_max_capacities_delay);
-#endif
-
-  // Phase 2: Update max capacity of the size classes.
-  for (int i = 0; i < classes_to_resize; ++i) {
-    size_t size_class = new_max_capacity[i].size_class;
-    size_t cap = new_max_capacity[i].max_capacity;
-    update_capacity(size_class, cap);
-  }
-
-  // Phase 3: Initialize slabs.
-  InitSlabs(new_slabs, shift, capacity);
-
-  // Phase 4: Re-start all CPUs.
-  StartAllCpus();
-
-  // Phase 5: Return pointers from the old slab to the TransferCache.
   for (size_t cpu = 0; cpu < n_cpus; ++cpu) {
     if (!populated(cpu)) continue;
-    DrainOldSlabs(old_slabs, shift, cpu, old_begins, drain_handler);
+
+    void** old_start =
+        reinterpret_cast<void**>(CpuMemoryStart(old_slabs, old_shift, cpu));
+    void** new_start =
+        reinterpret_cast<void**>(CpuMemoryStart(new_slabs, new_shift, cpu));
+    for (int size_class = 1; size_class < NumClasses; ++size_class) {
+      uint16_t new_max_capacity = max_capacity(size_class);
+      if (new_max_capacity == 0) {
+        // Nothing to transfer.
+        continue;
+      }
+
+      auto* ohdrp = GetHeader(old_slabs, old_shift, cpu, size_class);
+      Header ohdr = LoadHeader(ohdrp);
+      uint16_t pointers_in_list = ohdr.length(old_begins[size_class]);
+      if (pointers_in_list == 0 && ohdr.remaining_capacity == 0) {
+        // Nothing to transfer.
+        continue;
+      }
+
+      auto* nhdrp = GetHeader(new_slabs, new_shift, cpu, size_class);
+      Header nhdr = LoadHeader(nhdrp);
+
+      // First move any elements in the freelist that we can. Note that we also
+      // move them together with their capacities, since we don't update
+      // remaining_capacity on either side.
+      uint16_t elems_to_copy = std::min(pointers_in_list, new_max_capacity);
+      if (elems_to_copy > 0) {
+        memcpy(new_start + nhdr.current,
+               old_start + ohdr.current - elems_to_copy,
+               elems_to_copy * sizeof(*new_start));
+        ohdr.current -= elems_to_copy;
+        nhdr.current += elems_to_copy;
+        TC_ASSERT_NE(nhdr.current, Header::kReservedIndexValue);
+      }
+
+      // Now transfer any unused capacity that we can. Most of the time, this
+      // will be all capacity in the old slab, leaving it empty, but if it were
+      // close to full capacity and we shrunk this size class, there may be
+      // something left that draining will take care of below.
+      uint16_t capacity_to_move = std::min<uint16_t>(
+          ohdr.remaining_capacity, new_max_capacity - elems_to_copy);
+      if (capacity_to_move > 0) {
+        ohdr.remaining_capacity -= capacity_to_move;
+        nhdr.remaining_capacity += capacity_to_move;
+      }
+
+      StoreHeader(ohdrp, ohdr);
+      StoreHeader(nhdrp, nhdr);
+    }
   }
-  return {old_slabs, GetSlabsAllocSize(shift, n_cpus)};
 }
 
 template <size_t NumClasses>
-auto TcmallocSlab<NumClasses>::ResizeSlabs(
+ResizeSlabsInfo TcmallocSlab<NumClasses>::CreateNewSlabs(
     Shift new_shift, void* new_slabs,
-    absl::FunctionRef<size_t(size_t)> capacity,
+    absl::FunctionRef<size_t(size_t)> max_capacity,
     absl::FunctionRef<void()> commit_new_capacities,
-    absl::FunctionRef<bool(size_t)> populated, DrainHandler drain_handler)
-    -> ResizeSlabsInfo {
+    absl::FunctionRef<bool(size_t)> populated, DrainHandler drain_handler) {
   // Phase 1: Collect begins, initialize any CPUs in the new
   // slab that have already been populated in the old slab,
   // then stop all CPUs.
@@ -1404,11 +1440,11 @@ auto TcmallocSlab<NumClasses>::ResizeSlabs(
         begins_[size_class].load(std::memory_order_relaxed);
   }
 
-  TC_ASSERT_NE(new_shift, old_shift);
+  TC_ASSERT_NE(new_slabs, old_slabs);
   const int n_cpus = num_cpus();
   for (size_t cpu = 0; cpu < n_cpus; ++cpu) {
     if (populated(cpu)) {
-      InitCpuImpl(new_slabs, new_shift, cpu, capacity);
+      InitCpuImpl(new_slabs, new_shift, cpu, max_capacity);
     }
   }
 
@@ -1416,20 +1452,27 @@ auto TcmallocSlab<NumClasses>::ResizeSlabs(
 
 #ifdef TCMALLOC_INTERNAL_LATENCY_INJECTION
   // TODO(b/29448043): Remove latency injection.
-  ScopedDelay delay(ScopedDelay::resize_slabs_delay);
+  ScopedDelay delay(new_shift == old_shift
+                        ? ScopedDelay::update_max_capacities_delay
+                        : ScopedDelay::resize_slabs_delay);
 #endif
 
   // Phase 2: Atomically update slabs and shift.
-  InitSlabs(new_slabs, new_shift, capacity);
+  InitSlabs(new_slabs, new_shift, max_capacity);
 
   // Phase 3: Update the global max_capacity_ array, now that the CPUs
   // are stopped.
   commit_new_capacities();
 
-  // Phase 4: Re-start all CPUs.
+  // Phase 4: Copy the old capacities and pointers to the new slabs,
+  // subject to possibly reduced new limits.
+  TransferFreelistsToNewSlabs(old_slabs, new_slabs, old_begins, old_shift,
+                              new_shift, max_capacity, populated);
+
+  // Phase 5: Re-start all CPUs.
   StartAllCpus();
 
-  // Phase 5: Return pointers from the old slab to the TransferCache.
+  // Phase 6: Return pointers from the old slab to the TransferCache.
   for (size_t cpu = 0; cpu < n_cpus; ++cpu) {
     if (!populated(cpu)) continue;
     DrainOldSlabs(old_slabs, old_shift, cpu, old_begins, drain_handler);

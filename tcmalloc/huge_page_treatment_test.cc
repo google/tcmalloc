@@ -245,7 +245,8 @@ class HugePageTreatmentRealMemoryTest : public ::testing::Test {
                                                  FakeClock::now());
     {
       PageHeapSpinLockHolder l;
-      *kept_page = tracker->Get(kept_len, info).page;
+      *kept_page =
+          tracker->Get(kept_len, info, PreferBackedPages::kDisabled).page;
       filler_.Contribute(tracker.get(), /*donated=*/false, info);
     }
     return OwnedTracker(
@@ -287,7 +288,9 @@ TEST_F(HugePageTreatmentRealMemoryTest,
   PageId rel_page;
   {
     PageHeapSpinLockHolder l;
-    auto [got_pt, got_page, from_released] = filler_.TryGet(released_len, info);
+    auto [got_pt, got_page, from_released] =
+        filler_.TryGet(released_len, info, PreferBackedPages::kDisabled,
+                       PreferReleasedOverDonated::kDisabled);
     ASSERT_EQ(got_pt, pt.get());
     EXPECT_FALSE(from_released);
     rel_page = got_page;
@@ -301,7 +304,9 @@ TEST_F(HugePageTreatmentRealMemoryTest,
               nullptr);
     const Length released = filler_.ReleasePages(
         released_len, SkipSubreleaseIntervals{},
-        ReleasePartialAllocPages::kEnabled, /*hit_limit=*/false);
+        ReleasePartialAllocPages::kEnabled, /*hit_limit=*/false,
+        MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)},
+        SubreleaseOrderByAllocationTime::kDisabled);
     ASSERT_EQ(released, released_len);
   }
 
@@ -322,7 +327,9 @@ TEST_F(HugePageTreatmentRealMemoryTest,
   PageId extra_free_page;
   {
     PageHeapSpinLockHolder l;
-    auto [got_pt, got_page, from_released] = filler_.TryGet(Length(1), info);
+    auto [got_pt, got_page, from_released] =
+        filler_.TryGet(Length(1), info, PreferBackedPages::kDisabled,
+                       PreferReleasedOverDonated::kDisabled);
     ASSERT_EQ(got_pt, pt.get());
     EXPECT_TRUE(from_released);
     extra_free_page = got_page;
@@ -346,8 +353,9 @@ TEST_F(HugePageTreatmentRealMemoryTest,
     PageHeapSpinLockHolder l;
     filler_.TreatHugepageTrackers(
         EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-        ReleaseStalePages::kDisabled, PreserveDonatedOnCollapse::kDisabled,
-        CollapseReleasedHugePages::kDisabled, &pageflags_, &residency_);
+        PreserveDonatedOnCollapse::kDisabled,
+        CollapseReleasedHugePages::kDisabled,
+        ReobserveHugepageBacked::kDisabled, &pageflags_, &residency_);
     EXPECT_EQ(filler_.GetHugePageTreatmentStats().collapse_succeeded,
               NHugePages(0));
     EXPECT_FALSE(pt->GetHugePageResidencyState().unbacked.IsZero());
@@ -370,8 +378,9 @@ TEST_F(HugePageTreatmentRealMemoryTest,
     ASSERT_EQ(madvise(backing_.ptr, kHugePageSize, MADV_HUGEPAGE), 0) << errno;
     filler_.TreatHugepageTrackers(
         EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-        ReleaseStalePages::kDisabled, PreserveDonatedOnCollapse::kDisabled,
-        CollapseReleasedHugePages::kEnabled, &pageflags_, &residency_);
+        PreserveDonatedOnCollapse::kDisabled,
+        CollapseReleasedHugePages::kEnabled, ReobserveHugepageBacked::kDisabled,
+        &pageflags_, &residency_);
   }
   if (collapse_.calls() == 0 &&
       pageflags_.IsHugepageBacked(backing_.ptr).value_or(false)) {
@@ -443,8 +452,9 @@ TEST_F(HugePageTreatmentRealMemoryTest,
     PageHeapSpinLockHolder l;
     filler_.TreatHugepageTrackers(
         EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-        ReleaseStalePages::kDisabled, PreserveDonatedOnCollapse::kDisabled,
-        CollapseReleasedHugePages::kDisabled, &pageflags_, &residency_);
+        PreserveDonatedOnCollapse::kDisabled,
+        CollapseReleasedHugePages::kDisabled,
+        ReobserveHugepageBacked::kDisabled, &pageflags_, &residency_);
     EXPECT_EQ(filler_.GetHugePageTreatmentStats().collapse_attempted,
               NHugePages(0));
     EXPECT_FALSE(pt->GetHugePageResidencyState().unbacked.IsZero());
@@ -462,8 +472,9 @@ TEST_F(HugePageTreatmentRealMemoryTest,
     ASSERT_EQ(madvise(backing_.ptr, kHugePageSize, MADV_HUGEPAGE), 0) << errno;
     filler_.TreatHugepageTrackers(
         EnableCollapse::kEnabled, EnableUnfilteredCollapse::kEnabled,
-        ReleaseStalePages::kDisabled, PreserveDonatedOnCollapse::kDisabled,
-        CollapseReleasedHugePages::kDisabled, &pageflags_, &residency_);
+        PreserveDonatedOnCollapse::kDisabled,
+        CollapseReleasedHugePages::kDisabled,
+        ReobserveHugepageBacked::kDisabled, &pageflags_, &residency_);
   }
   if (collapse_.calls() == 0 &&
       pageflags_.IsHugepageBacked(backing_.ptr).value_or(false)) {

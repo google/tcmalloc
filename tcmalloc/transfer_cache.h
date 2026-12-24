@@ -31,6 +31,7 @@
 #include "absl/types/span.h"
 #include "tcmalloc/arena.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/experiment.h"
 #include "tcmalloc/experiment_config.h"
@@ -70,8 +71,8 @@ class ProdCpuLayout {
 class BackingTransferCache {
  public:
   void Init(int size_class,
-            central_freelist_internal::CflSubbucketPrioritization
-                cfl_subbucket_prioritization) {
+            central_freelist_internal::CflHugepageOccupancyPrioritization
+                cfl_hugepage_occupancy_prioritization) {
     size_class_ = size_class;
   }
   void InsertRange(absl::Span<void*> batch) const;
@@ -274,6 +275,9 @@ class ShardedTransferCacheManagerBase {
     for (int shard = 0; shard < num_shards_; ++shard) {
       if (!shard_initialized(shard)) continue;
       for (int size_class = 0; size_class < kNumClasses; ++size_class) {
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+        if (!should_use(size_class)) continue;
+#endif
         TransferCache& cache = shards_[shard].transfer_caches[size_class];
         cache.TryPlunder(size_class);
       }
@@ -389,7 +393,7 @@ using ShardedTransferCacheManager =
                                     ProdCpuLayout, BackingTransferCache>;
 
 template <typename Forwarder>
-class TransferCacheManagerBase {
+class ABSL_CACHELINE_ALIGNED TransferCacheManagerBase {
   using TransferCache =
       internal_transfer_cache::TransferCache<tcmalloc_internal::CentralFreeList,
                                              Forwarder>;
@@ -550,7 +554,7 @@ class TransferCacheManagerBase {
 
   ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS Forwarder forwarder_;
   Cache cache_[kNumClasses];
-} ABSL_CACHELINE_ALIGNED;
+};
 
 using TransferCacheManager =
     TransferCacheManagerBase<StaticForwarder<Static, tc_globals>>;
@@ -559,7 +563,7 @@ using TransferCacheManager =
 
 // For the small memory model, the transfer cache is not used.
 template <typename Forwarder>
-class TransferCacheManagerBase {
+class ABSL_CACHELINE_ALIGNED TransferCacheManagerBase {
   using FreeList = central_freelist_internal::CentralFreeList<Forwarder>;
 
  public:
@@ -570,7 +574,14 @@ class TransferCacheManagerBase {
   void Init() {
     for (int i = 0; i < kNumClasses; ++i) {
       new (&cache_[i].freelist) FreeList();
-      cache_[i].freelist.Init(i, Parameters::cfl_subbucket_prioritization());
+      // Cold size classes use MADV_NOHUGEPAGE (4 KiB) pages, so keep pure
+      // span-utilization prioritization.
+      const auto prioritization =
+          IsColdSizeClass(i)
+              ? central_freelist_internal::CflHugepageOccupancyPrioritization::
+                    kDisabled
+              : Parameters::cfl_hugepage_occupancy_prioritization();
+      cache_[i].freelist.Init(i, prioritization);
     }
   }
 
@@ -609,7 +620,7 @@ class TransferCacheManagerBase {
     bool dummy;
   };
   Cache cache_[kNumClasses];
-} ABSL_CACHELINE_ALIGNED;
+};
 
 using TransferCacheManager =
     TransferCacheManagerBase<StaticForwarder<Static, tc_globals>>;

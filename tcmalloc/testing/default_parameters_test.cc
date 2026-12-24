@@ -20,7 +20,9 @@
 
 #include "absl/strings/str_format.h"
 #include "absl/time/time.h"
+#include "tcmalloc/common.h"
 #include "tcmalloc/malloc_extension.h"
+#include "tcmalloc/thread_cache.h"
 
 namespace tcmalloc {
 namespace {
@@ -49,7 +51,7 @@ constexpr absl::Duration kDefaultSkipSubreleaseLongInterval =
 #if defined(TCMALLOC_INTERNAL_SMALL_BUT_SLOW)
     absl::ZeroDuration()
 #else
-    absl::Seconds(120)
+    absl::Seconds(60)
 #endif
     ;
 constexpr int32_t kDefaultMaxPerCpuCacheSize =
@@ -149,6 +151,18 @@ bool TestMaxTotalThreadCacheBytes() {
     return false;
   }
 
+  MallocExtension::SetMaxTotalThreadCacheBytes(-1);
+  const int64_t negative_limit =
+      tcmalloc_internal::ThreadCache::overall_thread_cache_size();
+  MallocExtension::SetMaxTotalThreadCacheBytes(
+      kDefaultMaxTotalThreadCacheBytes);
+  if (negative_limit != tcmalloc_internal::kMinThreadCacheSize) {
+    absl::FPrintF(stderr,
+                  "overall_thread_cache_size after -1: got %v, want %v\n",
+                  negative_limit, tcmalloc_internal::kMinThreadCacheSize);
+    return false;
+  }
+
   return true;
 }
 
@@ -171,6 +185,51 @@ bool TestBackgroundProcessParameters() {
   return true;
 }
 
+bool TestInvalidDurationParameters() {
+  const absl::Duration initial_sleep =
+      MallocExtension::GetBackgroundProcessSleepInterval();
+  MallocExtension::SetBackgroundProcessSleepInterval(absl::Seconds(-1));
+  if (MallocExtension::GetBackgroundProcessSleepInterval() != initial_sleep) {
+    absl::FPrintF(stderr,
+                  "BackgroundProcessSleepInterval after -1s: got %d, want %d\n",
+                  absl::ToInt64Seconds(
+                      MallocExtension::GetBackgroundProcessSleepInterval()),
+                  absl::ToInt64Seconds(initial_sleep));
+    return false;
+  }
+  MallocExtension::SetBackgroundProcessSleepInterval(absl::ZeroDuration());
+  if (MallocExtension::GetBackgroundProcessSleepInterval() != initial_sleep) {
+    absl::FPrintF(stderr,
+                  "BackgroundProcessSleepInterval after 0s: got %d, want %d\n",
+                  absl::ToInt64Seconds(
+                      MallocExtension::GetBackgroundProcessSleepInterval()),
+                  absl::ToInt64Seconds(initial_sleep));
+    return false;
+  }
+
+  MallocExtension::SetSkipSubreleaseShortInterval(absl::Seconds(-1));
+  if (MallocExtension::GetSkipSubreleaseShortInterval() !=
+      kDefaultSkipSubreleaseShortInterval) {
+    absl::FPrintF(
+        stderr, "SkipSubreleaseShortInterval after -1s: got %d, want %d\n",
+        absl::ToInt64Seconds(MallocExtension::GetSkipSubreleaseShortInterval()),
+        absl::ToInt64Seconds(kDefaultSkipSubreleaseShortInterval));
+    return false;
+  }
+
+  MallocExtension::SetSkipSubreleaseLongInterval(absl::Seconds(-1));
+  if (MallocExtension::GetSkipSubreleaseLongInterval() !=
+      kDefaultSkipSubreleaseLongInterval) {
+    absl::FPrintF(
+        stderr, "SkipSubreleaseLongInterval after -1s: got %d, want %d\n",
+        absl::ToInt64Seconds(MallocExtension::GetSkipSubreleaseLongInterval()),
+        absl::ToInt64Seconds(kDefaultSkipSubreleaseLongInterval));
+    return false;
+  }
+
+  return true;
+}
+
 }  // namespace
 }  // namespace tcmalloc
 
@@ -185,6 +244,7 @@ int main() {
   success = success & tcmalloc::TestMaxPerCpuCacheSize();
   success = success & tcmalloc::TestMaxTotalThreadCacheBytes();
   success = success & tcmalloc::TestBackgroundProcessParameters();
+  success = success & tcmalloc::TestInvalidDurationParameters();
 
   if (success) {
     fprintf(stderr, "PASS");

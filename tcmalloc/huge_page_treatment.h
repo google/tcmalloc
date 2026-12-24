@@ -33,6 +33,7 @@
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/numeric/bits.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -58,6 +59,7 @@
 #include "tcmalloc/internal/range_tracker.h"
 #include "tcmalloc/internal/residency.h"
 #include "tcmalloc/internal/system_allocator.h"
+#include "tcmalloc/internal/top_k_buffer.h"
 #include "tcmalloc/pages.h"
 #include "tcmalloc/span.h"
 #include "tcmalloc/stats.h"
@@ -190,20 +192,35 @@ class HugePageFiller;
   return metric & ~(align - 1);
 }
 
+// Quantizes the time since the last page allocation on a sampled hugepage
+// tracker into a single-digit bucket [0, 9] for compact VMA naming.
+// absl::bit_width(seconds) is in [0, 64], so dividing by 7 maps the full
+// uint64_t range into a single decimal digit [0, 9] (where each step spans a
+// 2^7 = 128x factor in age: 0 is <64s, 1 is 64s..~2.3h, 2 is ~2.3h..~12d)
+// while keeping the formatted VMA name within kMaxAnonVmaNameSize (80 bytes).
+[[nodiscard]] inline size_t QuantizeSampledTrackerAgeBucket(
+    absl::Duration age) {
+  const uint64_t seconds = std::max<int64_t>(0, absl::ToInt64Seconds(age));
+  return absl::bit_width(seconds) / 7;
+}
+
 inline constexpr size_t kMaxAnonVmaNameSize = 80;
 
-inline size_t FormatSampledTrackerVmaName(absl::Span<char> buffer,
-                                          MemoryTag tag, size_t page_size,
-                                          Length lfr, size_t nallocs,
-                                          size_t nobjects, bool has_dense_spans,
-                                          bool released) {
+inline size_t FormatSampledTrackerVmaName(
+    absl::Span<char> buffer, MemoryTag tag, size_t page_size, Length lfr,
+    size_t nallocs, size_t nobjects, bool has_dense_spans, bool released,
+    absl::Duration time_since_last_alloc) {
   TC_ASSERT_GE(buffer.size(), kMaxAnonVmaNameSize);
+  const size_t max_pages = page_size > 0 ? kHugePageSize / page_size : 0;
+  const size_t lfr_pages = std::min(lfr.raw_num(), max_pages);
+  const size_t capped_nallocs = std::min(nallocs, max_pages);
   return absl::SNPrintF(
       buffer.data(), std::min(buffer.size(), kMaxAnonVmaNameSize),
-      "tcmalloc_region_%s_pg_%zu_lfr_%zu_na_%zu_no_%zu_d_%d_r_%d",
-      MemoryTagToLabel(tag), page_size, RoundDown(lfr.raw_num(), /*align=*/16),
-      RoundDown(nallocs, /*align=*/16),
-      nobjects == 0 ? 0 : absl::bit_ceil(nobjects), has_dense_spans, released);
+      "tcmalloc_region_%s_pg_%zu_lfr_%zu_na_%zu_no_%zu_d_%d_r_%d_a_%zu",
+      MemoryTagToLabel(tag), page_size, RoundDown(lfr_pages, /*align=*/16),
+      RoundDown(capped_nallocs, /*align=*/16),
+      nobjects == 0 ? 0 : absl::bit_ceil(nobjects), has_dense_spans, released,
+      QuantizeSampledTrackerAgeBucket(time_since_last_alloc));
 }
 
 // TODO: b/425749361 - Add unit tests for subclasses.
@@ -240,11 +257,8 @@ class SampledTrackerTreatment final : public HugePageTreatment {
  public:
   explicit SampledTrackerTreatment(Clock clock, MemoryTag tag,
                                    MemoryTagFunction& set_anon_vma_name)
-      : tag_(tag),
-        set_anon_vma_name_(set_anon_vma_name),
-        clock_now_(clock.now()),
-        record_interval_cycles_(absl::ToDoubleSeconds(kRecordInterval) *
-                                clock.freq()) {}
+      : SampledTrackerTreatment(clock.now(), clock.freq(), tag,
+                                set_anon_vma_name) {}
   ~SampledTrackerTreatment() override = default;
 
   static void operator delete(void*) { __builtin_trap(); }
@@ -261,8 +275,10 @@ class SampledTrackerTreatment final : public HugePageTreatment {
   // 3. Unset the tracking bits using Restore, which is called under
   //    pageheap_lock.
 
-  void SelectEligibleTrackers(PageTracker& pt) override {
+  void SelectEligibleTrackers(PageTracker& pt)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) override {
     if (num_valid_trackers_ >= kTotalTrackersToScan) return;
+    if (pt.PinnedByTreatment(HugePageTreatmentType::kSampled)) return;
 
     // Collect all the addresses under pageheap lock that are to be sampled for
     // tagging, and that were last scanned more than kRecordInterval ago.
@@ -273,14 +289,21 @@ class SampledTrackerTreatment final : public HugePageTreatment {
     // hardware clock under lock.
     double elapsed = std::max<double>(clock_now_ - tagged_state.record_time, 0);
     if (elapsed > record_interval_cycles_) {
+      const absl::Duration time_since_last_alloc = absl::Seconds(
+          std::max<double>(clock_now_ - pt.last_page_allocation_time(), 0.0) *
+          inv_clock_freq_);
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
-      selected_trackers_[num_valid_trackers_] = {
-          &pt,           pt.longest_free_range(), pt.nallocs(),
-          pt.nobjects(), pt.HasDenseSpans(),      pt.released()};
+      selected_trackers_[num_valid_trackers_] = {&pt,
+                                                 pt.longest_free_range(),
+                                                 pt.nallocs(),
+                                                 pt.nobjects(),
+                                                 pt.HasDenseSpans(),
+                                                 pt.released(),
+                                                 time_since_last_alloc};
 #else
-      selected_trackers_[num_valid_trackers_].Construct(
-          TrackerState{&pt, pt.longest_free_range(), pt.nallocs(),
-                       pt.nobjects(), pt.HasDenseSpans(), pt.released()});
+      selected_trackers_[num_valid_trackers_].Construct(TrackerState{
+          &pt, pt.longest_free_range(), pt.nallocs(), pt.nobjects(),
+          pt.HasDenseSpans(), pt.released(), time_since_last_alloc});
 #endif
       pt.SetTagState({.sampled_for_tagging = true, .record_time = clock_now_});
       ++num_valid_trackers_;
@@ -320,10 +343,13 @@ class SampledTrackerTreatment final : public HugePageTreatment {
       const size_t nobjects = selected_trackers_[i].nobjects;
       const bool has_dense_spans = selected_trackers_[i].has_dense_spans;
       const bool released = selected_trackers_[i].released;
+      const absl::Duration time_since_last_alloc =
+          selected_trackers_[i].time_since_last_alloc;
 
       char name[kMaxAnonVmaNameSize];
       FormatSampledTrackerVmaName(absl::MakeSpan(name), tag_, kPageSize, lfr,
-                                  nallocs, nobjects, has_dense_spans, released);
+                                  nallocs, nobjects, has_dense_spans, released,
+                                  time_since_last_alloc);
       tracker->SetAnonVmaName(set_anon_vma_name_, name);
 #else
       const TrackerState& s = selected_trackers_[i].get_mutable();
@@ -331,7 +357,7 @@ class SampledTrackerTreatment final : public HugePageTreatment {
       char name[kMaxAnonVmaNameSize];
       FormatSampledTrackerVmaName(absl::MakeSpan(name), tag_, kPageSize, s.lfr,
                                   s.nallocs, s.nobjects, s.has_dense_spans,
-                                  s.released);
+                                  s.released, s.time_since_last_alloc);
       s.tracker->SetAnonVmaName(set_anon_vma_name_, name);
 #endif
     }
@@ -351,10 +377,22 @@ class SampledTrackerTreatment final : public HugePageTreatment {
   }
 
  private:
+  SampledTrackerTreatment(double clock_now, double clock_freq, MemoryTag tag,
+                          MemoryTagFunction& set_anon_vma_name)
+      : tag_(tag),
+        set_anon_vma_name_(set_anon_vma_name),
+        clock_now_(clock_now),
+        inv_clock_freq_(1.0 / clock_freq),
+        record_interval_cycles_(absl::ToDoubleSeconds(kRecordInterval) *
+                                clock_freq) {
+    TC_ASSERT_GT(clock_freq, 0);
+  }
+
   static constexpr size_t kTotalTrackersToScan = 64;
   MemoryTag tag_;
   MemoryTagFunction& set_anon_vma_name_;
   double clock_now_;
+  double inv_clock_freq_;
   double record_interval_cycles_;
 
   struct TrackerState {
@@ -364,6 +402,7 @@ class SampledTrackerTreatment final : public HugePageTreatment {
     size_t nobjects;
     bool has_dense_spans;
     bool released;
+    absl::Duration time_since_last_alloc;
   };
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   using TrackerArray = std::array<TrackerState, kTotalTrackersToScan>;
@@ -386,9 +425,9 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
       EnableCollapse enable_collapse,
       SubreleaseUnbackedMode subrelease_unbacked_mode,
       EnableUnfilteredCollapse enable_unfiltered_collapse,
-      ReleaseStalePages release_stale_pages,
       PreserveDonatedOnCollapse preserve_donated_on_collapse,
-      CollapseReleasedHugePages collapse_released)
+      CollapseReleasedHugePages collapse_released,
+      ReobserveHugepageBacked reobserve_hugepage_backed)
       : clock_(clock),
         pageflags_(pageflags),
         residency_(residency),
@@ -397,9 +436,9 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
         enable_collapse_(enable_collapse),
         subrelease_unbacked_mode_(subrelease_unbacked_mode),
         enable_unfiltered_collapse_(enable_unfiltered_collapse),
-        release_stale_pages_(release_stale_pages),
         preserve_donated_on_collapse_(preserve_donated_on_collapse),
         collapse_released_(collapse_released),
+        reobserve_hugepage_backed_(reobserve_hugepage_backed),
         clock_now_(clock.now()),
         record_interval_cycles_(absl::ToDoubleSeconds(kRecordInterval) *
                                 clock.freq()) {}
@@ -412,7 +451,8 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
   // 1. Collect up to kTotalTrackersToScan trackers using
   //    SelectEligibleTrackers. Eligible pages here include:
   //   a. The trackers that manage pages that either were hugepage backed or
-  //      were previously successfully collapsed.
+  //      were previously successfully collapsed (unless re-observation is
+  //      disabled, in which case those are skipped once recorded).
   //   b. The trackers that were never scanned before.
   //   c. The trackers that were last scanned more than kRecordInterval ago.
   // 2. Release the pageheap lock and obtain the residency and pageflags
@@ -435,11 +475,13 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
     return !b->HasDenseSpans();
   }
 
-  void SelectEligibleTrackers(PageTracker& pt) override {
+  void SelectEligibleTrackers(PageTracker& pt)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) override {
     // Trackers are pinned in FinishSelection, once the set is final:
     // pinning here and unpinning on eviction would touch a cold tracker per
     // eviction under pageheap_lock.
     auto PushCandidate = [&](PageTracker& pt) GOOGLE_MALLOC_SECTION {
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
       if (num_valid_trackers_ < kTotalTrackersToScan) {
         selected_trackers_[num_valid_trackers_] = &pt;
         ++num_valid_trackers_;
@@ -451,15 +493,9 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
         return;
       }
 
-#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
       if (CompareForHugePageTreatment(selected_trackers_[0], &pt)) {
         return;
       }
-#else
-      if (!CompareForHugePageTreatment(&pt, selected_trackers_[0])) {
-        return;
-      }
-#endif
       std::pop_heap(selected_trackers_.begin(),
                     selected_trackers_.begin() + num_valid_trackers_,
                     CompareForHugePageTreatment);
@@ -467,10 +503,22 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
       std::push_heap(selected_trackers_.begin(),
                      selected_trackers_.begin() + num_valid_trackers_,
                      CompareForHugePageTreatment);
+#else
+      selected_trackers_.Push(&pt);
+#endif
     };
 
+    if (pt.PinnedByTreatment(HugePageTreatmentType::kCollapse)) return;
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
     PageTracker::HugePageResidencyState state = pt.GetHugePageResidencyState();
-    if (state.maybe_hugepage_backed) return;
+#else
+    const PageTracker::HugePageResidencyState& state =
+        pt.GetHugePageResidencyState();
+#endif
+    if (state.maybe_hugepage_backed &&
+        reobserve_hugepage_backed_ == ReobserveHugepageBacked::kDisabled) {
+      return;
+    }
 
     if (!state.entry_valid) {
       PushCandidate(pt);
@@ -486,24 +534,36 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
   }
 
   void FinishSelection() ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) override {
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
     TC_ASSERT_LE(num_valid_trackers_, kTotalTrackersToScan);
     for (int i = 0; i < num_valid_trackers_; ++i) {
       TC_ASSERT_NE(selected_trackers_[i], nullptr);
       Pin(*selected_trackers_[i]);
     }
+#else
+    selected_trackers_.Finish();
+    for (PageTracker* tracker : selected_trackers_) {
+      TC_ASSERT_NE(tracker, nullptr);
+      Pin(*tracker);
+    }
+#endif
   }
 
   [[nodiscard]] int num_valid_trackers() const override {
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
     return num_valid_trackers_;
+#else
+    return selected_trackers_.size();
+#endif
   }
 
   [[nodiscard]] bool tracker_list_full() const {
-    return num_valid_trackers_ >= kTotalTrackersToScan;
+    return num_valid_trackers() >= static_cast<int>(kTotalTrackersToScan);
   }
 
   void Treat() ABSL_LOCKS_EXCLUDED(pageheap_lock) override {
 #ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
-    if (num_valid_trackers_ == 0) {
+    if (selected_trackers_.size() == 0) {
       return;
     }
 #endif
@@ -521,9 +581,10 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
       res = &residency_obj;
     }
 
-    TC_ASSERT_LE(num_valid_trackers_, kTotalTrackersToScan);
+    const int valid_trackers = num_valid_trackers();
+    TC_ASSERT_LE(valid_trackers, kTotalTrackersToScan);
     if (enable_collapse_ == EnableCollapse::kEnabled) {
-      treatment_stats_.collapse_eligible += NHugePages(num_valid_trackers_);
+      treatment_stats_.collapse_eligible += NHugePages(valid_trackers);
     }
     // Outside of the pageheap lock, obtain the residency and pageflags
     // information for the collected addresses. Try to collapse the pages that
@@ -533,126 +594,25 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
     const double max_collapse_cycles =
         absl::ToDoubleSeconds(kMaxCollapseLatencyThreshold) * clock_.freq();
     const size_t pages_per_huge_page = kHugePageSize / GetPageSize();
-    for (int i = 0; i < num_valid_trackers_; ++i) {
-      PageTracker::HugePageResidencyState state;
+    num_residency_states_ = 0;
+    for (int i = 0; i < valid_trackers; ++i) {
       PageTracker* tracker = selected_trackers_[i];
       TC_ASSERT_NE(tracker, nullptr);
-      // Assume element is hugepage if we can't read the value.
-      bool is_hugepage =
-          pf->IsHugepageBacked(tracker->location().start_addr()).value_or(true);
-
-      state.entry_valid = true;
-      state.record_time = clock_.now();
-
-      // If the address is not hugepage backed, obtain the residency
-      // information.
-      state.maybe_hugepage_backed = is_hugepage;
-      if (!is_hugepage) {
-        auto bitmaps =
-            res->GetUnbackedAndSwappedBitmaps(tracker->location().start_addr());
-        state.unbacked = Scale<kPagesPerHugePage.raw_num()>(
-            bitmaps.unbacked, pages_per_huge_page, ReductionOp::kAll);
-        state.swapped = Scale<kPagesPerHugePage.raw_num()>(
-            bitmaps.swapped, pages_per_huge_page, ReductionOp::kAny);
-        auto single_page_bitmaps =
-            pf->GetSinglePageBitmaps(tracker->location().start_addr());
-        state.stale = Scale<kPagesPerHugePage.raw_num()>(
-            single_page_bitmaps.stale, pages_per_huge_page, ReductionOp::kAny);
-
-        const bool backoff =
-            treatment_stats_.collapse_time_max_cycles > max_collapse_cycles;
-        if (enable_collapse_ == EnableCollapse::kEnabled && !backoff) {
-          bool should_collapse =
-              enable_unfiltered_collapse_ ==
-                  EnableUnfilteredCollapse::kEnabled ||
-              (bitmaps.swapped.CountBits() < kMaxSwappedPagesForCollapse &&
-               bitmaps.unbacked.CountBits() < kMaxUnbackedPagesForCollapse);
-          if (should_collapse) {
-            state.maybe_hugepage_backed = TryUserspaceCollapse(tracker);
-            if (state.maybe_hugepage_backed) {
-              state.unbacked.Clear();
-              state.swapped.Clear();
-            }
-          } else {
-            state.collapse_skipped = true;
-          }
-        } else if (enable_collapse_ == EnableCollapse::kEnabled && backoff) {
-          state.collapse_skipped = true;
-          state.collapse_skipped_due_to_backoff = true;
-        }
-      }
-#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
-      residency_states_[i].tracker = tracker;
-      residency_states_[i].tracker_state = state;
-#else
-      residency_states_[i].Construct(ResidencyState{tracker, state});
-#endif
+      Record(tracker, Observe(*tracker, *pf, *res, pages_per_huge_page,
+                              max_collapse_cycles));
     }
   }
 
   void Restore() ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) override {
-    TC_ASSERT_LE(num_valid_trackers_, kTotalTrackersToScan);
-    for (int i = 0; i < num_valid_trackers_; ++i) {
+    TC_ASSERT_LE(num_residency_states_, residency_states_.size());
+    for (int i = 0; i < num_residency_states_; ++i) {
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
       ResidencyState& entry = residency_states_[i];
 #else
       ResidencyState& entry = residency_states_[i].get_mutable();
 #endif
-      PageTracker* tracker = entry.tracker;
-      TC_ASSERT_NE(tracker, nullptr);
-      // While we did not hold pageheap_lock, tracker may have been emptied
-      // (and parked on fully_freed_trackers_) or claimed by a ReleasePages
-      // that is unbacking it.  Either way it is off the filler lists; leave it
-      // alone.
-      if (tracker->fully_freed() || tracker->BeingReleased()) {
-        tracker->ClearDontFreeTracker(HugePageTreatmentType::kCollapse);
-        continue;
-      }
-      if (entry.tracker_state.maybe_hugepage_backed &&
-          tracker->GetHugePageResidencyState().released_since_selected) {
-        // The hugepage was observed (or collapsed) as hugepage backed, but
-        // another thread released pages from it while pageheap_lock was
-        // dropped, breaking it again (the pages may since have been
-        // reallocated, so released() alone would not show it).  Record it as
-        // broken so that a later pass reexamines it instead of skipping it as
-        // hugepage backed.
-        entry.tracker_state.maybe_hugepage_backed = false;
-      }
-      tracker->SetHugePageResidencyState(entry.tracker_state);
-      if (entry.tracker_state.maybe_hugepage_backed) {
-        tracker->ClearDontFreeTracker(HugePageTreatmentType::kCollapse);
-        continue;
-      }
-
-      // HandleReleaseFree drops pageheap_lock, so the kCollapse pin stays set
-      // across it: a concurrent Put that empties tracker then parks it rather
-      // than returning it underneath us.
-      if (!entry.tracker_state.swapped.IsZero()) {
-        // TODO: b/425749361 - Clear swapped bit for pages that were freed.
-        Length released_length = page_filler_.HandleReleaseFree(tracker);
-        if (released_length > Length(0)) {
-          treatment_stats_.treated_pages_subreleased += released_length;
-        }
-      } else if (release_stale_pages_ == ReleaseStalePages::kEnabled &&
-                 !entry.tracker_state.stale.IsZero()) {
-        Length released_length = page_filler_.HandleReleaseFree(tracker);
-        if (released_length > Length(0)) {
-          treatment_stats_.treated_pages_stale_subreleased += released_length;
-        }
-      }
-      tracker->ClearDontFreeTracker(HugePageTreatmentType::kCollapse);
-      if (tracker->fully_freed()) {
-        continue;
-      }
-
-      if (subrelease_unbacked_mode_ == SubreleaseUnbackedMode::kEnabled) {
-        Length released_length = page_filler_.HandleUnbackedHugePage(
-            tracker, entry.tracker_state.unbacked);
-        if (released_length > Length(0)) {
-          treatment_stats_.treated_pages_unbacked_subreleased +=
-              released_length;
-        }
-      }
+      TC_ASSERT_NE(entry.tracker, nullptr);
+      RestoreOne(*entry.tracker, entry.tracker_state);
     }
   }
 
@@ -679,11 +639,149 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
 
  private:
   // Keeps tracker from being freed while pageheap_lock is dropped, and starts
-  // tracking releases from it over that window.
+  // tracking releases and frees on it over that window.
   static void Pin(PageTracker& tracker)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
     tracker.SetDontFreeTracker(HugePageTreatmentType::kCollapse);
     tracker.ClearReleasedSinceSelected();
+    tracker.ClearFreedSinceSelected();
+  }
+
+  static void Unpin(PageTracker& tracker)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
+    tracker.ClearDontFreeTracker(HugePageTreatmentType::kCollapse);
+    tracker.ClearFreedSinceSelected();
+  }
+
+  // Builds the state to record for tracker with pageheap_lock dropped: queries
+  // pageflags, and for a hugepage that is not hugepage backed, queries
+  // residency and attempts a collapse if enabled and eligible.
+  [[nodiscard]] PageTracker::HugePageResidencyState Observe(
+      PageTracker& tracker, PageFlagsBase& pf, Residency& res,
+      size_t pages_per_huge_page, double max_collapse_cycles) {
+    // Sampled and cold regions are mapped MADV_NOHUGEPAGE; otherwise assume
+    // hugepage-backed if pageflags cannot be read.
+    const bool is_hugepage =
+        IsSampledOrColdMemory(page_filler_.tag())
+            ? false
+            : pf.IsHugepageBacked(tracker.location().start_addr())
+                  .value_or(true);
+
+    PageTracker::HugePageResidencyState state;
+    state.entry_valid = true;
+    state.record_time = clock_.now();
+
+    // If the address is not hugepage backed, obtain the residency
+    // information.
+    state.maybe_hugepage_backed = is_hugepage;
+    if (!is_hugepage) {
+      auto bitmaps =
+          res.GetUnbackedAndSwappedBitmaps(tracker.location().start_addr());
+      state.unbacked = Scale<kPagesPerHugePage.raw_num()>(
+          bitmaps.unbacked, pages_per_huge_page, ReductionOp::kAll);
+      state.swapped = Scale<kPagesPerHugePage.raw_num()>(
+          bitmaps.swapped, pages_per_huge_page, ReductionOp::kAny);
+      auto single_page_bitmaps =
+          pf.GetSinglePageBitmaps(tracker.location().start_addr());
+      state.stale = Scale<kPagesPerHugePage.raw_num()>(
+          single_page_bitmaps.stale, pages_per_huge_page, ReductionOp::kAny);
+
+      const bool backoff =
+          treatment_stats_.collapse_time_max_cycles > max_collapse_cycles;
+      if (enable_collapse_ == EnableCollapse::kEnabled && !backoff) {
+        bool should_collapse =
+            enable_unfiltered_collapse_ == EnableUnfilteredCollapse::kEnabled ||
+            (bitmaps.swapped.CountBits() < kMaxSwappedPagesForCollapse &&
+             bitmaps.unbacked.CountBits() < kMaxUnbackedPagesForCollapse);
+        if (should_collapse) {
+          state.maybe_hugepage_backed = TryUserspaceCollapse(&tracker);
+          if (state.maybe_hugepage_backed) {
+            state.unbacked.Clear();
+            state.swapped.Clear();
+            state.stale.Clear();
+          }
+        } else {
+          state.collapse_skipped = true;
+        }
+      } else if (enable_collapse_ == EnableCollapse::kEnabled && backoff) {
+        state.collapse_skipped = true;
+        state.collapse_skipped_due_to_backoff = true;
+      }
+    }
+    return state;
+  }
+
+  // Appends state to the records Restore applies to tracker.
+  void Record(PageTracker* tracker,
+              const PageTracker::HugePageResidencyState& state) {
+    TC_ASSERT_LT(num_residency_states_, residency_states_.size());
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+    residency_states_[num_residency_states_] = {tracker, state};
+#else
+    residency_states_[num_residency_states_].Construct(
+        ResidencyState{tracker, state});
+#endif
+    ++num_residency_states_;
+  }
+
+  // Applies the recorded state to tracker and releases its pin.
+  void RestoreOne(PageTracker& tracker,
+                  PageTracker::HugePageResidencyState& state)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
+    absl::Cleanup unpin = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
+      Unpin(tracker);
+    };
+    // While we did not hold pageheap_lock, tracker may have been emptied
+    // (and parked on fully_freed_trackers_) or claimed by a ReleasePages
+    // that is unbacking it.  Either way it is off the filler lists; leave it
+    // alone.
+    if (tracker.fully_freed() || tracker.BeingReleased()) {
+      return;
+    }
+    const bool was_hugepage_backed = state.maybe_hugepage_backed;
+    if (was_hugepage_backed &&
+        tracker.GetHugePageResidencyState().released_since_selected) {
+      // The hugepage was observed (or collapsed) as hugepage backed, but
+      // another thread released pages from it while pageheap_lock was
+      // dropped, breaking it again (the pages may since have been
+      // reallocated, so released() alone would not show it).  Record it as
+      // broken so that a later pass reexamines it instead of skipping it as
+      // hugepage backed.
+      state.maybe_hugepage_backed = false;
+    }
+    tracker.SetHugePageResidencyState(state);
+    if (was_hugepage_backed) {
+      return;
+    }
+
+    // HandleReleaseFree drops pageheap_lock, so the kCollapse pin stays set
+    // across it: a concurrent Put that empties tracker then parks it rather
+    // than returning it underneath us, and any Put during that lock drop
+    // sets freed_since_selected() before HandleUnbackedHugePage.
+    if (!state.swapped.IsZero()) {
+      // TODO: b/425749361 - Clear swapped bit for pages that were freed.
+      Length released_length = page_filler_.HandleReleaseFree(&tracker);
+      if (released_length > Length(0)) {
+        treatment_stats_.treated_pages_subreleased += released_length;
+      }
+    } else if (!state.stale.IsZero()) {
+      Length released_length = page_filler_.HandleReleaseFree(&tracker);
+      if (released_length > Length(0)) {
+        treatment_stats_.treated_pages_stale_subreleased += released_length;
+      }
+    }
+    if (tracker.fully_freed()) {
+      return;
+    }
+
+    if (subrelease_unbacked_mode_ == SubreleaseUnbackedMode::kEnabled &&
+        !tracker.freed_since_selected()) {
+      Length released_length =
+          page_filler_.HandleUnbackedHugePage(&tracker, state.unbacked);
+      if (released_length > Length(0)) {
+        treatment_stats_.treated_pages_unbacked_subreleased += released_length;
+      }
+    }
   }
 
   [[nodiscard]] bool TryUserspaceCollapse(PageTracker* tracker) {
@@ -705,6 +803,12 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
     return ret.success;
   }
 
+  struct CompareTracker {
+    [[nodiscard]] bool operator()(PageTracker* a, PageTracker* b) const {
+      return CompareForHugePageTreatment(a, b);
+    }
+  };
+
   static constexpr size_t kTotalTrackersToScan = 64;
   static constexpr size_t kMaxSwappedPagesForCollapse = 128;
   static constexpr size_t kMaxUnbackedPagesForCollapse = 64;
@@ -714,9 +818,14 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
   Residency* residency_;
   MemoryModifyFunction& collapse_;
 
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   using TrackerArray = std::array<PageTracker*, kTotalTrackersToScan>;
   TrackerArray selected_trackers_;
   int num_valid_trackers_ = 0;
+#else
+  TopKBuffer<PageTracker*, kTotalTrackersToScan, CompareTracker>
+      selected_trackers_;
+#endif
 
   struct ResidencyState {
     PageTracker* tracker;
@@ -728,15 +837,16 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
   std::array<ExplicitlyConstructed<ResidencyState>, kTotalTrackersToScan>
       residency_states_;
 #endif
+  int num_residency_states_ = 0;
   HugePageTreatmentStats treatment_stats_;
   HugePageFiller<TrackerType>& page_filler_;
   EnableCollapse enable_collapse_;
   SubreleaseUnbackedMode subrelease_unbacked_mode_;
 
   EnableUnfilteredCollapse enable_unfiltered_collapse_;
-  ReleaseStalePages release_stale_pages_;
   PreserveDonatedOnCollapse preserve_donated_on_collapse_;
   CollapseReleasedHugePages collapse_released_;
+  ReobserveHugepageBacked reobserve_hugepage_backed_;
 
   // Clock state cached at construction time, so that we do not read the
   // hardware clock nor recompute the record interval threshold for every

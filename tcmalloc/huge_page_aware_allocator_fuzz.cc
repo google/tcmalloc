@@ -44,6 +44,7 @@
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/clock.h"
+#include "tcmalloc/internal/fake_residency.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/memory_tag.h"
 #include "tcmalloc/internal/pageflags.h"
@@ -189,18 +190,11 @@ class FakePageFlags final : public PageFlagsBase {
   State& state_;
 };
 
-class FakeResidency final : public Residency {
+class FakeResidency final : public NoopResidency {
  public:
   explicit FakeResidency(State& state) : state_(state) {}
-  std::optional<Info> Get(const void* addr, size_t size) override {
-    return std::nullopt;
-  }
 
   SinglePageBitmaps GetUnbackedAndSwappedBitmaps(const void* addr) override;
-
-  size_t GetHardwarePagesInHugePage() const override {
-    return kHugePageSize / kPageSize;
-  }
 
  private:
   State& state_;
@@ -536,14 +530,27 @@ struct SetReleaseMaxFillerPages {
   }
 };
 
-struct SetEnableReleaseStalePages {
+struct SetPreferBackedFillerPages {
   bool value;
 
   void Perform(State& state) const;
 
   template <typename Sink>
-  friend void AbslStringify(Sink& sink, const SetEnableReleaseStalePages& s) {
-    absl::Format(&sink, "SetEnableReleaseStalePages{.value=%v}", s.value);
+  friend void AbslStringify(Sink& sink, const SetPreferBackedFillerPages& s) {
+    absl::Format(&sink, "SetPreferBackedFillerPages{.value=%v}", s.value);
+  }
+};
+
+struct SetFillerPreferReleasedOverDonated {
+  bool value;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink,
+                            const SetFillerPreferReleasedOverDonated& s) {
+    absl::Format(&sink, "SetFillerPreferReleasedOverDonated{.value=%v}",
+                 s.value);
   }
 };
 
@@ -566,6 +573,17 @@ struct SetMadvNoHugepageHugeRegions {
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const SetMadvNoHugepageHugeRegions& s) {
     absl::Format(&sink, "SetMadvNoHugepageHugeRegions{.value=%v}", s.value);
+  }
+};
+
+struct SetReobserveHugepageBacked {
+  bool value;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const SetReobserveHugepageBacked& s) {
+    absl::Format(&sink, "SetReobserveHugepageBacked{.value=%v}", s.value);
   }
 };
 
@@ -606,6 +624,57 @@ struct SetUsageLimitPressure {
   }
 };
 
+struct SetMinFreePagesToBreakDenseHugepage {
+  uint16_t pages;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink,
+                            const SetMinFreePagesToBreakDenseHugepage& s) {
+    absl::Format(&sink, "SetMinFreePagesToBreakDenseHugepage{.pages=%v}",
+                 s.pages);
+  }
+};
+
+struct SetMinFreePagesToBreakSparseHugepage {
+  uint16_t pages;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink,
+                            const SetMinFreePagesToBreakSparseHugepage& s) {
+    absl::Format(&sink, "SetMinFreePagesToBreakSparseHugepage{.pages=%v}",
+                 s.pages);
+  }
+};
+
+struct SetSubreleaseOrderByAllocationTime {
+  bool value;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink,
+                            const SetSubreleaseOrderByAllocationTime& s) {
+    absl::Format(&sink, "SetSubreleaseOrderByAllocationTime{.value=%v}",
+                 s.value);
+  }
+};
+
+struct SetRoundEnormousAllocsToHugepage {
+  bool value;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink,
+                            const SetRoundEnormousAllocsToHugepage& s) {
+    absl::Format(&sink, "SetRoundEnormousAllocsToHugepage{.value=%v}", s.value);
+  }
+};
+
 struct Instruction;
 
 template <typename Sink>
@@ -626,9 +695,12 @@ using ParamOp = std::variant<
     SetPreserveDonatedOnCollapse, SetReleaseSucceeds, SetCollapseSucceeds,
     SetHugeRegionAdaptiveRelease, SetAllocateSucceeds, SetBackAllocations,
     SetBackSizeThresholdBytes, ReentrantSubprogram, SetEnableUnfilteredCollapse,
-    SetReleaseMaxFillerPages, SetEnableReleaseStalePages,
-    SetCollapseReleasedHugepages, SetMadvNoHugepageHugeRegions, UpdateBitmaps,
-    SetUsageLimitPressure>;
+    SetReleaseMaxFillerPages, SetPreferBackedFillerPages,
+    SetFillerPreferReleasedOverDonated, SetCollapseReleasedHugepages,
+    SetMadvNoHugepageHugeRegions, SetReobserveHugepageBacked, UpdateBitmaps,
+    SetUsageLimitPressure, SetMinFreePagesToBreakDenseHugepage,
+    SetMinFreePagesToBreakSparseHugepage, SetSubreleaseOrderByAllocationTime,
+    SetRoundEnormousAllocsToHugepage>;
 
 template <typename Sink>
 void AbslStringify(Sink& sink, const ParamOp& p) {
@@ -797,6 +869,8 @@ struct State {
     HugeLength donated;
     Length abandoned;
     HugeLength reused_broken;
+    HugeLength regions_free_backed;
+    BackingStats regions_stats;
     {
       PageHeapSpinLockHolder l;
       stats = allocator.stats();
@@ -805,6 +879,8 @@ struct State {
       donated = allocator.DonatedHugePages();
       abandoned = allocator.AbandonedPages();
       reused_broken = allocator.ReusedBrokenHugePages();
+      regions_free_backed = allocator.RegionsFreeBacked();
+      regions_stats = allocator.RegionsStats();
     }
     TC_CHECK_EQ(release_stats, expected_stats);
     TC_CHECK_EQ(live_ranges.size(), allocs.size());
@@ -826,6 +902,10 @@ struct State {
     // it drops the lock to unback the remainder.
     const bool mid_operation = depth > 0 || lock_drops > 0;
     if (!mid_operation) {
+      // HugeRegionSet::ReleasePages subtracts unbacked hugepages from
+      // free_backed_count_ only when the sweep returns, so check the bound
+      // once any in-flight operation has finished.
+      TC_CHECK_LE(regions_free_backed.in_bytes(), regions_stats.free_bytes);
       CheckReleasedPagesNonResident();
     }
     auto parked_only = [&](size_t over) {
@@ -977,8 +1057,11 @@ void Instruction::Perform(State& state) const {
   std::visit([&](const auto& i) { i.Perform(state); }, instr);
 }
 
+constexpr size_t kMaxAllocPages =
+    HugeRegion::size().in_pages().raw_num() + 4 * kPagesPerHugePage.raw_num();
+
 void Alloc::Perform(State& state) const {
-  Length len(std::clamp<size_t>(length, 1, 4 * kPagesPerHugePage.raw_num()));
+  Length len(std::clamp<size_t>(length, 1, kMaxAllocPages));
   size_t num_obj = std::max<size_t>(num_objects, 1);
   size_t object_size = len.in_bytes() / num_obj;
   const Length align(
@@ -1026,7 +1109,7 @@ void Alloc::Perform(State& state) const {
   if (!s) {
     return;
   }
-  TC_CHECK_EQ(s.r.n, len);
+  TC_CHECK_EQ(s.r.n, state.allocator.AllocatedPages(len));
   TC_CHECK(GetMemoryTag(s.r.p.start_addr()) == state.tag);
   if (align > Length(1)) {
     // NewAligned requires a power-of-two alignment; honor the largest one the
@@ -1284,9 +1367,15 @@ void SetReleaseMaxFillerPages::Perform(State& state) const {
   state.allocator.forwarder().release_max_filler_pages.set(value);
 }
 
-void SetEnableReleaseStalePages::Perform(State& state) const {
-  state.allocator.forwarder().release_stale_pages.set(
-      value ? ReleaseStalePages::kEnabled : ReleaseStalePages::kDisabled);
+void SetPreferBackedFillerPages::Perform(State& state) const {
+  state.allocator.forwarder().prefer_backed_filler_pages.set(
+      value ? PreferBackedPages::kEnabled : PreferBackedPages::kDisabled);
+}
+
+void SetFillerPreferReleasedOverDonated::Perform(State& state) const {
+  state.allocator.forwarder().filler_prefer_released_over_donated.set(
+      value ? PreferReleasedOverDonated::kEnabled
+            : PreferReleasedOverDonated::kDisabled);
 }
 
 void SetCollapseReleasedHugepages::Perform(State& state) const {
@@ -1301,8 +1390,36 @@ void SetMadvNoHugepageHugeRegions::Perform(State& state) const {
             : MadviseRegionsNoHugepage::kDisabled);
 }
 
+void SetReobserveHugepageBacked::Perform(State& state) const {
+  state.allocator.forwarder().reobserve_hugepage_backed.set(
+      value ? ReobserveHugepageBacked::kEnabled
+            : ReobserveHugepageBacked::kDisabled);
+}
+
 void SetUsageLimitPressure::Perform(State& state) const {
   state.usage_limit_pressure = Length(pages);
+}
+
+void SetMinFreePagesToBreakDenseHugepage::Perform(State& state) const {
+  state.allocator.forwarder().min_free_pages_to_break_dense_hugepage.set(
+      std::clamp(Length(pages), Length(1), kPagesPerHugePage));
+}
+
+void SetMinFreePagesToBreakSparseHugepage::Perform(State& state) const {
+  state.allocator.forwarder().min_free_pages_to_break_sparse_hugepage.set(
+      std::clamp(Length(pages), Length(1), kPagesPerHugePage));
+}
+
+void SetSubreleaseOrderByAllocationTime::Perform(State& state) const {
+  state.allocator.forwarder().subrelease_order_by_allocation_time.set(
+      value ? SubreleaseOrderByAllocationTime::kEnabled
+            : SubreleaseOrderByAllocationTime::kDisabled);
+}
+
+void SetRoundEnormousAllocsToHugepage::Perform(State& state) const {
+  state.allocator.forwarder().round_enormous_allocs_to_hugepage.set(
+      value ? RoundEnormousAllocsToHugepage::kEnabled
+            : RoundEnormousAllocsToHugepage::kDisabled);
 }
 
 void UpdateBitmaps::Perform(State& state) const {
@@ -1365,6 +1482,13 @@ PageReleaseStats RunHPAA(FuzzHugePageAwareAllocatorOptions fuzz_options,
   TC_CHECK_EQ(state.allocator.DonatedHugePages(), NHugePages(0));
   TC_CHECK_EQ(state.allocator.AbandonedPages(), Length(0));
   TC_CHECK_EQ(state.allocator.ReusedBrokenHugePages(), NHugePages(0));
+  // Nor may any region hold a used page; with every span returned, every
+  // backed page in a region is on a free, backed hugepage.
+  const BackingStats regions = state.allocator.RegionsStats();
+  TC_CHECK_EQ(regions.system_bytes,
+              regions.free_bytes + regions.unmapped_bytes);
+  TC_CHECK_EQ(state.allocator.RegionsFreeBacked().in_bytes(),
+              regions.free_bytes);
   return final_stats;
 }
 
@@ -1376,8 +1500,6 @@ void FuzzHPAA(FuzzHugePageAwareAllocatorOptions fuzz_options,
 }
 
 auto AnyDuration() { return fuzztest::NonNegative<int64_t>(); }
-
-auto AnyPositiveDuration() { return fuzztest::Positive<int64_t>(); }
 
 auto GetHPAADomain() {
   return fuzztest::Map(
@@ -1448,14 +1570,19 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
           fuzztest::Arbitrary<SetEnableUnfilteredCollapse>()),
       fuzztest::Map([](SetReleaseMaxFillerPages s) { return ChangeParam{s}; },
                     fuzztest::Arbitrary<SetReleaseMaxFillerPages>()),
-      fuzztest::Map([](SetEnableReleaseStalePages s) { return ChangeParam{s}; },
-                    fuzztest::Arbitrary<SetEnableReleaseStalePages>()),
+      fuzztest::Map([](SetPreferBackedFillerPages s) { return ChangeParam{s}; },
+                    fuzztest::Arbitrary<SetPreferBackedFillerPages>()),
+      fuzztest::Map(
+          [](SetFillerPreferReleasedOverDonated s) { return ChangeParam{s}; },
+          fuzztest::Arbitrary<SetFillerPreferReleasedOverDonated>()),
       fuzztest::Map(
           [](SetCollapseReleasedHugepages s) { return ChangeParam{s}; },
           fuzztest::Arbitrary<SetCollapseReleasedHugepages>()),
       fuzztest::Map(
           [](SetMadvNoHugepageHugeRegions s) { return ChangeParam{s}; },
           fuzztest::Arbitrary<SetMadvNoHugepageHugeRegions>()),
+      fuzztest::Map([](SetReobserveHugepageBacked s) { return ChangeParam{s}; },
+                    fuzztest::Arbitrary<SetReobserveHugepageBacked>()),
       fuzztest::Map([](UpdateBitmaps u) { return ChangeParam{u}; },
                     fuzztest::Arbitrary<UpdateBitmaps>()),
       // Nonzero pressure makes every allocation release; keep it off half the
@@ -1468,7 +1595,24 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
           fuzztest::OneOf(
               fuzztest::Just(uint16_t{0}),
               fuzztest::InRange<uint16_t>(
-                  1, static_cast<uint16_t>(kPagesPerHugePage.raw_num())))));
+                  1, static_cast<uint16_t>(kPagesPerHugePage.raw_num())))),
+      fuzztest::Map(
+          [](uint16_t pages) {
+            return ChangeParam{
+                SetMinFreePagesToBreakDenseHugepage{.pages = pages}};
+          },
+          fuzztest::InRange<uint16_t>(
+              1, static_cast<uint16_t>(kPagesPerHugePage.raw_num()))),
+      fuzztest::Map(
+          [](uint16_t pages) {
+            return ChangeParam{
+                SetMinFreePagesToBreakSparseHugepage{.pages = pages}};
+          },
+          fuzztest::InRange<uint16_t>(
+              1, static_cast<uint16_t>(kPagesPerHugePage.raw_num()))),
+      fuzztest::Map(
+          [](SetRoundEnormousAllocsToHugepage s) { return ChangeParam{s}; },
+          fuzztest::Arbitrary<SetRoundEnormousAllocsToHugepage>()));
 
   if (depth <= 0) {
     return fuzztest::OneOf(
@@ -1489,10 +1633,28 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
                        fuzztest::VectorOf(GetInstructionDomain(depth - 1))));
 }
 
+auto GetAllocDomain() {
+  constexpr size_t kRegionPages = HugeRegion::size().in_pages().raw_num();
+  return fuzztest::Map(
+      [](size_t length, size_t num_objects, size_t alignment, bool use_aligned,
+         bool dense) {
+        return Alloc{.length = length,
+                     .num_objects = num_objects,
+                     .alignment = alignment,
+                     .use_aligned = use_aligned,
+                     .dense = dense};
+      },
+      fuzztest::OneOf(
+          fuzztest::InRange<size_t>(1, kPagesPerHugePage.raw_num()),
+          fuzztest::InRange<size_t>(1, 4 * kPagesPerHugePage.raw_num()),
+          fuzztest::InRange<size_t>(kRegionPages, kMaxAllocPages)),
+      fuzztest::Arbitrary<size_t>(), fuzztest::Arbitrary<size_t>(),
+      fuzztest::Arbitrary<bool>(), fuzztest::Arbitrary<bool>());
+}
+
 fuzztest::Domain<Instruction> GetInstructionDomain(int depth) {
   return fuzztest::OneOf(
-      fuzztest::Map([](Alloc a) { return Instruction{a}; },
-                    fuzztest::Arbitrary<Alloc>()),
+      fuzztest::Map([](Alloc a) { return Instruction{a}; }, GetAllocDomain()),
       fuzztest::Map([](Dealloc d) { return Instruction{d}; },
                     fuzztest::Arbitrary<Dealloc>()),
       fuzztest::Map([](ReleasePages r) { return Instruction{r}; },
@@ -2097,6 +2259,14 @@ TEST(HugePageAwareAllocatorTest, PrinterTest) {
             "SetPreserveDonatedOnCollapse{.value=true}");
   EXPECT_EQ(absl::StrCat(SetUsageLimitPressure{.pages = 3}),
             "SetUsageLimitPressure{.pages=3}");
+  EXPECT_EQ(absl::StrCat(SetMinFreePagesToBreakDenseHugepage{.pages = 8}),
+            "SetMinFreePagesToBreakDenseHugepage{.pages=8}");
+  EXPECT_EQ(absl::StrCat(SetMinFreePagesToBreakSparseHugepage{.pages = 16}),
+            "SetMinFreePagesToBreakSparseHugepage{.pages=16}");
+  EXPECT_EQ(absl::StrCat(SetSubreleaseOrderByAllocationTime{.value = true}),
+            "SetSubreleaseOrderByAllocationTime{.value=true}");
+  EXPECT_EQ(absl::StrCat(SetRoundEnormousAllocsToHugepage{.value = true}),
+            "SetRoundEnormousAllocsToHugepage{.value=true}");
 }
 
 // Regression tests for the three lock-drop interleavings while collapsing a
@@ -2194,6 +2364,79 @@ TEST(HugePageAwareAllocatorTest,
        Instruction{ChangeParam{ReentrantSubprogram{{}}}},
        Instruction{
            TreatTrackers{.enable_collapse = EnableCollapse::kEnabled}}});
+}
+
+// HugeRegionSet::ReleasePages subtracts unbacked hugepages from
+// free_backed_count_ only when the sweep returns, whereas HugeRegion subtracts
+// each contiguous batch before dropping pageheap_lock.
+TEST(HugePageAwareAllocatorTest, MultiBatchRegionRelease) {
+  const size_t pages_per_hp = kPagesPerHugePage.raw_num();
+  const size_t threshold_pages =
+      HLFromBytes(64 * 1024 * 1024).in_pages().raw_num();
+  const size_t slack_per_span = pages_per_hp - 1;
+  const size_t warmup = (threshold_pages + slack_per_span - 1) / slack_per_span;
+
+  // `warmup` spans cross the 64 MiB slack threshold to open a HugeRegion, and
+  // three more spans s0..s2 cover HPs 0..3; freeing s2 and s0 leaves HPs 0 and
+  // 3 free-and-backed, separated by s1 on HPs 1..2.
+  std::vector<Instruction> instructions(
+      warmup + 3,
+      Instruction{Alloc{.length = pages_per_hp + 1, .num_objects = 1}});
+  instructions.push_back(Instruction{Dealloc{.index = warmup + 2}});
+  instructions.push_back(Instruction{Dealloc{.index = warmup}});
+  instructions.push_back(Instruction{ReleasePagesBreakingHugepages{
+      .desired = 2 * pages_per_hp, .soft_limit_exceeded = true}});
+
+  const PageReleaseStats stats = RunHPAA(
+      FuzzHugePageAwareAllocatorOptions{
+          .tag = MemoryTag::kNormal,
+          .use_huge_region_more_often =
+              HugeRegionUsageOption::kUseForAllLargeAllocs},
+      instructions);
+  EXPECT_EQ(stats.soft_limit_exceeded, NHugePages(2).in_pages());
+}
+
+TEST(HugePageAwareAllocatorTest, RoundEnormousAllocs) {
+  constexpr size_t kRegionPages = HugeRegion::size().in_pages().raw_num();
+  RunHPAA(
+      FuzzHugePageAwareAllocatorOptions{
+          .tag = MemoryTag::kNormal,
+          .use_huge_region_more_often = HugeRegionUsageOption::kDefault},
+      {Instruction{
+           ChangeParam{SetRoundEnormousAllocsToHugepage{.value = true}}},
+       // Exactly HugeRegion::size() is not rounded; strictly larger requests
+       // round up for both unaligned and aligned allocations.
+       Instruction{Alloc{.length = kRegionPages,
+                         .num_objects = 1,
+                         .alignment = 1,
+                         .use_aligned = false,
+                         .dense = false}},
+       Instruction{Alloc{.length = kRegionPages + 1,
+                         .num_objects = 1,
+                         .alignment = 1,
+                         .use_aligned = false,
+                         .dense = false}},
+       Instruction{Alloc{.length = kRegionPages + 17,
+                         .num_objects = 1,
+                         .alignment = 4,
+                         .use_aligned = true,
+                         .dense = false}},
+       // Toggling the option off while rounded spans are live must keep
+       // accounting consistent across subsequent unrounded donations and frees.
+       Instruction{
+           ChangeParam{SetRoundEnormousAllocsToHugepage{.value = false}}},
+       Instruction{Alloc{.length = kRegionPages + 1,
+                         .num_objects = 1,
+                         .alignment = 1,
+                         .use_aligned = false,
+                         .dense = false}},
+       Instruction{GatherStatsPbtxt{}},
+       Instruction{PrintStats{.everything = true}},
+       Instruction{GatherSpanStats{}}, Instruction{Dealloc{.index = 0}},
+       Instruction{Dealloc{.index = 0}}, Instruction{Dealloc{.index = 0}},
+       Instruction{Dealloc{.index = 0}},
+       Instruction{ReleasePagesBreakingHugepages{
+           .desired = kMaxAllocPages, .soft_limit_exceeded = true}}});
 }
 
 }  // namespace

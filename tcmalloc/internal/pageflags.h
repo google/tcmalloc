@@ -21,6 +21,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <optional>
@@ -39,6 +40,10 @@ struct PageStats {
   // Number of mlocked bytes (KPF_MLOCKED); counts mlocked pages only and
   // excludes non-mlocked unevictable pages.
   size_t bytes_locked = 0;
+  // Number of bytes on pages marked KPF_INCOMPRESSIBLE in /proc/self/pageflags
+  // (set by kernels when a page is rejected by in-memory swap compression; 0 on
+  // kernels without this flag). Distinct from userspace compressibility and
+  // zero-byte estimates computed by CompressionAnalyzer.
   size_t bytes_incompressible = 0;
   // The number of seconds that must elapse (at minimum) for a page to be
   // considered "stale". 0 indicates that kstaled is disabled or we weren't
@@ -123,20 +128,12 @@ class PageFlags final : public PageFlagsBase {
 
  private:
   // Returns the offset in the pageflags file for the given virtual address.
-  [[nodiscard]] size_t GetOffset(uintptr_t vaddr);
-
-  // This helper seeks the internal file to the correct location for the given
-  // virtual address.
-  [[nodiscard]] absl::StatusCode Seek(uintptr_t vaddr);
+  [[nodiscard]] off_t GetOffset(uintptr_t vaddr) const;
 
   // Tries to read staleness information about the page that contains vaddr.
-  // Possibly seeks backwards in an effort to find head hugepages.
+  // Reads the head page if vaddr is a tail hugepage.
   [[nodiscard]] absl::StatusCode MaybeReadOne(uintptr_t vaddr, uint64_t& flags,
                                               bool& is_huge);
-  // This helper reads staleness information for `num_pages` worth of _full_
-  // pages and puts the results into `output`. It continues the read from the
-  // last Seek() or last Read operation.
-  [[nodiscard]] absl::StatusCode ReadMany(int64_t num_pages, PageStats& output);
 
   static constexpr const char* kKstaledScanSeconds =
       "/sys/kernel/mm/kstaled/scan_seconds";
@@ -158,7 +155,6 @@ class PageFlags final : public PageFlagsBase {
   // assume any compound pages are 2 MB.
   static constexpr int kHugePageSize = (2 << 20);
   static constexpr uintptr_t kHugePageMask = ~(kHugePageSize - 1);
-  const size_t kPagesInHugePage = kHugePageSize / kHardwarePageSize;
 
   uint64_t buf_[kEntriesInBuf];
   // Information about the previous head page. For any future-encountered tail

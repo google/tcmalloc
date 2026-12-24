@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <linux/kernel-page-flags.h>
 #include <stddef.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -121,10 +122,10 @@ void UpdateBitmapRun(bool cond, int i, int& run_start,
 }  // namespace
 
 PageFlags::PageFlags()
-    : fd_(signal_safe_open("/proc/self/pageflags", O_RDONLY)) {}
+    : fd_(signal_safe_open("/proc/self/pageflags", O_RDONLY | O_CLOEXEC)) {}
 
 PageFlags::PageFlags(const char* const alternate_filename)
-    : fd_(signal_safe_open(alternate_filename, O_RDONLY)) {
+    : fd_(signal_safe_open(alternate_filename, O_RDONLY | O_CLOEXEC)) {
   if (fd_ == -1) {
     TC_LOG("Could not open %s (errno %d)", alternate_filename, errno);
   }
@@ -136,28 +137,17 @@ PageFlags::~PageFlags() {
   }
 }
 
-size_t PageFlags::GetOffset(const uintptr_t vaddr) {
+off_t PageFlags::GetOffset(const uintptr_t vaddr) const {
   TC_ASSERT_EQ(vaddr % kHardwarePageSize, 0);
-  return vaddr / kHardwarePageSize * kPagemapEntrySize;
-}
-
-absl::StatusCode PageFlags::Seek(const uintptr_t vaddr) {
-  size_t offset = GetOffset(vaddr);
-  // Note: lseek can't be interrupted.
-  off_t status = ::lseek(fd_, offset, SEEK_SET);
-  if (status != offset) {
-    return absl::StatusCode::kUnavailable;
-  }
-  return absl::StatusCode::kOk;
+  return static_cast<off_t>(vaddr / kHardwarePageSize * kPagemapEntrySize);
 }
 
 absl::StatusCode PageFlags::MaybeReadOne(uintptr_t vaddr, uint64_t& flags,
                                          bool& is_huge) {
-  if (auto res = Seek(vaddr); res != absl::StatusCode::kOk) return res;
   static_assert(sizeof(flags) == kPagemapEntrySize);
-  auto status = signal_safe_read(fd_, reinterpret_cast<char*>(&flags),
-                                 kPagemapEntrySize, nullptr);
-  if (status != kPagemapEntrySize) {
+  if (signal_safe_pread(fd_, reinterpret_cast<char*>(&flags), kPagemapEntrySize,
+                        GetOffset(vaddr),
+                        /*bytes_read=*/nullptr) != kPagemapEntrySize) {
     return absl::StatusCode::kUnavailable;
   }
 
@@ -168,15 +158,12 @@ absl::StatusCode PageFlags::MaybeReadOne(uintptr_t vaddr, uint64_t& flags,
   }
 
   if (PageTail(flags)) {
-    if (auto res = Seek(vaddr & kHugePageMask); res != absl::StatusCode::kOk) {
-      return res;
-    }
-    auto status = signal_safe_read(fd_, reinterpret_cast<char*>(&flags),
-                                   kPagemapEntrySize, nullptr);
-    if (status != kPagemapEntrySize) {
+    if (signal_safe_pread(fd_, reinterpret_cast<char*>(&flags),
+                          kPagemapEntrySize, GetOffset(vaddr & kHugePageMask),
+                          /*bytes_read=*/nullptr) != kPagemapEntrySize) {
       return absl::StatusCode::kUnavailable;
     }
-    if (ABSL_PREDICT_FALSE(PageTail(flags))) {
+    if (ABSL_PREDICT_FALSE(!PageHead(flags) || !PageThp(flags))) {
       TC_LOG("Somehow still at tail page even after seeking?");
       return absl::StatusCode::kFailedPrecondition;
     }
@@ -193,39 +180,6 @@ absl::StatusCode PageFlags::MaybeReadOne(uintptr_t vaddr, uint64_t& flags,
   return absl::StatusCode::kOk;
 }
 
-absl::StatusCode PageFlags::ReadMany(int64_t num_pages, PageStats& output) {
-  while (num_pages > 0) {
-    const size_t batch_size = std::min<int64_t>(kEntriesInBuf, num_pages);
-    const size_t to_read = kPagemapEntrySize * batch_size;
-
-    // We read continuously. For the first read, this starts at wherever the
-    // first ReadOne ended. See above note for the reinterpret_cast.
-    auto status =
-        signal_safe_read(fd_, reinterpret_cast<char*>(buf_), to_read, nullptr);
-    if (status != to_read) {
-      return absl::StatusCode::kUnavailable;
-    }
-    for (int i = 0; i < batch_size; ++i) {
-      uint64_t flags = buf_[i];
-      if (PageHead(flags)) {
-        last_head_read_ = flags;
-      }
-
-      if (PageTail(flags)) {
-        if (ABSL_PREDICT_FALSE(last_head_read_ == -1)) {
-          TC_LOG("Did not see head page before tail page (i=%v, buf=%v)", i,
-                 buf_[i]);
-          return absl::StatusCode::kFailedPrecondition;
-        }
-        flags = last_head_read_;
-      }
-      MaybeAddToStats(output, flags, kHardwarePageSize);
-    }
-    num_pages -= batch_size;
-  }
-  return absl::StatusCode::kOk;
-}
-
 std::optional<bool> PageFlags::IsHugepageBacked(const void* const addr) {
   if (fd_ < 0) {
     return std::nullopt;
@@ -236,15 +190,11 @@ std::optional<bool> PageFlags::IsHugepageBacked(const void* const addr) {
   // Round address down to get the start of the first page that has any bytes
   // corresponding to the span [addr, addr+size).
   uintptr_t basePage = uaddr & ~(kHardwarePageSize - 1);
-  // Seek into fd.
-  if (auto res = Seek(basePage); res != absl::StatusCode::kOk) {
-    return std::nullopt;
-  }
   // Read entry
   static_assert(sizeof(flags) == kPagemapEntrySize);
-  auto status = signal_safe_read(fd_, reinterpret_cast<char*>(&flags),
-                                 kPagemapEntrySize, nullptr);
-  if (status != kPagemapEntrySize) {
+  if (signal_safe_pread(fd_, reinterpret_cast<char*>(&flags), kPagemapEntrySize,
+                        GetOffset(basePage),
+                        /*bytes_read=*/nullptr) != kPagemapEntrySize) {
     return std::nullopt;
   }
   // pass entry to check if its hugepage backed.
@@ -259,110 +209,72 @@ std::optional<PageStats> PageFlags::Get(const void* const addr,
   last_head_read_ = -1;
 
   PageStats ret;
-
   if (size == 0) return ret;
-  uint64_t result_flags = 0;
-  bool is_huge = false;
 
-  uintptr_t uaddr = reinterpret_cast<uintptr_t>(addr);
+  const uintptr_t uaddr = reinterpret_cast<uintptr_t>(addr);
+  const uintptr_t uend = uaddr + size;
   // Round address down to get the start of the first page that has any bytes
   // corresponding to the span [addr, addr+size).
-  uintptr_t basePage = uaddr & ~(kHardwarePageSize - 1);
+  uintptr_t vaddr = uaddr & ~(kHardwarePageSize - 1);
   // Round end address up to get the start of the first page that does not
   // have any bytes corresponding to the span [addr, addr+size).
-  // The span is a subset of [basePage, endPage).
-  uintptr_t endPage =
-      (uaddr + size + kHardwarePageSize - 1) & ~(kHardwarePageSize - 1);
+  // The span is a subset of [vaddr, endPage).
+  const uintptr_t endPage =
+      (uend + kHardwarePageSize - 1) & ~(kHardwarePageSize - 1);
 
-  int64_t remainingPages = (endPage - basePage) / kHardwarePageSize;
-
-  if (remainingPages == 1) {
-    if (auto res = MaybeReadOne(basePage, result_flags, is_huge);
-        res != absl::StatusCode::kOk) {
+  int64_t remainingPages = (endPage - vaddr) / kHardwarePageSize;
+  while (remainingPages > 0) {
+    const size_t batch_size = std::min<int64_t>(kEntriesInBuf, remainingPages);
+    const size_t to_read = kPagemapEntrySize * batch_size;
+    if (signal_safe_pread(fd_, reinterpret_cast<char*>(buf_), to_read,
+                          GetOffset(vaddr),
+                          /*bytes_read=*/nullptr) != to_read) {
       return std::nullopt;
     }
-    MaybeAddToStats(ret, result_flags, size);
-
-    if (ret.bytes_stale > 0) {
-      ret.stale_scan_seconds = MaybeReadStaleScanSeconds();
-    }
-    return ret;
-  }
-
-  // Since the input address might not be page-aligned (it can possibly point
-  // to an arbitrary object), we read staleness about the first page separately
-  // with ReadOne, then read the complete pages with ReadMany, and then read the
-  // last page with ReadOne again if needed.
-
-  // Handle the first page.
-  if (auto res = MaybeReadOne(basePage, result_flags, is_huge);
-      res != absl::StatusCode::kOk) {
-    return std::nullopt;
-  }
-  size_t firstPageSize = kHardwarePageSize - (uaddr - basePage);
-  if (is_huge) {
-    // The object starts in the middle of a native page, but the entire page
-    // might be stale. So the situation looks like, simplifying to four native
-    // pages per hugepage to make the diagram fit, an entire hugepage that looks
-    // like (where X is the span of interest):
-    //      .                basePage
-    // [....|..XX|XXXX|XXXX]
-    //  ^^^^^^^              some other stale object(s)
-    //         ^^            firstPageSize
-    //       ^^^^^^^^^^^^^^  `pages_represented` pages, each of
-    //       kHardwarePageSize
-    // The remainingPages <= 0 case covers the situation where the span ends
-    // before the hugepage.
-    const uint64_t base_page_offset = basePage & (kHugePageSize - 1);
-    const uint64_t base_page_index = base_page_offset / kHardwarePageSize;
-    const int64_t pages_represented = kPagesInHugePage - base_page_index;
-
-    remainingPages -= pages_represented;
-    if (remainingPages <= 0) {
-      // This hugepage represents every single page that this object is on;
-      // we're done.
-      MaybeAddToStats(ret, result_flags, size);
-
-      if (ret.bytes_stale > 0) {
-        ret.stale_scan_seconds = MaybeReadStaleScanSeconds();
+    for (size_t i = 0; i < batch_size; ++i, vaddr += kHardwarePageSize) {
+      if (IsAlignedTo(vaddr, kHugePageSize)) {
+        last_head_read_ = -1;
       }
-      return ret;
+      uint64_t flags = buf_[i];
+      if (ABSL_PREDICT_FALSE((PageHead(flags) || PageTail(flags)) &&
+                             !PageThp(flags))) {
+        // TODO(b/127849243): Support non-THP hugepages.
+        return std::nullopt;
+      }
+      if (PageHead(flags)) {
+        last_head_read_ = flags;
+      } else if (PageTail(flags)) {
+        // A tail page's flags are only on the compound head page, which we may
+        // not have read yet (either because the span starts on a tail page or
+        // because earlier pages in a deferred-split THP were unbacked/native).
+        // Simplifying to four native pages per hugepage to make the diagram
+        // fit, an entire hugepage looks like (where X is the span of interest):
+        // .                     vaddr & kHugePageMask (head page)
+        //      .                vaddr
+        // [....|..XX|XXXX|XXXX]
+        //  ^^^^^^^              some other stale object(s)
+        if (ABSL_PREDICT_FALSE(last_head_read_ == -1)) {
+          bool is_huge = false;
+          if (MaybeReadOne(vaddr & kHugePageMask, last_head_read_, is_huge) !=
+                  absl::StatusCode::kOk ||
+              ABSL_PREDICT_FALSE(!is_huge)) {
+            return std::nullopt;
+          }
+        }
+        flags = last_head_read_;
+      }
+      // Intersect [uaddr, uend) (where X is the span of interest) with each
+      // page [vaddr, vaddr + kHardwarePageSize) (delimited by |) to get
+      // [max(uaddr, vaddr), min(uend, vaddr + kHardwarePageSize)):
+      //         .         .           . .       uaddr, uend
+      // [....|..XX|XXXX|XX..]   or   [.XX.]
+      //         ^^ ^^^^ ^^            ^^        page_bytes
+      const size_t page_bytes =
+          std::min(uend, vaddr + kHardwarePageSize) - std::max(uaddr, vaddr);
+      MaybeAddToStats(ret, flags, page_bytes);
     }
-
-    // pages_represented - 1 is the number of full pages represented (see
-    // diagram)
-    MaybeAddToStats(
-        ret, result_flags,
-        firstPageSize + (pages_represented - 1) * kHardwarePageSize);
-
-    // We've read one uint64_t about a single page, but it represents 512 small
-    // pages. So the next page that is of interest is one hugepage away -- seek
-    // to make sure the next read doesn't double-count the native pages in
-    // between the two head pages.
-    if (auto res = Seek((basePage & kHugePageMask) + kHugePageSize);
-        res != absl::StatusCode::kOk) {
-      return std::nullopt;
-    }
-  } else {
-    remainingPages--;
-    MaybeAddToStats(ret, result_flags, firstPageSize);
+    remainingPages -= batch_size;
   }
-
-  // Handle all pages but the last page.
-  if (auto res = ReadMany(remainingPages - 1, ret);
-      res != absl::StatusCode::kOk) {
-    return std::nullopt;
-  }
-
-  // Check final page. It doesn't really matter if is_huge; we just want the
-  // statistics about the page that has the last byte of the object.
-  size_t lastPageSize = kHardwarePageSize - (endPage - uaddr - size);
-  if (auto res =
-          MaybeReadOne(endPage - kHardwarePageSize, result_flags, is_huge);
-      res != absl::StatusCode::kOk) {
-    return std::nullopt;
-  }
-  MaybeAddToStats(ret, result_flags, lastPageSize);
 
   if (ret.bytes_stale > 0) {
     ret.stale_scan_seconds = MaybeReadStaleScanSeconds();
@@ -384,19 +296,14 @@ PageFlagsBase::PageFlagsBitmaps PageFlags::GetSinglePageBitmaps(
     return ret;
   }
 
-  auto res = Seek(currPage);
-  if (res != absl::StatusCode::kOk) {
-    ret.status = res;
-    return ret;
-  }
-
   const size_t kHardwarePagesInHugePage = kHugePageSize / GetPageSize();
   const size_t kPagemapEntrySize = 8;
   const size_t kSizeOfHugepageInPagemap =
       kPagemapEntrySize * kHardwarePagesInHugePage;
 
-  auto status = signal_safe_read(fd_, reinterpret_cast<char*>(buf_),
-                                 kSizeOfHugepageInPagemap, nullptr);
+  auto status = signal_safe_pread(fd_, reinterpret_cast<char*>(buf_),
+                                  kSizeOfHugepageInPagemap, GetOffset(currPage),
+                                  /*bytes_read=*/nullptr);
   if (status != kSizeOfHugepageInPagemap) {
     TC_LOG("Could not read from pageflags file");
     ret.status = absl::StatusCode::kUnavailable;
@@ -445,7 +352,7 @@ PageFlagsBase::PageFlagsBitmaps PageFlags::GetSinglePageBitmaps(
 uint64_t PageFlags::MaybeReadStaleScanSeconds(const char* filename) {
   if (cached_scan_seconds_ != 0) return cached_scan_seconds_;
 
-  int fd = signal_safe_open(filename, O_RDONLY);
+  int fd = signal_safe_open(filename, O_RDONLY | O_CLOEXEC);
   if (fd == -1) {
     TC_LOG("could not open %s (errno %d)", filename, errno);
     return 0;

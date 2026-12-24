@@ -32,6 +32,7 @@
 
 #include "gtest/gtest.h"
 #include "fuzztest/fuzztest.h"
+#include "absl/base/optimization.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
@@ -122,7 +123,7 @@ struct State {
   // Shared by every DrainHandler: the reported capacity must match the model
   // and the objects must be ours.
   void HandleDrain(int cpu, size_t size_class, void** batch, size_t size,
-                   size_t cap);
+                   size_t cap, size_t expected_cap);
 
   // Allocates an object from the underlying malloc implementation that we can
   // freelist.
@@ -131,9 +132,20 @@ struct State {
 };
 
 // We select different sizes for different size classes, so that ASan can notice
-// if we confuse objects across size classes.
+// if we confuse objects across size classes, and span smaller than, equal to,
+// and larger than a cache line to exercise Pop prefetch offset calculations.
 static size_t FakeSizeForSizeClass(size_t size_class) {
-  return 16 + size_class;
+  static_assert(kNumClasses == 5);
+  static constexpr std::array<size_t, kNumClasses> kSizes = {
+      0,
+      16,
+      ABSL_CACHELINE_SIZE,
+      ABSL_CACHELINE_SIZE + 1,
+      2 * ABSL_CACHELINE_SIZE,
+  };
+  TC_CHECK_GT(size_class, 0);
+  TC_CHECK_LT(size_class, kSizes.size());
+  return kSizes[size_class];
 }
 
 void* State::AllocateObject(size_t size_class) {
@@ -188,10 +200,12 @@ void State::CheckValidObject(void* obj, size_t sc) const {
 }
 
 void State::HandleDrain(int cpu, size_t size_class, void** batch, size_t size,
-                        size_t cap) {
+                        size_t cap, size_t expected_cap) {
   TC_CHECK_LT(size_class, kNumClasses);
   TC_CHECK_LE(size, cap);
-  TC_CHECK_EQ(cap, expected_capacity[cpu][size_class]);
+  TC_CHECK_EQ(cap, expected_cap);
+  TC_CHECK_LE(cap, expected_capacity[cpu][size_class]);
+  expected_capacity[cpu][size_class] -= static_cast<uint16_t>(cap);
   for (size_t i = 0; i < size; ++i) {
     CheckValidObject(batch[i], size_class);
     available_objects[size_class].push_back(batch[i]);
@@ -208,7 +222,8 @@ State::~State() {
     slab.Drain(cpu, [&](int drained_cpu, size_t size_class, void** batch,
                         size_t size, size_t cap) {
       TC_CHECK_EQ(drained_cpu, cpu);
-      HandleDrain(drained_cpu, size_class, batch, size, cap);
+      HandleDrain(drained_cpu, size_class, batch, size, cap,
+                  expected_capacity[drained_cpu][size_class]);
     });
   }
 
@@ -267,20 +282,22 @@ struct Push {
 
 struct Pop {
   unsigned size_class;
+  size_t size = 0;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const Pop& p) {
-    absl::Format(&sink, "Pop{.size_class=%v}", p.size_class);
+    absl::Format(&sink, "Pop{.size_class=%v, .size=%v}", p.size_class, p.size);
   }
 
   void Perform(State& state) const {
     const size_t sc = 1 + (size_class % (kNumClasses - 1));
-    void* item = state.slab.Pop(sc);
+    const size_t obj_size = size % (FakeSizeForSizeClass(sc) + 1);
+    void* item = state.slab.Pop(sc, obj_size);
     if (item == nullptr) {
       auto [got_cpu, cached] = state.slab.CacheCpuSlab();
       if (cached && got_cpu >= 0 && !state.cpu_stopped[got_cpu]) {
         state.EnsureCpuInitialized(got_cpu);
-        item = state.slab.Pop(sc);
+        item = state.slab.Pop(sc, obj_size);
       }
     }
     if (item != nullptr) {
@@ -477,11 +494,11 @@ struct Drain {
     state.slab.Drain(target_cpu, [&](int cpu, size_t size_class, void** batch,
                                      size_t size, size_t cap) {
       TC_CHECK_EQ(cpu, target_cpu);
-      state.HandleDrain(cpu, size_class, batch, size, cap);
+      state.HandleDrain(cpu, size_class, batch, size, cap,
+                        state.expected_capacity[cpu][size_class]);
     });
-    state.expected_capacity[target_cpu].fill(0);
-
     for (size_t sc = 1; sc < kNumClasses; ++sc) {
+      TC_CHECK_EQ(state.expected_capacity[target_cpu][sc], 0);
       TC_CHECK_EQ(state.slab.Length(target_cpu, sc), 0);
       TC_CHECK_EQ(state.slab.Capacity(target_cpu, sc), 0);
     }
@@ -562,21 +579,28 @@ struct ResizeSlabs {
       new_max_capacity[sc] = max_capacities[sc - 1] % (kMaxCapacity + 1);
     }
 
-    const auto [old_slabs, old_slabs_size] = state.slab.ResizeSlabs(
+    const auto [old_slabs, old_slabs_size] = state.slab.CreateNewSlabs(
         new_shift, new_slabs,
         [&new_max_capacity](size_t sc) { return new_max_capacity[sc]; },
         [&] { state.max_capacity = new_max_capacity; },
         [&state](size_t cpu) { return state.cpu_initialized[cpu]; },
         [&state](int cpu, size_t size_class, void** batch, size_t size,
                  size_t cap) {
-          state.HandleDrain(cpu, size_class, batch, size, cap);
+          const size_t old_cap = state.expected_capacity[cpu][size_class];
+          const size_t kept =
+              std::min<size_t>(old_cap, state.max_capacity[size_class]);
+          state.HandleDrain(cpu, size_class, batch, size, cap, old_cap - kept);
         });
     TC_CHECK_EQ(state.slab.GetShift(), target_shift);
     const Shift old_shift = ToShiftType(current_shift);
     sized_aligned_delete(old_slabs, old_slabs_size, SlabAlignment(old_shift));
-    // ResizeSlabs starts every CPU at capacity 0 in the new slabs.
-    for (auto& caps : state.expected_capacity) {
-      caps.fill(0);
+    // ResizeSlabs() transfers existing pointers and capacities up to the
+    // new max capacities into the new slabs, draining only any excess via
+    // HandleDrain.
+    for (const auto& caps : state.expected_capacity) {
+      for (size_t size_class = 1; size_class < kNumClasses; ++size_class) {
+        TC_CHECK_LE(caps[size_class], state.max_capacity[size_class]);
+      }
     }
     auto [got_cpu, cached] = state.slab.CacheCpuSlab();
     if (cached && got_cpu >= 0 && !state.cpu_stopped[got_cpu]) {
@@ -602,34 +626,40 @@ struct UpdateMaxCapacities {
     }
     const size_t sc = 1 + (size_class % (kNumClasses - 1));
     const size_t target_cap = new_max_capacity % (kMaxCapacity + 1);
-    PerSizeClassMaxCapacity new_caps[1] = {
-        {.size_class = sc, .max_capacity = target_cap}};
     const Shift shift = ToShiftType(state.slab.GetShift());
     const size_t slabs_size = GetSlabsAllocSize(shift, state.num_cpus);
     void* new_slabs = Malloc(slabs_size, SlabAlignment(shift));
-    const auto [old_slabs, old_slabs_size] = state.slab.UpdateMaxCapacities(
-        new_slabs,
-        [&state, sc, target_cap](size_t size_class) {
-          // Return the new max capacity for the size class we want to grow.
-          if (size_class == sc) return target_cap;
-          // Since other size classes' max capacities are not changed, we can
-          // just return their current max capacities.
-          return state.MaxCapacity(size_class);
-        },
-        [&state](int size_class, uint16_t cap) {
-          state.max_capacity[size_class] = cap;
+    auto get_new_max_capacity = [&state, sc, target_cap](size_t size_class) {
+      // Return the new max capacity for the size class we want to grow.
+      if (size_class == sc) return target_cap;
+      // Since other size classes' max capacities are not changed, we can
+      // just return their current max capacities.
+      return state.MaxCapacity(size_class);
+    };
+    const auto [old_slabs, old_slabs_size] = state.slab.CreateNewSlabs(
+        shift, new_slabs, get_new_max_capacity,
+        [&state, &get_new_max_capacity] {
+          for (int sc = 0; sc < kNumClasses; ++sc) {
+            state.max_capacity[sc] = get_new_max_capacity(sc);
+          }
         },
         [&state](size_t cpu) { return state.cpu_initialized[cpu]; },
         [&state](int cpu, size_t size_class, void** batch, size_t size,
                  size_t cap) {
-          state.HandleDrain(cpu, size_class, batch, size, cap);
-        },
-        new_caps, 1);
+          const size_t old_cap = state.expected_capacity[cpu][size_class];
+          const size_t kept =
+              std::min<size_t>(old_cap, state.max_capacity[size_class]);
+          state.HandleDrain(cpu, size_class, batch, size, cap, old_cap - kept);
+        });
     TC_CHECK_EQ(state.max_capacity[sc], target_cap);
     sized_aligned_delete(old_slabs, old_slabs_size, SlabAlignment(shift));
-    // UpdateMaxCapacities starts every CPU at capacity 0 in the new slabs.
-    for (auto& caps : state.expected_capacity) {
-      caps.fill(0);
+    // UpdateMaxCapacities transfers existing pointers and capacities up to the
+    // new max capacities into the new slabs, draining only any excess via
+    // HandleDrain.
+    for (const auto& caps : state.expected_capacity) {
+      for (size_t size_class = 1; size_class < kNumClasses; ++size_class) {
+        TC_CHECK_LE(caps[size_class], state.max_capacity[size_class]);
+      }
     }
     auto [got_cpu, cached] = state.slab.CacheCpuSlab();
     if (cached && got_cpu >= 0 && !state.cpu_stopped[got_cpu]) {
@@ -767,6 +797,20 @@ TEST(PercpuTcmallocTest, FuzzPercpuTcmallocRegression) {
        UncacheCpuSlab{}, CacheCpuSlab{}, SwitchCpu{.cpu_index = 1},
        StopCpu{.cpu_index = 1}, StartCpu{.cpu_index = 1}},
       {kMaxCapacity, kMaxCapacity, kMaxCapacity, kMaxCapacity});
+
+  FuzzPercpuTcmalloc(
+      {StopCpu{.cpu_index = 50}, Pop{.size_class = 4294967295},
+       StartCpu{.cpu_index = 8}, Grow{.size_class = 2147483647, .len = 143},
+       Push{.size_class = 0},
+       GrowOtherClass{.cpu_index = 55, .size_class = 468428499, .len = 90},
+       CacheCpuSlab{}, PopBatch{.size_class = 2147483647, .count = 167},
+       PushBatch{.size_class = 1975813631, .count = 252},
+       PushBatch{.size_class = 4294967295, .count = 222}, Drain{.cpu_index = 6},
+       ReleasePerCPUSlabMetadata{.madvise_fail = false},
+       UpdateMaxCapacities{.size_class = 1, .new_max_capacity = 204},
+       SwitchCpu{.cpu_index = 237}, Push{.size_class = 0},
+       PushBatch{.size_class = 4294967295, .count = 15}},
+      {166, 109, 102, 186});
 }
 
 TEST(PercpuTcmallocTest, ResizeSlabsMaxCapacities) {
@@ -784,6 +828,33 @@ TEST(PercpuTcmallocTest, UpdateMaxCapacitiesToZero) {
        Grow{.size_class = 0, .len = 1}, Pop{.size_class = 0},
        Push{.size_class = 0}},
       {kMaxCapacity, kMaxCapacity, kMaxCapacity, kMaxCapacity});
+}
+
+TEST(PercpuTcmallocTest, UpdateMaxCapacitiesRetainsAndCapsCapacity) {
+  FuzzPercpuTcmalloc(
+      {// sc=1: cap=6, len=3; sc=2: cap=6, len=0; sc=3: cap=1, len=1; sc=4: 0.
+       Grow{.size_class = 0, .len = 5}, PushBatch{.size_class = 0, .count = 2},
+       Grow{.size_class = 1, .len = 5}, Grow{.size_class = 2, .len = 0},
+       Push{.size_class = 2},
+       // Grow sc=1 max_capacity (6 <= 16): retains all pointers and capacity.
+       UpdateMaxCapacities{.size_class = 0, .new_max_capacity = kMaxCapacity},
+       // Shrink sc=1 max_capacity with len (3) <= new_max_capacity (4) < cap
+       // (6): drains only unused capacity.
+       UpdateMaxCapacities{.size_class = 0, .new_max_capacity = 4},
+       Push{.size_class = 0},
+       // Shrink sc=1 max_capacity with len (4) > new_max_capacity (2): drains
+       // excess pointers and capacity, retaining 2 pointers.
+       UpdateMaxCapacities{.size_class = 0, .new_max_capacity = 2},
+       // Shrink sc=1 max_capacity to 0: drains all remaining pointers and
+       // capacity; subsequent operations on sc=1 are no-ops.
+       UpdateMaxCapacities{.size_class = 0, .new_max_capacity = 0},
+       Grow{.size_class = 0, .len = 1}, Push{.size_class = 0},
+       Pop{.size_class = 0},
+       // Grow sc=4 max_capacity from 0 to 4 and exercise it.
+       UpdateMaxCapacities{.size_class = 3, .new_max_capacity = 4},
+       Grow{.size_class = 3, .len = 3}, Push{.size_class = 3},
+       Pop{.size_class = 3}, Pop{.size_class = 2}},
+      {8, 8, 1, 0});
 }
 
 TEST(PercpuTcmallocTest, InitialMaxCapacitiesZero) {

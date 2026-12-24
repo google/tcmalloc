@@ -37,6 +37,7 @@
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/base/internal/cycleclock.h"
+#include "absl/base/internal/spinlock.h"
 #include "absl/base/macros.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
@@ -52,10 +53,13 @@
 #include "absl/time/time.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/huge_cache.h"
+#include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_page_subrelease.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/clock.h"
 #include "tcmalloc/internal/config.h"
+#include "tcmalloc/internal/fake_clock.h"
+#include "tcmalloc/internal/fake_residency.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/memory_tag.h"
 #include "tcmalloc/internal/pageflags.h"
@@ -180,8 +184,9 @@ class FakePageFlags : public PageFlagsBase {
   PageFlagsBitmaps GetSinglePageBitmaps(const void* addr) override {
     PageId p = PageIdContaining(addr);
     HugePage hp = HugePageContaining(p);
-    EXPECT_TRUE(page_flags_bitmaps_.contains(hp.start_addr()));
-    return page_flags_bitmaps_[hp.start_addr()];
+    auto it = page_flags_bitmaps_.find(hp.start_addr());
+    EXPECT_NE(it, page_flags_bitmaps_.end());
+    return it->second;
   }
 
   void SetStaleBitmap(const void* addr, const ResidencyBitmap& stale) {
@@ -207,30 +212,40 @@ class FakePageFlags : public PageFlagsBase {
     PageId p = PageIdContaining(addr);
     HugePage hp = HugePageContaining(p);
     auto it = is_hugepage_backed_.find(hp.start_addr());
-    if (it == is_hugepage_backed_.end()) {
-      return false;
+    std::optional<bool> ret =
+        it == is_hugepage_backed_.end() ? false : it->second;
+    if (unlocked_hook_ != nullptr) {
+      unlocked_hook_(addr);
     }
-    return it->second;
+    return ret;
   }
+
+  // Runs during IsHugepageBacked, while pageheap_lock is dropped.
+  std::function<void(const void*)> unlocked_hook_;
 
  private:
   absl::flat_hash_map<const void*, std::optional<bool>> is_hugepage_backed_;
   absl::flat_hash_map<const void*, PageFlagsBitmaps> page_flags_bitmaps_;
 };
 
-class FakeResidency : public Residency {
+class FakeResidency : public NoopResidency {
  public:
   FakeResidency() = default;
-  std::optional<Info> Get(const void* addr, size_t size) override {
-    return std::nullopt;
-  };
 
   SinglePageBitmaps GetUnbackedAndSwappedBitmaps(const void* addr) override {
     PageId p = PageIdContaining(addr);
     HugePage hp = HugePageContaining(p);
-    EXPECT_TRUE(residency_bitmaps_.contains(hp.start_addr()));
-    return residency_bitmaps_[hp.start_addr()];
-  };
+    auto it = residency_bitmaps_.find(hp.start_addr());
+    EXPECT_NE(it, residency_bitmaps_.end());
+    SinglePageBitmaps ret = it->second;
+    if (unlocked_hook_ != nullptr) {
+      unlocked_hook_(addr);
+    }
+    return ret;
+  }
+
+  // Runs during GetUnbackedAndSwappedBitmaps, while pageheap_lock is dropped.
+  std::function<void(const void*)> unlocked_hook_;
 
   void SetUnbackedAndSwappedBitmaps(const void* addr,
                                     const Bitmap<kMaxResidencyBits>& unbacked,
@@ -241,62 +256,19 @@ class FakeResidency : public Residency {
                                            absl::StatusCode::kOk};
   }
 
-  const size_t kHardwarePagesInHugePage = kHugePageSize / kPageSize;
-  size_t GetHardwarePagesInHugePage() const override {
-    return kHardwarePagesInHugePage;
-  };
-
  private:
   absl::flat_hash_map<const void*, SinglePageBitmaps> residency_bitmaps_;
 };
-
-class FakeClock {
- public:
-  FakeClock() = default;
-  [[nodiscard]] static int64_t now() {
-    now_calls_.fetch_add(1, std::memory_order_relaxed);
-    return clock_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] static double freq() {
-    freq_calls_.fetch_add(1, std::memory_order_relaxed);
-    return absl::ToDoubleNanoseconds(absl::Seconds(2));
-  }
-  static void Advance(absl::Duration d) {
-    clock_.fetch_add(static_cast<int64_t>(absl::ToDoubleSeconds(d) * freq()),
-                     std::memory_order_relaxed);
-  }
-  static void ResetClock() {
-    clock_.store(1234, std::memory_order_relaxed);
-    now_calls_.store(0, std::memory_order_relaxed);
-    freq_calls_.store(0, std::memory_order_relaxed);
-  }
-  [[nodiscard]] static size_t now_calls() {
-    return now_calls_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] static size_t freq_calls() {
-    return freq_calls_.load(std::memory_order_relaxed);
-  }
-  static void ResetCalls() {
-    now_calls_.store(0, std::memory_order_relaxed);
-    freq_calls_.store(0, std::memory_order_relaxed);
-  }
-
- private:
-  static std::atomic<int64_t> clock_;
-  static std::atomic<size_t> now_calls_;
-  static std::atomic<size_t> freq_calls_;
-};
-
-std::atomic<int64_t> FakeClock::clock_{1234};
-std::atomic<size_t> FakeClock::now_calls_{0};
-std::atomic<size_t> FakeClock::freq_calls_{0};
 
 class MockCollapse final : public MemoryModifyFunction {
  public:
   MockCollapse() = default;
   [[nodiscard]] MemoryModifyStatus operator()(Range r) override {
     EXPECT_EQ(r.n, kPagesPerHugePage);
-    ++collapsed_[r.start_addr()];
+    {
+      absl::base_internal::SpinLockHolder l(lock_);
+      ++collapsed_[r.start_addr()];
+    }
     FakeClock::Advance(latency_);
     if (unlocked_hook_ != nullptr) {
       unlocked_hook_(r);
@@ -310,12 +282,14 @@ class MockCollapse final : public MemoryModifyFunction {
   bool TriedCollapse(void* addr) const {
     PageId p = PageIdContaining(addr);
     HugePage hp = HugePageContaining(p);
+    absl::base_internal::SpinLockHolder l(lock_);
     return collapsed_.contains(hp.start_addr());
   }
 
   int TimesCollapsed(void* addr) {
     PageId p = PageIdContaining(addr);
     HugePage hp = HugePageContaining(p);
+    absl::base_internal::SpinLockHolder l(lock_);
     return collapsed_.contains(hp.start_addr()) ? collapsed_[hp.start_addr()]
                                                 : 0;
   }
@@ -325,7 +299,8 @@ class MockCollapse final : public MemoryModifyFunction {
   void SetLatency(absl::Duration latency) { latency_ = latency; }
 
  private:
-  absl::flat_hash_map<void*, int> collapsed_;
+  mutable absl::base_internal::SpinLock lock_;
+  absl::flat_hash_map<void*, int> collapsed_ ABSL_GUARDED_BY(lock_);
   bool success_ = true;
   int error_number_ = 0;
   absl::Duration latency_;
@@ -477,9 +452,9 @@ class FillerTest : public testing::Test {
   explicit FillerTest(
       SubreleaseUnbackedMode mode = SubreleaseUnbackedMode::kDisabled)
       : mode_(mode),
-        filler_(Clock{.now = FakeClock::now, .freq = FakeClock::freq},
-                MemoryTag::kNormal, blocking_unback_without_lock_, collapse_,
-                set_anon_vma_name_, mode) {
+        filler_(FakeClock::GetClock(), MemoryTag::kNormal,
+                blocking_unback_without_lock_, collapse_, set_anon_vma_name_,
+                mode) {
     // Reset success state
     blocking_unback_.success_ = true;
     blocking_unback_.backing_ = &backing_;
@@ -531,6 +506,12 @@ class FillerTest : public testing::Test {
   // where the output is hardcoded, we disable randomization through the
   // variable below.
   bool randomize_density_ = true;
+
+  [[nodiscard]] PageTracker::HugePageResidencyState GetResidencyState(
+      const PageTracker& pt) {
+    PageHeapSpinLockHolder l;
+    return pt.GetHugePageResidencyState();
+  }
 
   void CheckStats() {
     EXPECT_EQ(filler_.size(), hp_contained_);
@@ -645,47 +626,58 @@ class FillerTest : public testing::Test {
     return ret;
   }
 
-  Length ReleasePages(Length desired, SkipSubreleaseIntervals intervals = {}) {
+  Length ReleasePages(Length desired, SkipSubreleaseIntervals intervals = {},
+                      MinFreePagesToBreak min_free_pages_to_break = {
+                          .dense = Length(1), .sparse = Length(1)}) {
     PageHeapSpinLockHolder l;
     return filler_.ReleasePages(desired, intervals,
                                 ReleasePartialAllocPages::kDisabled,
-                                /*hit_limit=*/false);
+                                /*hit_limit=*/false, min_free_pages_to_break,
+                                order_by_allocation_time_);
   }
 
   Length ReleasePartialPages(Length desired,
-                             SkipSubreleaseIntervals intervals = {}) {
+                             SkipSubreleaseIntervals intervals = {},
+                             MinFreePagesToBreak min_free_pages_to_break = {
+                                 .dense = Length(1), .sparse = Length(1)}) {
     PageHeapSpinLockHolder l;
     return filler_.ReleasePages(desired, intervals,
                                 ReleasePartialAllocPages::kEnabled,
-                                /*hit_limit=*/false);
+                                /*hit_limit=*/false, min_free_pages_to_break,
+                                order_by_allocation_time_);
   }
 
-  Length HardReleasePages(Length desired) {
+  Length HardReleasePages(Length desired,
+                          MinFreePagesToBreak min_free_pages_to_break = {
+                              .dense = Length(1), .sparse = Length(1)}) {
     PageHeapSpinLockHolder l;
-    return filler_.ReleasePages(desired, SkipSubreleaseIntervals{},
-                                ReleasePartialAllocPages::kDisabled,
-                                /*hit_limit=*/true);
+    return filler_.ReleasePages(
+        desired, SkipSubreleaseIntervals{}, ReleasePartialAllocPages::kDisabled,
+        /*hit_limit=*/true, min_free_pages_to_break, order_by_allocation_time_);
   }
 
   PreserveDonatedOnCollapse preserve_donated_on_collapse_ =
       PreserveDonatedOnCollapse::kDisabled;
   CollapseReleasedHugePages collapse_released_ =
       CollapseReleasedHugePages::kDisabled;
+  ReobserveHugepageBacked reobserve_hugepage_backed_ =
+      ReobserveHugepageBacked::kEnabled;
+  SubreleaseOrderByAllocationTime order_by_allocation_time_ =
+      SubreleaseOrderByAllocationTime::kDisabled;
 
   void TreatHugepageTrackers(
       EnableCollapse enable_collapse,
       EnableUnfilteredCollapse enable_unfiltered_collapse,
-      ReleaseStalePages release_stale_pages, PageFlagsBase* pageflags,
-      Residency* residency) {
+      PageFlagsBase* pageflags, Residency* residency) {
     // Note that scoped pageheap lock isn't used here. This is because the
     // pageheap lock is manually unlocked before the collapse operation, and the
     // scoped lock doesn't recognize the manual unlock. In tests, collapse
     // allocates, so we use manual lock and unlock here.
     pageheap_lock.lock();
-    filler_.TreatHugepageTrackers(enable_collapse, enable_unfiltered_collapse,
-                                  release_stale_pages,
-                                  preserve_donated_on_collapse_,
-                                  collapse_released_, pageflags, residency);
+    filler_.TreatHugepageTrackers(
+        enable_collapse, enable_unfiltered_collapse,
+        preserve_donated_on_collapse_, collapse_released_,
+        reobserve_hugepage_backed_, pageflags, residency);
     pageheap_lock.unlock();
   }
 
@@ -705,6 +697,29 @@ class FillerTest : public testing::Test {
                           bool release_partial);
   // Tests fragmentation
   void FragmentationTest();
+
+  // Calls filler_.TryGet and returns the result as a PAlloc (with pt == nullptr
+  // on miss) so callers can pass successful allocations directly to DeleteRaw.
+  [[nodiscard]] PAlloc TryGetRaw(
+      Length n, SpanAllocInfo span_alloc_info, PreferBackedPages prefer_backed,
+      PreferReleasedOverDonated prefer_released_over_donated) {
+    PageHeapSpinLockHolder l;
+    auto res = filler_.TryGet(n, span_alloc_info, prefer_backed,
+                              prefer_released_over_donated);
+    PAlloc ret{
+        .pt = res.pt,
+        .p = res.page,
+        .n = n,
+        .mark = 0,
+        .span_alloc_info = span_alloc_info,
+        .from_released = res.from_released,
+    };
+    if (ret.pt != nullptr) {
+      ret.mark = ++next_mark_;
+      total_allocated_ += n;
+    }
+    return ret;
+  }
 
   // Returns true iff the filler returned an empty hugepage.
   bool DeleteRaw(const PAlloc& p) {
@@ -739,7 +754,9 @@ class FillerTest : public testing::Test {
     ret.span_alloc_info = span_alloc_info;
     if (!donated) {  // Donated means always create a new hugepage
       PageHeapSpinLockHolder l;
-      auto [pt, page, from_released] = filler_.TryGet(n, span_alloc_info);
+      auto [pt, page, from_released] =
+          filler_.TryGet(n, span_alloc_info, PreferBackedPages::kDisabled,
+                         PreferReleasedOverDonated::kDisabled);
       ret.pt = pt;
       ret.p = page;
       ret.from_released = from_released;
@@ -748,7 +765,8 @@ class FillerTest : public testing::Test {
       ret.pt = new PageTracker(GetBacking(), donated, clock_);
       {
         PageHeapSpinLockHolder l;
-        ret.p = ret.pt->Get(n, span_alloc_info).page;
+        ret.p =
+            ret.pt->Get(n, span_alloc_info, PreferBackedPages::kDisabled).page;
       }
       filler_.Contribute(ret.pt, donated, span_alloc_info);
       ++hp_contained_;
@@ -783,6 +801,16 @@ class FillerTest : public testing::Test {
     }
     residency.SetUnbackedAndSwappedBitmaps(hp.start_addr(), unbacked, swapped);
     pageflags.SetStaleBitmap(hp.start_addr(), {});
+  }
+
+  void MarkHugePageBackedInResidency(const PageTracker& pt,
+                                     FakePageFlags& pageflags,
+                                     FakeResidency& residency) {
+    void* addr = pt.location().start_addr();
+    Bitmap<kMaxResidencyBits> unbacked, swapped;
+    residency.SetUnbackedAndSwappedBitmaps(addr, unbacked, swapped);
+    pageflags.SetStaleBitmap(addr, {});
+    pageflags.MarkHugePageBacked(addr, /*is_hugepage_backed=*/true);
   }
 
   void ExpectTrackerReleaseState(
@@ -821,7 +849,8 @@ TEST_F(FillerTest, ClockCalls) {
   FakeClock::ResetCalls();
   {
     PageHeapSpinLockHolder l;
-    auto res = filler_.TryGet(Length(1), info);
+    auto res = filler_.TryGet(Length(1), info, PreferBackedPages::kDisabled,
+                              PreferReleasedOverDonated::kDisabled);
     EXPECT_EQ(res.pt, nullptr);
   }
   EXPECT_EQ(FakeClock::now_calls(), 0);
@@ -833,7 +862,7 @@ TEST_F(FillerTest, ClockCalls) {
   FakeClock::ResetCalls();
   TreatHugepageTrackers(EnableCollapse::kEnabled,
                         EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, /*pageflags=*/nullptr,
+                        /*pageflags=*/nullptr,
                         /*residency=*/nullptr);
   EXPECT_EQ(FakeClock::now_calls(), 2);
 #ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
@@ -846,7 +875,7 @@ TEST_F(FillerTest, ClockCalls) {
   PageId page1;
   {
     PageHeapSpinLockHolder l;
-    page1 = pt->Get(Length(1), info).page;
+    page1 = pt->Get(Length(1), info, PreferBackedPages::kDisabled).page;
     filler_.Contribute(pt, /*donated=*/false, info);
   }
 
@@ -857,7 +886,8 @@ TEST_F(FillerTest, ClockCalls) {
   PageId page2;
   {
     PageHeapSpinLockHolder l;
-    auto res = filler_.TryGet(Length(1), info);
+    auto res = filler_.TryGet(Length(1), info, PreferBackedPages::kDisabled,
+                              PreferReleasedOverDonated::kDisabled);
     alloc_pt = res.pt;
     page2 = res.page;
   }
@@ -892,7 +922,7 @@ TEST_F(FillerTest, ClockCalls) {
   // 5. Contribute and wait for pt to be sampled.
   while (true) {
     PageHeapSpinLockHolder l;
-    page1 = pt->Get(Length(1), info).page;
+    page1 = pt->Get(Length(1), info, PreferBackedPages::kDisabled).page;
     filler_.Contribute(pt, /*donated=*/false, info);
     if (pt->GetTagState().sampled_for_tagging) {
       break;
@@ -904,7 +934,8 @@ TEST_F(FillerTest, ClockCalls) {
 
   {
     PageHeapSpinLockHolder l;
-    auto res = filler_.TryGet(Length(1), info);
+    auto res = filler_.TryGet(Length(1), info, PreferBackedPages::kDisabled,
+                              PreferReleasedOverDonated::kDisabled);
     alloc_pt = res.pt;
     page2 = res.page;
   }
@@ -938,7 +969,7 @@ TEST_F(FillerTest, RecordLifetimeEdgeCases) {
     PageId page;
     {
       PageHeapSpinLockHolder l;
-      page = pt.Get(Length(1), info).page;
+      page = pt.Get(Length(1), info, PreferBackedPages::kDisabled).page;
       filler_.Contribute(&pt, /*donated=*/false, info);
     }
     FakeClock::Advance(delta);
@@ -984,7 +1015,8 @@ HugePageFiller: < 100000 ms <=      0 < 1000000 ms <=      1
   PageId page_overflow;
   {
     PageHeapSpinLockHolder l;
-    page_overflow = pt_overflow.Get(Length(1), info).page;
+    page_overflow =
+        pt_overflow.Get(Length(1), info, PreferBackedPages::kDisabled).page;
     low_freq_filler.Contribute(&pt_overflow, /*donated=*/false, info);
   }
   PageTracker* res_overflow;
@@ -1073,8 +1105,8 @@ TEST_F(FillerTest, ReleaseStaleFree) {
 
   // 1. Initially stale is empty, so nothing should be released.
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kEnabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   HugePageTreatmentStats stats_after = GetHugePageTreatmentStats();
   EXPECT_EQ(stats_after.treated_pages_stale_subreleased, Length(0));
@@ -1090,8 +1122,8 @@ TEST_F(FillerTest, ReleaseStaleFree) {
   pageflags.SetStaleBitmap(a1.pt->location().start_addr(), stale);
 
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kEnabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   stats_after = GetHugePageTreatmentStats();
   // Expect that 64 pages are subreleased, corresponding to all of the pages in
@@ -1114,8 +1146,8 @@ TEST_F(FillerTest, ReleaseStaleFree) {
   Delete(a2);
   Delete(a3);
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kEnabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   stats_after = GetHugePageTreatmentStats();
   // Expect that 128 pages are subreleased, corresponding to all of the pages in
@@ -1133,8 +1165,8 @@ TEST_F(FillerTest, ReleaseStaleFree) {
   // 4. Without advancing the clock, no trackers are eligible; per-pass stale
   // subrelease stats should reset to 0 on an empty pass.
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kEnabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   stats_after = GetHugePageTreatmentStats();
   EXPECT_EQ(stats_after.treated_pages_stale_subreleased, Length(0));
 
@@ -1162,8 +1194,8 @@ TEST_F(FillerTest, ReleaseFreePagesWhenAnyPageIsSwappedRespectsClock) {
   // No pages should be released because there aren't any swapped pages.
   ASSERT_EQ(filler_.size(), NHugePages(1));
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(0));
   EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_subreleased, Length(0));
 
@@ -1181,8 +1213,8 @@ TEST_F(FillerTest, ReleaseFreePagesWhenAnyPageIsSwappedRespectsClock) {
   // Though there is now any swapped page and some free/unreleased pages, we
   // haven't advanced the clock, so no pages should be released.
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(0));
   EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_subreleased, Length(0));
 
@@ -1190,8 +1222,8 @@ TEST_F(FillerTest, ReleaseFreePagesWhenAnyPageIsSwappedRespectsClock) {
   // should be released.
   FakeClock::Advance(absl::Minutes(100));
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(1));
   EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_subreleased, Length(1));
   DeleteVector(p1);
@@ -1236,8 +1268,8 @@ TEST_F(FillerTest, CollapseDenseBeforeSparse) {
   }
   ASSERT_EQ(filler_.size(), NHugePages(kNumAllocs * 2));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   for (int i = 0; i < kNumAllocs; ++i) {
     for (const auto& pa : dense_allocs[i]) {
@@ -1293,8 +1325,8 @@ TEST_F(FillerTest, CollapseOrderNObjects) {
   }
   ASSERT_EQ(filler_.size(), NHugePages(kNumAllocs * 2));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   for (int i = 0; i < kNumAllocs; ++i) {
     for (const auto& pa : multi_object_allocs[i]) {
@@ -1335,8 +1367,8 @@ TEST_F(FillerTest, ReleaseFreePagesWhenAnyPageIsSwapped) {
 
   ASSERT_EQ(filler_.size(), NHugePages(1));
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   // We expect to release the two free pages, since the second native page is
   // swapped. We expect to log this correctly.
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(2));
@@ -1352,8 +1384,8 @@ TEST_F(FillerTest, ReleaseFreePagesWhenAnyPageIsSwapped) {
   // Check that pages are not released again. We have to advance the clock.
   FakeClock::Advance(absl::Minutes(100));
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(2));
   EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_subreleased, Length(0));
 
@@ -1392,8 +1424,8 @@ TEST_F(FillerTest, ReleaseNoFreePages) {
 
   ASSERT_EQ(filler_.size(), NHugePages(1));
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   SubreleaseStats subrelease_stats = filler_.subrelease_stats();
   EXPECT_EQ(subrelease_stats.total_pages_subreleased, Length(0));
@@ -1443,8 +1475,8 @@ TEST_F(FillerTest, CheckAllocationsComeFromIntactHugepage) {
   // at least one swapped page, we subrelease from that.
   ASSERT_EQ(filler_.size(), NHugePages(2));
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   // There should be two pages released, from p1's hugepage.
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(2));
@@ -1564,13 +1596,13 @@ TEST_F(FillerTest, ParkedTrackerNameResetOnceAfterConcurrentTreatment) {
         // Free a's last page: it is parked, still pinned by the first pass.
         // A second pass then runs to completion before the name lands.
         EXPECT_FALSE(DeleteRaw(a));
-        TreatHugepageTrackers(
-            EnableCollapse::kDisabled, EnableUnfilteredCollapse::kDisabled,
-            ReleaseStalePages::kDisabled, &pageflags, &residency);
+        TreatHugepageTrackers(EnableCollapse::kDisabled,
+                              EnableUnfilteredCollapse::kDisabled, &pageflags,
+                              &residency);
       };
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   set_anon_vma_name_.unlocked_hook_ = nullptr;
   EXPECT_EQ(namings, 1);
   // The second pass left the parked tracker alone: only the first pass's
@@ -1615,8 +1647,8 @@ TEST_F(FillerTest, TreatmentReleaseClearsWasReleased) {
   residency.SetUnbackedAndSwappedBitmaps(a.p.start_addr(), unbacked, swapped);
   pageflags.SetStaleBitmap(a.p.start_addr(), {});
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_subreleased,
             kPagesPerHugePage - Length(1));
   ASSERT_TRUE(a.pt->released());
@@ -1656,9 +1688,9 @@ TEST_F(FillerTest, ParallelCollapseRelease) {
   auto collapse_function = [&]() {
     absl::BitGen rng;
     while (!done.load(std::memory_order_acquire)) {
-      TreatHugepageTrackers(
-          EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-          ReleaseStalePages::kDisabled, &pageflags, &residency);
+      TreatHugepageTrackers(EnableCollapse::kEnabled,
+                            EnableUnfilteredCollapse::kDisabled, &pageflags,
+                            &residency);
     }
   };
   std::thread collapse_thread = std::thread(collapse_function);
@@ -1702,9 +1734,15 @@ TEST_F(FillerTest, AllocateDuringRetirementUnback) {
     EXPECT_EQ(filler_.size(), NHugePages(1));
     EXPECT_EQ(filler_.unmapped_pages(), Length(0));
     EXPECT_EQ(filler_.used_pages(), kPagesPerHugePage - Length(1));
-    EXPECT_EQ(filler_.TryGet(Length(2), b.span_alloc_info).pt, nullptr);
-    auto [pt, page, from_released] =
-        filler_.TryGet(Length(1), b.span_alloc_info);
+    EXPECT_EQ(
+        filler_
+            .TryGet(Length(2), b.span_alloc_info, PreferBackedPages::kDisabled,
+                    PreferReleasedOverDonated::kDisabled)
+            .pt,
+        nullptr);
+    auto [pt, page, from_released] = filler_.TryGet(
+        Length(1), b.span_alloc_info, PreferBackedPages::kDisabled,
+        PreferReleasedOverDonated::kDisabled);
     EXPECT_EQ(pt, b.pt);
     EXPECT_FALSE(from_released);
     EXPECT_EQ(filler_.Put(pt, Range(page, Length(1)), b.span_alloc_info),
@@ -1737,7 +1775,12 @@ TEST_F(FillerTest, ReleaseDropsLockDuringUnback) {
     EXPECT_TRUE(a.pt->BeingReleased());
     // The tracker being released is off the filler lists, so it is not
     // eligible for allocation.
-    EXPECT_EQ(filler_.TryGet(Length(1), a.span_alloc_info).pt, nullptr);
+    EXPECT_EQ(
+        filler_
+            .TryGet(Length(1), a.span_alloc_info, PreferBackedPages::kDisabled,
+                    PreferReleasedOverDonated::kDisabled)
+            .pt,
+        nullptr);
     // The pages being unbacked are already accounted as unmapped.
     EXPECT_EQ(filler_.unmapped_pages(), kPagesPerHugePage - Length(1));
     EXPECT_EQ(filler_.free_pages(), Length(0));
@@ -1992,7 +2035,9 @@ TEST_F(FillerTest, ReleaseTargetMetLeavesCandidatesInPlace) {
     EXPECT_TRUE(b.pt->BeingReleased());
     EXPECT_FALSE(a.pt->BeingReleased());
     EXPECT_TRUE(a.pt->PinnedForRelease());
-    got = filler_.TryGet(Length(1), a.span_alloc_info);
+    got = filler_.TryGet(Length(1), a.span_alloc_info,
+                         PreferBackedPages::kDisabled,
+                         PreferReleasedOverDonated::kDisabled);
     EXPECT_EQ(got.pt, a.pt);
   };
   EXPECT_EQ(ReleasePages(kPagesPerHugePage - Length(1)),
@@ -2054,8 +2099,8 @@ TEST_F(FillerTest, TreatmentReleasesPendingCandidateDuringRelease) {
     EXPECT_TRUE(b.pt->BeingReleased());
     EXPECT_TRUE(a.pt->PinnedForRelease());
     TreatHugepageTrackers(EnableCollapse::kDisabled,
-                          EnableUnfilteredCollapse::kDisabled,
-                          ReleaseStalePages::kDisabled, &pageflags, &residency);
+                          EnableUnfilteredCollapse::kDisabled, &pageflags,
+                          &residency);
     EXPECT_TRUE(a.pt->released());
     EXPECT_EQ(a.pt->released_pages(), kPagesPerHugePage - Length(2));
     // Still pinned by the release in progress.
@@ -2142,8 +2187,8 @@ TEST_F(FillerTest, CollapseDuringRelease) {
     EXPECT_EQ(HugePageContaining(r.p), b.pt->location());
     EXPECT_TRUE(b.pt->BeingReleased());
     TreatHugepageTrackers(EnableCollapse::kEnabled,
-                          EnableUnfilteredCollapse::kDisabled,
-                          ReleaseStalePages::kDisabled, &pageflags, &residency);
+                          EnableUnfilteredCollapse::kDisabled, &pageflags,
+                          &residency);
     EXPECT_FALSE(collapse_.TriedCollapse(b.p.start_addr()));
     EXPECT_TRUE(collapse_.TriedCollapse(a.p.start_addr()));
     EXPECT_FALSE(a.pt->BeingCollapsed());
@@ -2153,7 +2198,9 @@ TEST_F(FillerTest, CollapseDuringRelease) {
   pageheap_lock.lock();
   const Length released = filler_.ReleasePages(
       2 * kPagesPerHugePage, SkipSubreleaseIntervals{},
-      ReleasePartialAllocPages::kDisabled, /*hit_limit=*/false);
+      ReleasePartialAllocPages::kDisabled, /*hit_limit=*/false,
+      MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)},
+      order_by_allocation_time_);
   pageheap_lock.unlock();
   EXPECT_EQ(released, 2 * kPagesPerHugePage - Length(3));
   blocking_unback_without_lock_.unlocked_hook_ = nullptr;
@@ -2193,8 +2240,8 @@ TEST_F(FillerTest, ReentrantPutDuringTreatmentRelease) {
     EXPECT_TRUE(a.pt->fully_freed());
   };
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   blocking_unback_without_lock_.unlocked_hook_ = nullptr;
   EXPECT_EQ(calls, 2);
   EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_subreleased,
@@ -2222,7 +2269,12 @@ TEST_F(FillerTest, ReentrantAllocateDuringRelease) {
   blocking_unback_without_lock_.unlocked_hook_ = [&](Range r) {
     ++calls;
     PageHeapSpinLockHolder l;
-    EXPECT_EQ(filler_.TryGet(Length(5), a.span_alloc_info).pt, nullptr);
+    EXPECT_EQ(
+        filler_
+            .TryGet(Length(5), a.span_alloc_info, PreferBackedPages::kDisabled,
+                    PreferReleasedOverDonated::kDisabled)
+            .pt,
+        nullptr);
   };
   EXPECT_EQ(ReleasePartialPages(kPagesPerHugePage),
             kPagesPerHugePage - Length(20));
@@ -2315,8 +2367,8 @@ TEST_F(FillerTest, ReleaseDuringCollapse) {
     EXPECT_FALSE(a.pt->released());
   };
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   collapse_.unlocked_hook_ = nullptr;
   EXPECT_EQ(calls, 1);
   EXPECT_FALSE(a.pt->BeingCollapsed());
@@ -2326,6 +2378,80 @@ TEST_F(FillerTest, ReleaseDuringCollapse) {
 
   EXPECT_EQ(ReleasePages(kPagesPerHugePage), kPagesPerHugePage - Length(1));
   EXPECT_TRUE(Delete(a));
+}
+
+// A second treatment pass that runs while an earlier pass has dropped
+// pageheap_lock must skip trackers the earlier pass already pinned, rather than
+// re-selecting them, collapsing them a second time, or clearing their
+// treatment pin before the earlier pass finishes.
+TEST_F(FillerTest, ConcurrentTreatmentDoesNotClobberPins) {
+  randomize_density_ = false;
+  PAlloc a = Allocate(Length(1));
+
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  pageflags.MarkHugePageBacked(a.p.start_addr(), /*is_hugepage_backed=*/false);
+  pageflags.SetStaleBitmap(a.p.start_addr(), {});
+  residency.SetUnbackedAndSwappedBitmaps(a.p.start_addr(), {}, {});
+
+  int collapse_calls = 0;
+  collapse_.unlocked_hook_ = [&](Range r) {
+    if (++collapse_calls > 1) {
+      return;
+    }
+    EXPECT_EQ(HugePageContaining(r.p), a.pt->location());
+    // A nested pass with collapse disabled must skip a.pt rather than
+    // selecting it and clearing its kCollapse pin in Restore().
+    TreatHugepageTrackers(EnableCollapse::kDisabled,
+                          EnableUnfilteredCollapse::kDisabled, &pageflags,
+                          &residency);
+    // A nested pass with collapse enabled must also skip a.pt rather than
+    // calling Collapse a second time while BeingCollapsed() is set.
+    TreatHugepageTrackers(EnableCollapse::kEnabled,
+                          EnableUnfilteredCollapse::kDisabled, &pageflags,
+                          &residency);
+    // Free the last allocation on a.pt while the outer treatment still holds
+    // a.pt: it must remain pinned and be parked rather than retired.
+    EXPECT_FALSE(DeleteRaw(a));
+  };
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  collapse_.unlocked_hook_ = nullptr;
+
+  EXPECT_EQ(collapse_calls, 1);
+  EXPECT_EQ(DrainFreedTrackers(), 1);
+  CheckStats();
+
+  PAlloc b = Allocate(Length(1));
+  b.pt->SetTagState({.sampled_for_tagging = true});
+  FakeClock::Advance(absl::Minutes(6));
+  pageflags.MarkHugePageBacked(b.p.start_addr(), /*is_hugepage_backed=*/true);
+
+  set_anon_vma_name_.SetIgnoreName(true);
+  int sampled_calls = 0;
+  set_anon_vma_name_.unlocked_hook_ =
+      [&](Range r, std::optional<absl::string_view> name) {
+        if (!name.has_value() || ++sampled_calls > 1) {
+          return;
+        }
+        EXPECT_EQ(HugePageContaining(r.p), b.pt->location());
+        FakeClock::Advance(absl::Minutes(6));
+        // Even if kRecordInterval elapses while the outer pass is naming b.pt,
+        // a nested pass must skip b.pt while its kSampled pin is held.
+        TreatHugepageTrackers(EnableCollapse::kDisabled,
+                              EnableUnfilteredCollapse::kDisabled, &pageflags,
+                              &residency);
+        EXPECT_FALSE(DeleteRaw(b));
+      };
+  TreatHugepageTrackers(EnableCollapse::kDisabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  set_anon_vma_name_.unlocked_hook_ = nullptr;
+
+  EXPECT_EQ(sampled_calls, 1);
+  EXPECT_EQ(DrainFreedTrackers(), 1);
+  CheckStats();
 }
 
 // Releases and collapses from the background while allocations are returned
@@ -2367,8 +2493,8 @@ TEST_F(FillerTest, ParallelReleaseCollapseAndFree) {
   auto on_drop = [&](Range) { std::this_thread::yield(); };
   blocking_unback_without_lock_.unlocked_hook_ = on_drop;
   collapse_.unlocked_hook_ = on_drop;
-  // Both background threads are running before the foreground loop starts.
-  absl::Barrier started(3);
+  // All background threads are running before the foreground loop starts.
+  absl::Barrier started(4);
   std::thread release_thread([&]() {
     started.Block();
     while (!done.load(std::memory_order_acquire)) {
@@ -2377,14 +2503,16 @@ TEST_F(FillerTest, ParallelReleaseCollapseAndFree) {
       ReleasePartialPages(kPagesPerHugePage);
     }
   });
-  std::thread collapse_thread([&]() {
+  auto run_collapse = [&]() {
     started.Block();
     while (!done.load(std::memory_order_acquire)) {
-      TreatHugepageTrackers(
-          EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-          ReleaseStalePages::kEnabled, &pageflags, &residency);
+      TreatHugepageTrackers(EnableCollapse::kEnabled,
+                            EnableUnfilteredCollapse::kDisabled, &pageflags,
+                            &residency);
     }
-  });
+  };
+  std::thread collapse_thread1(run_collapse);
+  std::thread collapse_thread2(run_collapse);
   started.Block();
 
   // See ParallelCollapseRelease for why DeleteRaw is used here.  Deallocations
@@ -2396,7 +2524,9 @@ TEST_F(FillerTest, ParallelReleaseCollapseAndFree) {
       PageId page;
       {
         PageHeapSpinLockHolder l;
-        auto result = filler_.TryGet(Length(1), info);
+        auto result =
+            filler_.TryGet(Length(1), info, PreferBackedPages::kDisabled,
+                           PreferReleasedOverDonated::kDisabled);
         pt = result.pt;
         page = result.page;
       }
@@ -2422,7 +2552,8 @@ TEST_F(FillerTest, ParallelReleaseCollapseAndFree) {
 
   done = true;
   release_thread.join();
-  collapse_thread.join();
+  collapse_thread1.join();
+  collapse_thread2.join();
   blocking_unback_without_lock_.unlocked_hook_ = nullptr;
   collapse_.unlocked_hook_ = nullptr;
 
@@ -2519,8 +2650,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked, ReleaseAfterCollapseBeforeRestore) {
     EXPECT_TRUE(first->released());
   };
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   collapse_.unlocked_hook_ = nullptr;
   ASSERT_EQ(calls, 2);
   ASSERT_NE(first, nullptr);
@@ -2532,12 +2663,15 @@ TEST_F(FillerTestWithSubreleaseUnbacked, ReleaseAfterCollapseBeforeRestore) {
 
   // The first hugepage is broken again and must be eligible for another
   // collapse; the second one stays collapsed.
-  EXPECT_TRUE(first->released());
-  EXPECT_FALSE(first->unbroken());
-  EXPECT_FALSE(first->GetHugePageResidencyState().maybe_hugepage_backed);
-  EXPECT_FALSE(second->released());
-  EXPECT_TRUE(second->unbroken());
-  EXPECT_TRUE(second->GetHugePageResidencyState().maybe_hugepage_backed);
+  {
+    PageHeapSpinLockHolder l;
+    EXPECT_TRUE(first->released());
+    EXPECT_FALSE(first->unbroken());
+    EXPECT_FALSE(first->GetHugePageResidencyState().maybe_hugepage_backed);
+    EXPECT_FALSE(second->released());
+    EXPECT_TRUE(second->unbroken());
+    EXPECT_TRUE(second->GetHugePageResidencyState().maybe_hugepage_backed);
+  }
   CheckStats();
 
   EXPECT_TRUE(Delete(a));
@@ -2583,8 +2717,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
     EXPECT_FALSE(first->released());
   };
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   collapse_.unlocked_hook_ = nullptr;
   ASSERT_EQ(calls, 2);
   ASSERT_NE(first, nullptr);
@@ -2594,14 +2728,95 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
   EXPECT_EQ(stats.collapse_attempted, NHugePages(2));
   EXPECT_EQ(stats.collapse_succeeded, NHugePages(2));
 
-  EXPECT_FALSE(first->released());
-  EXPECT_FALSE(first->unbroken());
-  EXPECT_FALSE(first->GetHugePageResidencyState().maybe_hugepage_backed);
-  EXPECT_TRUE(second->unbroken());
-  EXPECT_TRUE(second->GetHugePageResidencyState().maybe_hugepage_backed);
+  {
+    PageHeapSpinLockHolder l;
+    EXPECT_FALSE(first->released());
+    EXPECT_FALSE(first->unbroken());
+    EXPECT_FALSE(first->GetHugePageResidencyState().maybe_hugepage_backed);
+    EXPECT_TRUE(second->unbroken());
+    EXPECT_TRUE(second->GetHugePageResidencyState().maybe_hugepage_backed);
+  }
   CheckStats();
 
   DeleteVector(refill);
+  EXPECT_TRUE(Delete(a));
+  EXPECT_TRUE(Delete(b));
+}
+
+TEST_F(FillerTestWithSubreleaseUnbacked,
+       PreCollapseBitmapsNotAppliedAfterReleaseBeforeRestore) {
+  randomize_density_ = false;
+  // Place a and b on distinct hugepages so treatment collapses two trackers in
+  // sequence.
+  PAlloc a = Allocate(Length(1));
+  PAlloc b = Allocate(Length(1), /*donated=*/true);
+  ASSERT_NE(a.pt, b.pt);
+
+  // Give both trackers non-empty pre-collapse unbacked and swapped bitmaps
+  // below kMaxUnbackedPagesForCollapse and kMaxSwappedPagesForCollapse so
+  // Observe records those bitmaps before attempting TryUserspaceCollapse.
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  Bitmap<kMaxResidencyBits> unbacked, swapped;
+  unbacked.SetRange(
+      0, 2 * (kHugePageSize / kPageSize) / kPagesPerHugePage.raw_num());
+  swapped.SetBit(0);
+  for (const PAlloc& p : {a, b}) {
+    pageflags.MarkHugePageBacked(p.p.start_addr(),
+                                 /*is_hugepage_backed=*/false);
+    pageflags.SetStaleBitmap(p.p.start_addr(), {});
+    residency.SetUnbackedAndSwappedBitmaps(p.p.start_addr(), unbacked, swapped);
+  }
+
+  // While the second tracker is collapsing (after the first has already
+  // collapsed), release the first tracker to set released_since_selected, then
+  // reallocate and free its pages so they return to the backed-and-free state
+  // before RestoreOne runs.
+  int calls = 0;
+  PageTracker* first = nullptr;
+  std::vector<PAlloc> keep;
+  collapse_.unlocked_hook_ = [&](Range r) {
+    ++calls;
+    if (calls == 1) {
+      first = HugePageContaining(r.p) == a.pt->location() ? a.pt : b.pt;
+      return;
+    }
+    EXPECT_NE(HugePageContaining(r.p), first->location());
+    EXPECT_EQ(ReleasePages(kPagesPerHugePage), kPagesPerHugePage - Length(1));
+    EXPECT_TRUE(first->released());
+    PAlloc r1 = Allocate(kPagesPerHugePage - Length(1));
+    PAlloc r2 = Allocate(kPagesPerHugePage - Length(1));
+    EXPECT_FALSE(first->released());
+    if (r1.pt == first) {
+      EXPECT_FALSE(Delete(r1));
+      keep.push_back(r2);
+    } else {
+      EXPECT_FALSE(Delete(r2));
+      keep.push_back(r1);
+    }
+    EXPECT_FALSE(first->released());
+  };
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  collapse_.unlocked_hook_ = nullptr;
+  ASSERT_EQ(calls, 2);
+  ASSERT_NE(first, nullptr);
+
+  // Even though released_since_selected clears first's maybe_hugepage_backed
+  // flag in RestoreOne so a later pass re-examines it, the pre-collapse swapped
+  // and unbacked bitmaps were superseded by the collapse and must not
+  // subrelease or mark unbacked the newly backed free pages on first.
+  HugePageTreatmentStats stats = GetHugePageTreatmentStats();
+  EXPECT_EQ(stats.collapse_attempted, NHugePages(2));
+  EXPECT_EQ(stats.collapse_succeeded, NHugePages(2));
+  EXPECT_EQ(stats.treated_pages_subreleased, Length(0));
+  EXPECT_EQ(stats.treated_pages_unbacked_subreleased, Length(0));
+  EXPECT_FALSE(first->released());
+  EXPECT_EQ(first->released_pages(), Length(0));
+  CheckStats();
+
+  DeleteVector(keep);
   EXPECT_TRUE(Delete(a));
   EXPECT_TRUE(Delete(b));
 }
@@ -2626,8 +2841,8 @@ TEST_F(FillerTest, DontCollapseAlreadyHugepages) {
   }
   ASSERT_EQ(filler_.size(), NHugePages(1));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   for (const auto& pa : p1) {
     EXPECT_FALSE(collapse_.TriedCollapse(pa.p.start_addr()));
@@ -2658,8 +2873,8 @@ TEST_F(FillerTest, DontCollapseUnknownHugepages) {
   }
   ASSERT_EQ(filler_.size(), NHugePages(1));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   for (const auto& pa : p1) {
     EXPECT_FALSE(collapse_.TriedCollapse(pa.p.start_addr()));
@@ -2701,8 +2916,8 @@ TEST_F(FillerTest, DontCollapseAlreadyCollapsed) {
   }
   ASSERT_EQ(filler_.size(), NHugePages(1));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   check_stats(/*expected_eligible=*/NHugePages(1),
               /*expected_attempted=*/NHugePages(1),
               /*expected_succeeded=*/NHugePages(1));
@@ -2720,14 +2935,136 @@ TEST_F(FillerTest, DontCollapseAlreadyCollapsed) {
   // The first collapse was successful, so the second collapse should not
   // occur.
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   for (const auto& pa : p1) {
     EXPECT_EQ(collapse_.TimesCollapsed(pa.p.start_addr()), 1);
   }
   check_stats(/*expected_eligible=*/NHugePages(1),
               /*expected_attempted=*/NHugePages(1),
               /*expected_succeeded=*/NHugePages(1));
+  DeleteVector(p1);
+}
+
+// A tracker recorded as hugepage backed is trusted for kRecordInterval and
+// then re-observed when re-observation is enabled, recording the split or
+// collapsing it in the same pass.
+TEST_F(FillerTest, ReobservesStaleHugepageBackedTracker) {
+  randomize_density_ = false;
+  reobserve_hugepage_backed_ = ReobserveHugepageBacked::kDisabled;
+
+  std::vector<PAlloc> p1 = AllocateVector(kPagesPerHugePage / 2 - Length(1));
+  ASSERT_TRUE(!p1.empty());
+  ASSERT_EQ(filler_.size(), NHugePages(1));
+  PageTracker* pt = p1.front().pt;
+  void* addr = pt->location().start_addr();
+
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  MarkHugePageBackedInResidency(*pt, pageflags, residency);
+  Bitmap<kMaxResidencyBits> unbacked, swapped;
+  unbacked.SetRange(/*index=*/0, /*n=*/8);
+  residency.SetUnbackedAndSwappedBitmaps(addr, unbacked, swapped);
+
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  const PageTracker::HugePageResidencyState initial = GetResidencyState(*pt);
+  EXPECT_TRUE(initial.entry_valid);
+  EXPECT_TRUE(initial.maybe_hugepage_backed);
+  EXPECT_FALSE(collapse_.TriedCollapse(addr));
+
+  // With re-observation disabled, a stale hugepage-backed record is retained
+  // without querying pageflags or attempting collapse.
+  pageflags.MarkHugePageBacked(addr, /*is_hugepage_backed=*/false);
+  FakeClock::Advance(kRecordInterval + absl::Seconds(1));
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_EQ(GetResidencyState(*pt).record_time, initial.record_time);
+  EXPECT_TRUE(GetResidencyState(*pt).maybe_hugepage_backed);
+  EXPECT_FALSE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_eligible, NHugePages(1));
+
+  // Enable re-observation at runtime with collapse disabled: the pass records
+  // the split and its unbacked bitmap without attempting collapse.
+  reobserve_hugepage_backed_ = ReobserveHugepageBacked::kEnabled;
+
+  TreatHugepageTrackers(EnableCollapse::kDisabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  PageTracker::HugePageResidencyState split_state = GetResidencyState(*pt);
+  EXPECT_TRUE(split_state.entry_valid);
+  EXPECT_FALSE(split_state.maybe_hugepage_backed);
+  EXPECT_FALSE(split_state.unbacked.IsZero());
+  EXPECT_FALSE(collapse_.TriedCollapse(addr));
+
+  // Re-record the tracker as hugepage-backed. Once that record ages past
+  // kRecordInterval, re-observing it while still hugepage-backed refreshes its
+  // record_time without attempting collapse, so a subsequent split within the
+  // refreshed kRecordInterval window is still trusted as fresh.
+  pageflags.MarkHugePageBacked(addr, /*is_hugepage_backed=*/true);
+  FakeClock::Advance(kRecordInterval + absl::Seconds(1));
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  const double backed_record_time = GetResidencyState(*pt).record_time;
+  EXPECT_TRUE(GetResidencyState(*pt).maybe_hugepage_backed);
+  EXPECT_FALSE(collapse_.TriedCollapse(addr));
+
+  FakeClock::Advance(kRecordInterval + absl::Seconds(1));
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_GT(GetResidencyState(*pt).record_time, backed_record_time);
+  EXPECT_TRUE(GetResidencyState(*pt).maybe_hugepage_backed);
+  EXPECT_FALSE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_eligible, NHugePages(3));
+
+  pageflags.MarkHugePageBacked(addr, /*is_hugepage_backed=*/false);
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_TRUE(GetResidencyState(*pt).maybe_hugepage_backed);
+  EXPECT_FALSE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_eligible, NHugePages(3));
+
+  // Once the refreshed record is stale, the pass re-observes the tracker, finds
+  // the split, and collapses it in the same pass.
+  FakeClock::Advance(kRecordInterval + absl::Seconds(1));
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_TRUE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(collapse_.TimesCollapsed(addr), 1);
+  EXPECT_TRUE(GetResidencyState(*pt).maybe_hugepage_backed);
+  HugePageTreatmentStats stats = GetHugePageTreatmentStats();
+  EXPECT_EQ(stats.collapse_eligible, NHugePages(4));
+  EXPECT_EQ(stats.collapse_attempted, NHugePages(1));
+  EXPECT_EQ(stats.collapse_succeeded, NHugePages(1));
+
+  // If a concurrent ReleasePages unbacks and refills the tracker while
+  // pageheap_lock is dropped during re-observation, Restore must not assert or
+  // overwrite the broken state with maybe_hugepage_backed = true.
+  pageflags.MarkHugePageBacked(addr, /*is_hugepage_backed=*/true);
+  FakeClock::Advance(kRecordInterval + absl::Seconds(1));
+  std::optional<PAlloc> refill;
+  pageflags.unlocked_hook_ = [&](const void*) {
+    const Length free_pages =
+        kPagesPerHugePage - (kPagesPerHugePage / 2 - Length(1));
+    EXPECT_EQ(ReleasePages(kPagesPerHugePage), free_pages);
+    EXPECT_TRUE(pt->released());
+    refill = Allocate(free_pages);
+    EXPECT_FALSE(pt->released());
+  };
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  pageflags.unlocked_hook_ = nullptr;
+  ASSERT_TRUE(refill.has_value());
+  EXPECT_FALSE(GetResidencyState(*pt).maybe_hugepage_backed);
+
+  EXPECT_FALSE(Delete(*refill));
   DeleteVector(p1);
 }
 
@@ -2743,20 +3080,20 @@ TEST_F(FillerTest, SetAnonVmaName) {
   p.pt->SetTagState({.sampled_for_tagging = true});
   pageflags.MarkHugePageBacked(p.pt->location().start_addr(), true);
   set_anon_vma_name_.SetExpectedName(
-      "tcmalloc_region_NORMAL_pg_8192_lfr_240_na_0_no_256_d_1_r_0");
+      "tcmalloc_region_NORMAL_pg_8192_lfr_240_na_0_no_256_d_1_r_0_a_1");
 
   FakeClock::Advance(absl::Minutes(10));
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(set_anon_vma_name_.TimesCalled(), 1);
 
   // Advance clock by 10 seconds, which is not enough to sample the tracker
   // again.
   FakeClock::Advance(absl::Seconds(10));
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(set_anon_vma_name_.TimesCalled(), 1);
 
   // Allocate and advance.  nobjects should round up.
@@ -2764,28 +3101,40 @@ TEST_F(FillerTest, SetAnonVmaName) {
   PAlloc p2 = AllocateWithSpanAllocInfo(Length(1), info);
 
   set_anon_vma_name_.SetExpectedName(
-      "tcmalloc_region_NORMAL_pg_8192_lfr_240_na_0_no_512_d_1_r_0");
+      "tcmalloc_region_NORMAL_pg_8192_lfr_240_na_0_no_512_d_1_r_0_a_1");
 
   FakeClock::Advance(absl::Minutes(10));
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(set_anon_vma_name_.TimesCalled(), 2);
 
-  // Allocate and advance.  nobjects should remain unchanged.
+  // Advance without new allocations so the age bucket increases (3h10m -> a_2).
+  set_anon_vma_name_.SetExpectedName(
+      "tcmalloc_region_NORMAL_pg_8192_lfr_240_na_0_no_512_d_1_r_0_a_2");
+  FakeClock::Advance(absl::Hours(3));
+  TreatHugepageTrackers(EnableCollapse::kDisabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_EQ(set_anon_vma_name_.TimesCalled(), 3);
+
+  // Allocate and advance. nobjects should remain unchanged and age bucket
+  // resets to a_1 (10m since p3).
   PAlloc p3 = AllocateWithSpanAllocInfo(Length(1), info);
+  set_anon_vma_name_.SetExpectedName(
+      "tcmalloc_region_NORMAL_pg_8192_lfr_240_na_0_no_512_d_1_r_0_a_1");
 
   FakeClock::Advance(absl::Minutes(10));
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
-  EXPECT_EQ(set_anon_vma_name_.TimesCalled(), 3);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_EQ(set_anon_vma_name_.TimesCalled(), 4);
 
   set_anon_vma_name_.SetExpectedName("tcmalloc_region_NORMAL");
   Delete(p);
   Delete(p2);
   Delete(p3);
-  EXPECT_EQ(set_anon_vma_name_.TimesCalled(), 4);
+  EXPECT_EQ(set_anon_vma_name_.TimesCalled(), 5);
 }
 
 // Checks that we collapse hugepages that are eligible to be collapsed.
@@ -2811,8 +3160,8 @@ TEST_F(FillerTest, CollapseHugepages) {
 
   ASSERT_EQ(filler_.size(), NHugePages(1));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   for (const auto& pa : p1) {
     EXPECT_TRUE(collapse_.TriedCollapse(pa.p.start_addr()));
     EXPECT_EQ(collapse_.TimesCollapsed(pa.p.start_addr()), 1);
@@ -2851,8 +3200,8 @@ TEST_F(FillerTest, DontCollapseHugepages) {
 
     ASSERT_EQ(filler_.size(), NHugePages(1));
     TreatHugepageTrackers(EnableCollapse::kEnabled,
-                          EnableUnfilteredCollapse::kDisabled,
-                          ReleaseStalePages::kDisabled, &pageflags, &residency);
+                          EnableUnfilteredCollapse::kDisabled, &pageflags,
+                          &residency);
     for (const auto& pa : p1) {
       EXPECT_FALSE(collapse_.TriedCollapse(pa.p.start_addr()));
     }
@@ -2901,8 +3250,8 @@ TEST_F(FillerTest, CollapseHugepagesDueToUnfilteredCollapse) {
     ASSERT_EQ(filler_.size(), NHugePages(1));
 
     TreatHugepageTrackers(EnableCollapse::kEnabled,
-                          EnableUnfilteredCollapse::kEnabled,
-                          ReleaseStalePages::kDisabled, &pageflags, &residency);
+                          EnableUnfilteredCollapse::kEnabled, &pageflags,
+                          &residency);
     for (const auto& pa : p1) {
       EXPECT_TRUE(collapse_.TriedCollapse(pa.p.start_addr()));
     }
@@ -2953,8 +3302,8 @@ TEST_F(FillerTest, CollapseLatency) {
   const absl::Duration latency = absl::Microseconds(100);
   collapse_.SetLatency(latency);
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   for (const auto& pa : p1) {
     EXPECT_TRUE(collapse_.TriedCollapse(pa.p.start_addr()));
     EXPECT_EQ(collapse_.TimesCollapsed(pa.p.start_addr()), 1);
@@ -3020,8 +3369,8 @@ TEST_F(FillerTest, EarlyBackoff) {
   ASSERT_EQ(filler_.size(), NHugePages(2));
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   // As latency of each collapse is high, p1 should have been collapsed, but
   // p2 should have been skipped.
@@ -3081,9 +3430,9 @@ TEST_F(FillerTest, BackoffFromCollapse) {
 
       ASSERT_EQ(filler_.size(), NHugePages(1));
 
-      TreatHugepageTrackers(
-          EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-          ReleaseStalePages::kDisabled, &pageflags, &residency);
+      TreatHugepageTrackers(EnableCollapse::kEnabled,
+                            EnableUnfilteredCollapse::kDisabled, &pageflags,
+                            &residency);
       // We exponentially backoff from collapse, depending on the latency.
       // If the latency is high, increase max_backoff periodically. In case it
       // is low, periodically decrease max_backoff.
@@ -3154,8 +3503,8 @@ TEST_F(FillerTest, DontCollapseReleasedPages) {
 
   ASSERT_EQ(filler_.size(), NHugePages(1));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   HugePageTreatmentStats treatment_stats = GetHugePageTreatmentStats();
   EXPECT_EQ(treatment_stats.collapse_eligible, NHugePages(1));
@@ -3206,8 +3555,8 @@ TEST_F(FillerTest, CollapseFailure) {
   }
   ASSERT_EQ(filler_.size(), NHugePages(1));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   for (const auto& pa : p1) {
     EXPECT_TRUE(collapse_.TriedCollapse(pa.p.start_addr()));
     EXPECT_EQ(collapse_.TimesCollapsed(pa.p.start_addr()), 1);
@@ -3221,8 +3570,8 @@ TEST_F(FillerTest, CollapseFailure) {
   FakeClock::Advance(absl::Minutes(10));
   collapse_.SetErrorNumber(ENOMEM);
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   check_stats(/*expected_eligible=*/NHugePages(2),
               /*expected_attempted=*/NHugePages(2),
               /*expected_succeeded=*/NHugePages(0), CollapseErrorType::kENoMem,
@@ -3231,8 +3580,8 @@ TEST_F(FillerTest, CollapseFailure) {
   FakeClock::Advance(absl::Minutes(10));
   collapse_.SetErrorNumber(EBUSY);
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   check_stats(/*expected_eligible=*/NHugePages(3),
               /*expected_attempted=*/NHugePages(3),
               /*expected_succeeded=*/NHugePages(0), CollapseErrorType::kEBusy,
@@ -3241,8 +3590,8 @@ TEST_F(FillerTest, CollapseFailure) {
   FakeClock::Advance(absl::Minutes(10));
   collapse_.SetErrorNumber(EAGAIN);
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   check_stats(/*expected_eligible=*/NHugePages(4),
               /*expected_attempted=*/NHugePages(4),
               /*expected_succeeded=*/NHugePages(0), CollapseErrorType::kEAgain,
@@ -3251,8 +3600,8 @@ TEST_F(FillerTest, CollapseFailure) {
   FakeClock::Advance(absl::Minutes(10));
   collapse_.SetErrorNumber(EACCES);
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   check_stats(/*expected_eligible=*/NHugePages(5),
               /*expected_attempted=*/NHugePages(5),
               /*expected_succeeded=*/NHugePages(0), CollapseErrorType::kEAcces,
@@ -3261,8 +3610,8 @@ TEST_F(FillerTest, CollapseFailure) {
   FakeClock::Advance(absl::Minutes(10));
   collapse_.SetErrorNumber(EFAULT);
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   check_stats(/*expected_eligible=*/NHugePages(6),
               /*expected_attempted=*/NHugePages(6),
               /*expected_succeeded=*/NHugePages(0), CollapseErrorType::kEFault,
@@ -3271,8 +3620,8 @@ TEST_F(FillerTest, CollapseFailure) {
   FakeClock::Advance(absl::Minutes(10));
   collapse_.SetErrorNumber(0);
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   check_stats(/*expected_eligible=*/NHugePages(7),
               /*expected_attempted=*/NHugePages(7),
               /*expected_succeeded=*/NHugePages(0),
@@ -3281,8 +3630,8 @@ TEST_F(FillerTest, CollapseFailure) {
   FakeClock::Advance(absl::Minutes(10));
   collapse_.SetErrorNumber(ENOSYS);
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   check_stats(/*expected_eligible=*/NHugePages(8),
               /*expected_attempted=*/NHugePages(8),
               /*expected_succeeded=*/NHugePages(0), CollapseErrorType::kOther,
@@ -3316,8 +3665,8 @@ TEST_F(FillerTest, CollapseFailureOnReleasedTrackerReportsRejected) {
   pageflags.SetStaleBitmap(hp.start_addr(), {});
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_FALSE(collapse_.TriedCollapse(hp.start_addr()));
 
   HugePageTreatmentStats treatment_stats = GetHugePageTreatmentStats();
@@ -3373,8 +3722,8 @@ TEST_F(FillerTest, CollapseClock) {
   }
   ASSERT_EQ(filler_.size(), NHugePages(1));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   for (const auto& pa : p1) {
     EXPECT_TRUE(collapse_.TriedCollapse(pa.p.start_addr()));
     EXPECT_EQ(collapse_.TimesCollapsed(pa.p.start_addr()), 1);
@@ -3391,8 +3740,8 @@ TEST_F(FillerTest, CollapseClock) {
   }
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   for (const auto& pa : p1) {
     EXPECT_TRUE(collapse_.TriedCollapse(pa.p.start_addr()));
     EXPECT_EQ(collapse_.TimesCollapsed(pa.p.start_addr()), 1);
@@ -3403,8 +3752,8 @@ TEST_F(FillerTest, CollapseClock) {
 
   FakeClock::Advance(absl::Minutes(10));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   for (const auto& pa : p1) {
     EXPECT_TRUE(collapse_.TriedCollapse(pa.p.start_addr()));
     EXPECT_EQ(collapse_.TimesCollapsed(pa.p.start_addr()), 2);
@@ -3438,8 +3787,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked, SubreleaseUnbackedPages) {
   }
 
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(1));
   EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_unbacked_subreleased,
             Length(1));
@@ -3478,8 +3827,8 @@ TEST_F(FillerTest, SubreleaseUnbackedPagesDisabled) {
   }
 
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(0));
   EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_unbacked_subreleased,
             Length(0));
@@ -3508,8 +3857,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked, SubreleaseUnbackedTelemetry) {
   }
 
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   std::string buffer_text = PrintToString(1024 * 1024, [&](Printer& printer) {
     PageHeapSpinLockHolder l;
@@ -3547,8 +3896,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked, SubreleaseUnbackedPartial) {
   pageflags.SetStaleBitmap(p1.p.start_addr(), {});
 
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   Delete(p3);
 
@@ -3597,8 +3946,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
   }
 
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(0));
 
@@ -3627,8 +3976,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked, SubreleaseUnbackedAndSwapped) {
   }
 
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(2));
   DeleteVector(p1);
 }
@@ -3655,8 +4004,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked, SubreleaseUnbackedRecovery) {
   }
 
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(10));
 
@@ -3668,6 +4017,63 @@ TEST_F(FillerTestWithSubreleaseUnbacked, SubreleaseUnbackedRecovery) {
 
   DeleteVector(p2);
   DeleteVector(p1);
+}
+
+// When treatment observes a hugepage that is no longer hugepage-backed while
+// its pages remain backed:
+// 1. We touch/allocate a piece of memory and get a hugepage, so everything is
+//    backed.
+// 2. We treat the tracker and observe that the memory is still backed (empty
+//    unbacked bitmap), but it is no longer a hugepage (e.g., the kernel
+//    swapped/unswapped or split it) and collapse fails. Because it is no longer
+//    a hugepage, MarkSubreleased puts the broken tracker on the released list
+//    (regular_alloc_partial_released_) even though zero pages were released.
+// 3. When we allocate the remaining page from that tracker, TryGet pulls it
+//    from the released (non-hugepage) list, but because zero pages were
+//    released (and nothing needs to be backed), it must not report
+//    was_released or increment previously_released_huge_pages().
+TEST_F(FillerTestWithSubreleaseUnbacked,
+       BrokenTrackerWithZeroReleasedPagesDoesNotIncrementPreviouslyReleased) {
+  randomize_density_ = false;
+  SpanAllocInfo info = {.objects_per_span = 1,
+                        .density = AccessDensityPrediction::kSparse};
+
+  // 1. Allocate kPagesPerHugePage - 1 pages on a single tracker.
+  PAlloc a1 = AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(1), info);
+  PageTracker* pt = a1.pt;
+  ASSERT_NE(pt, nullptr);
+
+  // 2. Mark the tracker as non-hugepage-backed with 0 unbacked pages and run
+  // treatment with collapse failing so the tracker becomes broken
+  // (unbroken() == false) with 0 released pages (released() == false) on
+  // regular_alloc_partial_released_.
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  pageflags.MarkHugePageBacked(a1.p.start_addr(), /*is_hugepage_backed=*/false);
+  Bitmap<kMaxResidencyBits> empty_unbacked, empty_swapped;
+  residency.SetUnbackedAndSwappedBitmaps(a1.p.start_addr(), empty_unbacked,
+                                         empty_swapped);
+  pageflags.SetStaleBitmap(a1.p.start_addr(), {});
+  collapse_.SetSuccess(/*success=*/false);
+  collapse_.SetErrorNumber(EINVAL);
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_FALSE(pt->unbroken());
+  EXPECT_FALSE(pt->released());
+  EXPECT_EQ(pt->released_pages(), Length(0));
+
+  // 3. Allocate the remaining free page; because zero pages were ever released
+  // from this tracker, was_released() must remain false and
+  // previously_released_huge_pages() must remain 0.
+  PAlloc a2 = AllocateWithSpanAllocInfo(Length(1), info);
+  ASSERT_EQ(a2.pt, pt);
+  EXPECT_FALSE(pt->released());
+  EXPECT_FALSE(pt->was_released());
+  EXPECT_EQ(filler_.previously_released_huge_pages(), NHugePages(0));
+
+  DeleteRaw(a2);
+  DeleteRaw(a1);
 }
 
 // This test confirms that when a tracker is hugepage backed, unbacked
@@ -3691,8 +4097,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
   }
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(0));
   DeleteVector(p1);
 }
@@ -3718,12 +4124,135 @@ TEST_F(FillerTestWithSubreleaseUnbacked, SubreleaseUnbackedDonated) {
   }
 
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(1));
   EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_unbacked_subreleased,
             Length(1));
   DeleteVector(p1);
+}
+
+// Pages that were observed as unbacked in Treat() while pageheap_lock was
+// dropped may be allocated (or already allocated), faulted in, and freed back
+// to the tracker before Restore() runs. Restore() must skip unbacked
+// subrelease on a tracker that had pages freed during treatment.
+TEST_F(FillerTestWithSubreleaseUnbacked,
+       SubreleaseUnbackedSkipsTrackerWithPagesFreedDuringTreat) {
+  randomize_density_ = false;
+  PAlloc kept = Allocate(kPagesPerHugePage - Length(8));
+  PAlloc alloc_before_treat =
+      AllocateWithSpanAllocInfo(Length(4), kept.span_alloc_info);
+  PAlloc alloc_during_treat =
+      AllocateWithSpanAllocInfo(Length(4), kept.span_alloc_info);
+  PageTracker* pt = kept.pt;
+  ASSERT_EQ(alloc_before_treat.pt, pt);
+  ASSERT_EQ(alloc_during_treat.pt, pt);
+
+  // Leave a 4-page free hole at alloc_during_treat before treatment.
+  Delete(alloc_during_treat);
+
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  pageflags.MarkHugePageBacked(kept.p.start_addr(),
+                               /*is_hugepage_backed=*/false);
+  Bitmap<kMaxResidencyBits> unbacked, swapped;
+  unbacked.SetRange(0, kMaxResidencyBits);
+  residency.SetUnbackedAndSwappedBitmaps(kept.p.start_addr(), unbacked,
+                                         swapped);
+  pageflags.SetStaleBitmap(kept.p.start_addr(), {});
+
+  // After Treat() snapshots residency with pageheap_lock dropped:
+  // 1. Allocate, back, and free the 4-page hole (alloc_during_treat).
+  // 2. Back and free the 4-page span that was already allocated before
+  //    treatment selected the tracker (alloc_before_treat).
+  residency.unlocked_hook_ = [&](const void*) {
+    PAlloc reallocated =
+        AllocateWithSpanAllocInfo(Length(4), kept.span_alloc_info);
+    EXPECT_EQ(reallocated.pt, pt);
+    EXPECT_EQ(reallocated.p, alloc_during_treat.p);
+    Delete(reallocated);
+    Delete(alloc_before_treat);
+  };
+
+  TreatHugepageTrackers(EnableCollapse::kDisabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+
+  // Because pages were freed to pt while it was selected for treatment,
+  // unbacked subrelease must skip pt so the 8 backed free pages stay
+  // unreleased.
+  EXPECT_EQ(pt->released_pages(), Length(0));
+  EXPECT_EQ(filler_.unmapped_pages(), Length(0));
+  EXPECT_EQ(filler_.subrelease_stats().total_pages_subreleased, Length(0));
+  EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_unbacked_subreleased,
+            Length(0));
+
+  // Because the 8 backed free pages were not falsely marked released, their
+  // simulated page contents remain intact until an explicit subrelease unbacks
+  // them.
+  EXPECT_NE(*GetFakePage(alloc_before_treat.p), 0);
+  EXPECT_NE(*GetFakePage(alloc_during_treat.p), 0);
+  EXPECT_EQ(ReleasePages(Length(8)), Length(8));
+  EXPECT_EQ(*GetFakePage(alloc_before_treat.p), 0);
+  EXPECT_EQ(*GetFakePage(alloc_during_treat.p), 0);
+  EXPECT_EQ(pt->released_pages(), Length(8));
+  EXPECT_EQ(filler_.unmapped_pages(), Length(8));
+
+  EXPECT_TRUE(Delete(kept));
+}
+
+// Restore() drops pageheap_lock again inside HandleReleaseFree() when
+// releasing swapped or stale pages before calling HandleUnbackedHugePage().
+// A tracker that has pages freed during that second unlocked window must also
+// be skipped by HandleUnbackedHugePage().
+TEST_F(FillerTestWithSubreleaseUnbacked,
+       SubreleaseUnbackedSkipsTrackerWithPagesFreedDuringRestoreReleaseFree) {
+  randomize_density_ = false;
+  PAlloc kept = Allocate(kPagesPerHugePage - Length(6));
+  PAlloc freed_in_restore =
+      AllocateWithSpanAllocInfo(Length(4), kept.span_alloc_info);
+  PAlloc stale_free =
+      AllocateWithSpanAllocInfo(Length(2), kept.span_alloc_info);
+  PageTracker* pt = kept.pt;
+  ASSERT_EQ(freed_in_restore.pt, pt);
+  ASSERT_EQ(stale_free.pt, pt);
+
+  Delete(stale_free);
+
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  pageflags.MarkHugePageBacked(kept.p.start_addr(),
+                               /*is_hugepage_backed=*/false);
+  Bitmap<kMaxResidencyBits> unbacked, swapped, stale;
+  unbacked.SetRange(0, kMaxResidencyBits);
+  stale.SetRange(0, kMaxResidencyBits);
+  residency.SetUnbackedAndSwappedBitmaps(kept.p.start_addr(), unbacked,
+                                         swapped);
+  pageflags.SetStaleBitmap(kept.p.start_addr(), stale);
+
+  // While Restore()'s HandleReleaseFree() drops pageheap_lock to unback
+  // stale_free, free freed_in_restore (which was allocated and faulted in
+  // after Treat()'s pagemap snapshot).
+  blocking_unback_without_lock_.unlocked_hook_ = [&](Range) {
+    blocking_unback_without_lock_.unlocked_hook_ = nullptr;
+    Delete(freed_in_restore);
+  };
+
+  TreatHugepageTrackers(EnableCollapse::kDisabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  blocking_unback_without_lock_.unlocked_hook_ = nullptr;
+
+  // HandleReleaseFree() unbacked stale_free (2 pages), and
+  // HandleUnbackedHugePage() must skip the 4 pages of freed_in_restore.
+  EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_stale_subreleased,
+            Length(2));
+  EXPECT_EQ(GetHugePageTreatmentStats().treated_pages_unbacked_subreleased,
+            Length(0));
+  EXPECT_EQ(pt->released_pages(), Length(2));
+  EXPECT_EQ(filler_.unmapped_pages(), Length(2));
+
+  EXPECT_TRUE(Delete(kept));
 }
 
 // This test makes sure that we continue releasing from regular (non-partial)
@@ -4071,8 +4600,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked, PreferFullyBackedOverUnbackedBroken) {
   // - EnableCollapse::kEnabled
   // - SubreleaseUnbackedMode::kEnabled
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   // Verify their unbroken status after treatment.
   // A should still be unbroken.
@@ -4134,8 +4663,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
 
   // 3. Trigger treatment (collapse fails, subrelease happens).
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   // 4. Verify it is marked broken and has released pages.
   EXPECT_FALSE(a.pt->unbroken());
@@ -4152,8 +4681,12 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
   EXPECT_EQ(a.pt->released_pages(), Length(0));
 
   // Verify that entry_valid remains true.
-  PageTracker::HugePageResidencyState state = a.pt->GetHugePageResidencyState();
-  EXPECT_TRUE(state.entry_valid);
+  {
+    PageHeapSpinLockHolder l;
+    PageTracker::HugePageResidencyState state =
+        a.pt->GetHugePageResidencyState();
+    EXPECT_TRUE(state.entry_valid);
+  }
 
   // Advance the clock to exceed kRecordInterval (5 minutes) so that the tracker
   // is revisited for collapse.
@@ -4163,8 +4696,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
   collapse_.SetSuccess(/*success=*/true);
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   // 7. Confirm that the tracker is marked unbroken.
   EXPECT_TRUE(a.pt->unbroken());
@@ -4208,8 +4741,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked, CollapsePartiallyReleasedTrackers) {
   collapse_.SetErrorNumber(EINVAL);
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   EXPECT_FALSE(pa.pt->unbroken());
   EXPECT_EQ(pa.pt->released_pages(), Length(0));
@@ -4223,8 +4756,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked, CollapsePartiallyReleasedTrackers) {
 
   // 4. Treat the trackers. Now the tracker should be successfully collapsed.
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   EXPECT_TRUE(pa.pt->unbroken());
   EXPECT_EQ(filler_.used_pages_in_partial_released(), Length(0));
@@ -4272,8 +4805,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked, GardenReleasedTrackers) {
 
   // 2. Treat this tracker.
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   // 3. Confirm it isn't collapsed and remains broken.
   EXPECT_FALSE(collapse_.TriedCollapse(pa.p.start_addr()));
@@ -4867,8 +5400,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
   residency.SetUnbackedAndSwappedBitmaps(pa.p.start_addr(), unbacked, swapped);
   pageflags.SetStaleBitmap(pa.p.start_addr(), {});
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   // Verify collapse was tried and succeeded.
   EXPECT_TRUE(collapse_.TriedCollapse(pa.p.start_addr()));
@@ -4920,8 +5453,8 @@ TEST_F(FillerTest, CollapseSubreleasedTrackerFlagOff) {
   MarkUnbackedInResidency(rel, pageflags, residency);
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(0));
   ExpectTrackerReleaseState(pa.pt,
                             {.released_pages = Length(4),
@@ -4970,13 +5503,16 @@ TEST_F(FillerTest, CollapseSubreleasedTrackerFlagOn) {
   MarkUnbackedInResidency(rel2, pageflags, residency, /*mark_swapped=*/true);
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(2));
-  EXPECT_TRUE(pa.pt->GetHugePageResidencyState().unbacked.IsZero());
-  EXPECT_TRUE(pa.pt->GetHugePageResidencyState().swapped.IsZero());
-  EXPECT_TRUE(pa2.pt->GetHugePageResidencyState().unbacked.IsZero());
-  EXPECT_TRUE(pa2.pt->GetHugePageResidencyState().swapped.IsZero());
+  {
+    PageHeapSpinLockHolder l;
+    EXPECT_TRUE(pa.pt->GetHugePageResidencyState().unbacked.IsZero());
+    EXPECT_TRUE(pa.pt->GetHugePageResidencyState().swapped.IsZero());
+    EXPECT_TRUE(pa2.pt->GetHugePageResidencyState().unbacked.IsZero());
+    EXPECT_TRUE(pa2.pt->GetHugePageResidencyState().swapped.IsZero());
+  }
   ExpectTrackerReleaseState(pa.pt, {.released_pages = Length(0),
                                     .unbroken = true,
                                     .unmapped_pages = Length(0),
@@ -5018,11 +5554,14 @@ TEST_F(FillerTest, CollapseFullyReleasedTrackerAndAllocate) {
   MarkUnbackedInResidency(rel, pageflags, residency, /*mark_swapped=*/true);
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(1));
-  EXPECT_TRUE(pa.pt->GetHugePageResidencyState().unbacked.IsZero());
-  EXPECT_TRUE(pa.pt->GetHugePageResidencyState().swapped.IsZero());
+  {
+    PageHeapSpinLockHolder l;
+    EXPECT_TRUE(pa.pt->GetHugePageResidencyState().unbacked.IsZero());
+    EXPECT_TRUE(pa.pt->GetHugePageResidencyState().swapped.IsZero());
+  }
   ExpectTrackerReleaseState(pa.pt, {.released_pages = Length(0),
                                     .unbroken = true,
                                     .unmapped_pages = Length(0),
@@ -5081,8 +5620,8 @@ TEST_F(FillerTest, CollapseSubreleasedTrackerFlagStateTransitions) {
   // skipped.
   collapse_released_ = CollapseReleasedHugePages::kDisabled;
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(0));
   ExpectTrackerReleaseState(pa.pt,
                             {.released_pages = Length(4),
@@ -5097,8 +5636,8 @@ TEST_F(FillerTest, CollapseSubreleasedTrackerFlagStateTransitions) {
   FakeClock::Advance(kRecordInterval + absl::Minutes(1));
   collapse_released_ = CollapseReleasedHugePages::kEnabled;
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(1));
   ExpectTrackerReleaseState(pa.pt, {.released_pages = Length(0),
@@ -5120,8 +5659,8 @@ TEST_F(FillerTest, CollapseSubreleasedTrackerFlagStateTransitions) {
   FakeClock::Advance(kRecordInterval + absl::Minutes(1));
   collapse_released_ = CollapseReleasedHugePages::kDisabled;
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(1));
   ExpectTrackerReleaseState(pa.pt,
@@ -5196,13 +5735,16 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
       EXPECT_EQ(reallocated.p, rel.p);
       EXPECT_FALSE(reallocated.from_released);
       EXPECT_EQ(ReleasePages(Length(4)), Length(4));
-      EXPECT_TRUE(pa.pt->GetHugePageResidencyState().released_since_selected);
+      {
+        PageHeapSpinLockHolder l;
+        EXPECT_TRUE(pa.pt->GetHugePageResidencyState().released_since_selected);
+      }
       Delete(reallocated);
     }
   };
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   collapse_.unlocked_hook_ = nullptr;
 
   // Both userspace collapses succeeded, and clearing state.unbacked /
@@ -5215,19 +5757,22 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
   EXPECT_EQ(collapse_.TimesCollapsed(pa.p.start_addr()), 1);
   EXPECT_EQ(collapse_.TimesCollapsed(pa2.p.start_addr()), 1);
 
-  // Control tracker `pa2.pt` had no concurrent subrelease, so its collapse
-  // kept maybe_hugepage_backed = true and unbroken = true.
-  EXPECT_TRUE(pa2.pt->GetHugePageResidencyState().maybe_hugepage_backed);
-  EXPECT_TRUE(pa2.pt->unbroken());
+  {
+    PageHeapSpinLockHolder l;
+    // Control tracker `pa2.pt` had no concurrent subrelease, so its collapse
+    // kept maybe_hugepage_backed = true and unbroken = true.
+    EXPECT_TRUE(pa2.pt->GetHugePageResidencyState().maybe_hugepage_backed);
+    EXPECT_TRUE(pa2.pt->unbroken());
 
-  // Target tracker `pa.pt` was concurrently subreleased (4 of 8 free pages)
-  // after its collapse succeeded: Restore() observed
-  // released_since_selected == true and reset maybe_hugepage_backed to false,
-  // while keeping unbacked and swapped bitmaps cleared and leaving the other 4
-  // free pages backed.
-  EXPECT_FALSE(pa.pt->GetHugePageResidencyState().maybe_hugepage_backed);
-  EXPECT_TRUE(pa.pt->GetHugePageResidencyState().unbacked.IsZero());
-  EXPECT_TRUE(pa.pt->GetHugePageResidencyState().swapped.IsZero());
+    // Target tracker `pa.pt` was concurrently subreleased (4 of 8 free pages)
+    // after its collapse succeeded: Restore() observed
+    // released_since_selected == true and reset maybe_hugepage_backed to false,
+    // while keeping unbacked and swapped bitmaps cleared and leaving the other
+    // 4 free pages backed.
+    EXPECT_FALSE(pa.pt->GetHugePageResidencyState().maybe_hugepage_backed);
+    EXPECT_TRUE(pa.pt->GetHugePageResidencyState().unbacked.IsZero());
+    EXPECT_TRUE(pa.pt->GetHugePageResidencyState().swapped.IsZero());
+  }
   ExpectTrackerReleaseState(pa.pt,
                             {.released_pages = Length(4),
                              .unbroken = false,
@@ -5275,8 +5820,8 @@ TEST_F(FillerTest, ConcurrentSubreleaseBlockedWhileBeingCollapsed) {
     EXPECT_EQ(pa.pt->released_pages(), Length(4));
   };
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   collapse_.unlocked_hook_ = nullptr;
   EXPECT_EQ(hook_calls, 1);
 
@@ -5339,8 +5884,8 @@ TEST_F(FillerTest, ConcurrentPutEmptiesSubreleasedTrackerDuringCollapse) {
     };
     FakeClock::Advance(kRecordInterval + absl::Minutes(1));
     TreatHugepageTrackers(EnableCollapse::kEnabled,
-                          EnableUnfilteredCollapse::kDisabled,
-                          ReleaseStalePages::kDisabled, &pageflags, &residency);
+                          EnableUnfilteredCollapse::kDisabled, &pageflags,
+                          &residency);
     collapse_.unlocked_hook_ = nullptr;
     EXPECT_EQ(hook_calls, 1);
 
@@ -5355,7 +5900,7 @@ TEST_F(FillerTest, ConcurrentPutEmptiesSubreleasedTrackerDuringCollapse) {
 
     EXPECT_EQ(DrainFreedTrackers(), 1);
     if (mode == CollapseReleasedHugePages::kEnabled) {
-      EXPECT_EQ(ReleasePages(Length(0)), Length(1));
+      EXPECT_EQ(ReleasePages(Length(0)), Length(0));
     }
     CheckStats();
   }
@@ -6851,8 +7396,8 @@ TEST_F(FillerTest, ResidencyTelemetry) {
 
   ASSERT_EQ(filler_.size(), NHugePages(2));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
   for (const auto& pa : p1) {
     EXPECT_FALSE(collapse_.TriedCollapse(pa.p.start_addr()));
   }
@@ -6961,6 +7506,13 @@ HugePageFiller: 130 of sparsely-accessed released used native pages are unbacked
               testing::HasSubstr("free_swapped_histogram { lower_bound: 104 "
                                  "upper_bound: 135 value: 1}"));
   EXPECT_THAT(buffer_pbtxt,
+              testing::HasSubstr(
+                  "stale_histogram { lower_bound: 2 upper_bound: 2 value: 1}"));
+  EXPECT_THAT(
+      buffer_pbtxt,
+      testing::HasSubstr(
+          "free_stale_histogram { lower_bound: 0 upper_bound: 0 value: 1}"));
+  EXPECT_THAT(buffer_pbtxt,
               testing::HasSubstr("num_free_pages_non_hugepage_backed: 0"));
   EXPECT_THAT(buffer_pbtxt,
               testing::HasSubstr("num_used_pages_non_hugepage_backed: 129"));
@@ -7044,8 +7596,8 @@ TEST_F(FillerTest, CollapseSkippedTelemetry) {
 
   ASSERT_EQ(filler_.size(), NHugePages(3));
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   std::string buffer_text = PrintToString(1024 * 1024, [&](Printer& printer) {
     PageHeapSpinLockHolder l;
@@ -7144,8 +7696,8 @@ TEST_F(FillerTest, ResidencyTelemetryPartiallyReleased) {
   // Step 2: Treat hugepage trackers while pt1 is REGULAR to collect its
   // residency state in TCMalloc telemetry records.
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   // Step 3: Free p1_a (10 pages) and subrelease it to the OS.
   // This marks these 10 pages as released (unmapped).
@@ -8083,8 +8635,8 @@ TEST_F(FillerTest, StaleHistograms) {
   pageflags.SetStaleBitmap(c.p.start_addr(), stale);
   pageflags.SetStaleBitmap(d.p.start_addr(), stale);
   TreatHugepageTrackers(EnableCollapse::kDisabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   // Delete 'a' to make page 0 of HP1 free and stale.
   Delete(a);
@@ -8094,17 +8646,31 @@ TEST_F(FillerTest, StaleHistograms) {
     filler_.Print(printer, /*everything=*/true, pageflags);
   });
 
+  // TreatHugepageTrackers subreleased all 3 stale trackers' free pages, moving
+  // them to released; deleting 'a' then moved HP1 to partial released.
   EXPECT_THAT(buffer,
               testing::HasSubstr(
                   "HugePageFiller: # of sparsely-accessed "
-                  "regular hps with a <= # of stale < b\n"
-                  "HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     3"));
+                  "partial released hps with a <= # of stale < b\n"
+                  "HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     1"));
 
   EXPECT_THAT(buffer,
               testing::HasSubstr(
-                  "HugePageFiller: # of sparsely-accessed regular hps "
+                  "HugePageFiller: # of sparsely-accessed partial released hps "
                   "with a <= # of free AND stale < b\n"
-                  "HugePageFiller: <  0<=     2 <  1<=     0 <  2<=     1"));
+                  "HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     1"));
+
+  EXPECT_THAT(buffer,
+              testing::HasSubstr(
+                  "HugePageFiller: # of sparsely-accessed "
+                  "released hps with a <= # of stale < b\n"
+                  "HugePageFiller: <  0<=     0 <  1<=     0 <  2<=     2"));
+
+  EXPECT_THAT(buffer,
+              testing::HasSubstr(
+                  "HugePageFiller: # of sparsely-accessed released hps "
+                  "with a <= # of free AND stale < b\n"
+                  "HugePageFiller: <  0<=     2 <  1<=     0 <  2<=     0"));
 
   Delete(b);
   Delete(c);
@@ -8484,9 +9050,9 @@ TEST_F(FillerTest, ConcurrentTreatmentInterferenceStress) {
   auto collapse_function = [&]() {
     while (!done.load(std::memory_order_acquire)) {
       FakeClock::Advance(absl::Minutes(10));
-      TreatHugepageTrackers(
-          EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-          ReleaseStalePages::kDisabled, &pageflags, &residency);
+      TreatHugepageTrackers(EnableCollapse::kEnabled,
+                            EnableUnfilteredCollapse::kDisabled, &pageflags,
+                            &residency);
     }
   };
   std::thread collapse_thread = std::thread(collapse_function);
@@ -8498,6 +9064,122 @@ TEST_F(FillerTest, ConcurrentTreatmentInterferenceStress) {
   done = true;
   collapse_thread.join();
 
+  DrainFreedTrackers();
+  CheckStats();
+}
+
+TEST_F(FillerTest, PreferBackedFillerPages) {
+  SpanAllocInfo info = {.objects_per_span = 1,
+                        .density = AccessDensityPrediction::kSparse};
+
+  // Fill a single hugepage in the filler:
+  //   sep0 (1), unbacked_hole (4), sep1 (1), backed_hole (6), tail (rest)
+  PAlloc sep0 = AllocateWithSpanAllocInfo(Length(1), info);
+  PAlloc unbacked_hole = AllocateWithSpanAllocInfo(Length(4), info);
+  PAlloc sep1 = AllocateWithSpanAllocInfo(Length(1), info);
+  PAlloc backed_hole = AllocateWithSpanAllocInfo(Length(6), info);
+  PAlloc tail = AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(12), info);
+  ASSERT_EQ(filler_.size(), NHugePages(1));
+
+  // Subrelease unbacked_hole (4 pages) first so [1, 5) is unbacked.
+  DeleteRaw(unbacked_hole);
+  EXPECT_EQ(HardReleasePages(Length(4)), Length(4));
+  EXPECT_EQ(filler_.unmapped_pages(), Length(4));
+
+  // Now free backed_hole (6 pages) so [6, 12) remains backed on the same
+  // PARTIAL tracker.
+  DeleteRaw(backed_hole);
+  EXPECT_EQ(filler_.unmapped_pages(), Length(4));
+
+  // TryGet(Length(2), info, PreferBackedPages::kEnabled) uses the 6-page
+  // backed hole [6, 12) rather than the smaller 4-page unbacked hole [1, 5),
+  // keeping unmapped_pages() == 4 and leaving [8, 12) (4 backed pages) free.
+  PageTracker* pt1 = nullptr;
+  PageId page1;
+  {
+    PageHeapSpinLockHolder l;
+    auto res = filler_.TryGet(Length(2), info, PreferBackedPages::kEnabled,
+                              PreferReleasedOverDonated::kDisabled);
+    pt1 = res.pt;
+    page1 = res.page;
+    total_allocated_ += Length(2);
+  }
+  ASSERT_NE(pt1, nullptr);
+  EXPECT_EQ(page1, backed_hole.p);
+  EXPECT_EQ(filler_.unmapped_pages(), Length(4));
+
+  // Flip to PreferBackedPages::kDisabled while live allocations remain on the
+  // tracker: TryGet(Length(2), info, PreferBackedPages::kDisabled) picks the
+  // 4-page unbacked hole [1, 5) over the 4-page backed remainder [8, 12)
+  // (lower page offset tie-break), dropping unmapped_pages() to 2 and leaving
+  // [3, 5) (2 unbacked pages) free.
+  PageTracker* pt2 = nullptr;
+  PageId page2;
+  {
+    PageHeapSpinLockHolder l;
+    auto res = filler_.TryGet(Length(2), info, PreferBackedPages::kDisabled,
+                              PreferReleasedOverDonated::kDisabled);
+    pt2 = res.pt;
+    page2 = res.page;
+    total_allocated_ += Length(2);
+  }
+  ASSERT_NE(pt2, nullptr);
+  EXPECT_EQ(page2, unbacked_hole.p);
+  EXPECT_EQ(filler_.unmapped_pages(), Length(2));
+
+  // Flip back to PreferBackedPages::kEnabled: TryGet(Length(2), info,
+  // PreferBackedPages::kEnabled) picks the 4-page backed hole [8, 12) over the
+  // exact-fit 2-page unbacked hole [3, 5), keeping unmapped_pages() == 2.
+  PageTracker* pt3 = nullptr;
+  PageId page3;
+  {
+    PageHeapSpinLockHolder l;
+    auto res = filler_.TryGet(Length(2), info, PreferBackedPages::kEnabled,
+                              PreferReleasedOverDonated::kDisabled);
+    pt3 = res.pt;
+    page3 = res.page;
+    total_allocated_ += Length(2);
+  }
+  ASSERT_NE(pt3, nullptr);
+  EXPECT_EQ(page3, backed_hole.p + Length(2));
+  EXPECT_EQ(filler_.unmapped_pages(), Length(2));
+
+  // Clean up remaining allocations.
+  PAlloc partial_backed1{
+      .pt = pt1, .p = page1, .n = Length(2), .span_alloc_info = info};
+  PAlloc partial_unbacked{
+      .pt = pt2, .p = page2, .n = Length(2), .span_alloc_info = info};
+  PAlloc partial_backed2{
+      .pt = pt3, .p = page3, .n = Length(2), .span_alloc_info = info};
+  DeleteRaw(partial_backed1);
+  DeleteRaw(partial_unbacked);
+  DeleteRaw(partial_backed2);
+  DeleteRaw(sep0);
+  DeleteRaw(sep1);
+  DeleteRaw(tail);
+}
+
+TEST_F(FillerTest, ContributeSamplesAcrossModuloFourResidues) {
+  randomize_density_ = false;
+  set_anon_vma_name_.SetIgnoreName(true);
+
+  const Length kAlloc = kPagesPerHugePage / 2 + Length(1);
+  SpanAllocInfo sparse_info = {1, AccessDensityPrediction::kSparse};
+
+  // Raw NextRandom(rng_) % 100 == 0 could only ever sample contributions with
+  // index % 4 == 3 because 100 % 4 == 0 and the 48-bit LCG low 2 bits cycle
+  // with period 4. Verify all four mod-4 residues are sampled.
+  std::array<int, 4> residue_counts = {0, 0, 0, 0};
+  for (int i = 0; i < 4000; ++i) {
+    PAlloc p = AllocateWithSpanAllocInfo(kAlloc, sparse_info);
+    if (p.pt->GetTagState().sampled_for_tagging) {
+      ++residue_counts[i % 4];
+    }
+    DeleteRaw(p);
+  }
+  for (int r = 0; r < 4; ++r) {
+    EXPECT_GT(residue_counts[r], 0) << "residue " << r;
+  }
   DrainFreedTrackers();
   CheckStats();
 }
@@ -8570,8 +9252,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
   pageflags.SetStaleBitmap(donated.p.start_addr(), {});
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(1));
   EXPECT_EQ(GetHugePageTreatmentStats().collapse_donated_succeeded,
@@ -8611,8 +9293,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
   pageflags.SetStaleBitmap(donated.p.start_addr(), {});
 
   TreatHugepageTrackers(EnableCollapse::kEnabled,
-                        EnableUnfilteredCollapse::kDisabled,
-                        ReleaseStalePages::kDisabled, &pageflags, &residency);
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
 
   EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(1));
   EXPECT_EQ(GetHugePageTreatmentStats().collapse_donated_succeeded,
@@ -8659,8 +9341,8 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
     residency.SetUnbackedAndSwappedBitmaps(donated.p.start_addr(), {}, {});
     pageflags.SetStaleBitmap(donated.p.start_addr(), {});
     TreatHugepageTrackers(EnableCollapse::kEnabled,
-                          EnableUnfilteredCollapse::kDisabled,
-                          ReleaseStalePages::kDisabled, &pageflags, &residency);
+                          EnableUnfilteredCollapse::kDisabled, &pageflags,
+                          &residency);
     pageflags.MarkHugePageBacked(donated.p.start_addr(),
                                  /*is_hugepage_backed=*/true);
     return donated;
@@ -8742,6 +9424,566 @@ TEST_F(FillerTestWithSubreleaseUnbacked,
   EXPECT_TRUE(Delete(regular));
 }
 
+TEST_F(FillerTest, MinFreePagesToBreakHugepage) {
+  if (kPagesPerHugePage < Length(32)) {
+    GTEST_SKIP() << "Requires at least 32 pages per hugepage.";
+  }
+  randomize_density_ = false;
+  constexpr SpanAllocInfo kDenseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kDense,
+  };
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  constexpr MinFreePagesToBreak kAsymmetricFloors = {
+      .dense = Length(16),
+      .sparse = Length(8),
+  };
+
+  // Tracker 1: dense regular hugepage that will have 12 free pages (< 16 dense
+  // floor, >= 8 sparse floor). Keep dense_free allocated while populating
+  // Trackers 2 and 3 so Tracker 1 stays 100% full during setup.
+  std::vector<PAlloc> dense_keep = AllocateVectorWithSpanAllocInfo(
+      kPagesPerHugePage - Length(12), kDenseInfo);
+  std::vector<PAlloc> dense_free =
+      AllocateVectorWithSpanAllocInfo(Length(12), kDenseInfo);
+  ASSERT_EQ(dense_keep.front().pt, dense_free.back().pt);
+  ASSERT_TRUE(dense_keep.front().pt->HasDenseSpans());
+  ASSERT_EQ(dense_keep.front().pt->free_pages(), Length(0));
+
+  // Tracker 2: unbroken donated hugepage with 7 free pages (< 8 sparse floor).
+  PAlloc p2_donated = Allocate(kPagesPerHugePage - Length(7), /*donated=*/true);
+  ASSERT_EQ(p2_donated.pt->free_pages(), Length(7));
+  ASSERT_TRUE(p2_donated.pt->unbroken());
+
+  // Tracker 3: sparse regular hugepage that will have 10 free pages (>= 8
+  // sparse floor, < 16 dense floor).
+  std::vector<PAlloc> sparse_keep1 = AllocateVectorWithSpanAllocInfo(
+      kPagesPerHugePage - Length(12), kSparseInfo);
+  std::vector<PAlloc> sparse_keep2 =
+      AllocateVectorWithSpanAllocInfo(Length(2), kSparseInfo);
+  std::vector<PAlloc> sparse_free =
+      AllocateVectorWithSpanAllocInfo(Length(10), kSparseInfo);
+  ASSERT_EQ(sparse_keep1.front().pt, sparse_keep2.front().pt);
+  ASSERT_EQ(sparse_keep1.front().pt, sparse_free.front().pt);
+  ASSERT_FALSE(sparse_keep1.front().pt->HasDenseSpans());
+  ASSERT_EQ(sparse_keep1.front().pt->free_pages(), Length(0));
+
+  // Free 12 pages on dense Tracker 1 (< 16) and 10 pages on sparse Tracker 3
+  // (>= 8). Even though CompareForSubrelease ranks Tracker 1 (12 free pages)
+  // ahead of Tracker 3 (10 free pages), the asymmetric floors skip Tracker 1
+  // and Tracker 2 (7 < 8) and break only Tracker 3.
+  EXPECT_FALSE(DeleteVector(dense_free));
+  EXPECT_FALSE(DeleteVector(sparse_free));
+  ASSERT_EQ(dense_keep.front().pt->free_pages(), Length(12));
+  ASSERT_EQ(sparse_keep1.front().pt->free_pages(), Length(10));
+
+  EXPECT_EQ(
+      ReleasePages(Length(32), SkipSubreleaseIntervals{}, kAsymmetricFloors),
+      Length(10));
+  EXPECT_TRUE(dense_keep.front().pt->unbroken());
+  EXPECT_TRUE(p2_donated.pt->unbroken());
+  EXPECT_FALSE(sparse_keep1.front().pt->unbroken());
+  EXPECT_EQ(filler_.unmapped_pages(), Length(10));
+  EXPECT_EQ(filler_.subrelease_stats().num_hugepages_broken, NHugePages(1));
+
+  // Freeing 2 more pages on already-broken sparse Tracker 3 (< 8) still allows
+  // Pass 1 partial-alloc subrelease to unmap those 2 pages.
+  EXPECT_FALSE(DeleteVector(sparse_keep2));
+  ASSERT_EQ(sparse_keep1.front().pt->free_pages() -
+                sparse_keep1.front().pt->released_pages(),
+            Length(2));
+  EXPECT_EQ(ReleasePartialPages(Length(2), SkipSubreleaseIntervals{},
+                                kAsymmetricFloors),
+            Length(2));
+  EXPECT_EQ(sparse_keep1.front().pt->released_pages(), Length(12));
+
+  // Lowering the dense floor dynamically at runtime to 8 pages (while raising
+  // the sparse floor to 16) allows live dense Tracker 1 (12 >= 8) to break,
+  // while donated Tracker 2 (7 < 16) remains unbroken.
+  constexpr MinFreePagesToBreak kSwappedFloors = {
+      .dense = Length(8),
+      .sparse = Length(16),
+  };
+  EXPECT_EQ(ReleasePages(Length(16), SkipSubreleaseIntervals{}, kSwappedFloors),
+            Length(12));
+  EXPECT_FALSE(dense_keep.front().pt->unbroken());
+  EXPECT_TRUE(p2_donated.pt->unbroken());
+  EXPECT_EQ(filler_.subrelease_stats().num_hugepages_broken, NHugePages(1));
+
+  // Hard-limit release (hit_limit = true) bypasses both floors and breaks
+  // donated Tracker 2 to satisfy the limit.
+  EXPECT_EQ(HardReleasePages(Length(7), kSwappedFloors), Length(7));
+  EXPECT_FALSE(p2_donated.pt->unbroken());
+  EXPECT_EQ(filler_.subrelease_stats().num_hugepages_broken, NHugePages(2));
+  EXPECT_EQ(filler_.subrelease_stats().total_hugepages_broken_due_to_limit,
+            NHugePages(1));
+
+  EXPECT_TRUE(DeleteVector(sparse_keep1));
+  EXPECT_TRUE(Delete(p2_donated));
+  EXPECT_TRUE(DeleteVector(dense_keep));
+}
+
+TEST_F(FillerTest, PutLastSpanDuringCollapseUnbacksCollapsedHugepage) {
+  randomize_density_ = false;
+  collapse_released_ = CollapseReleasedHugePages::kEnabled;
+  const SpanAllocInfo kSparseInfo = {1, AccessDensityPrediction::kSparse};
+
+  for (bool collapse_succeeds : {true, false}) {
+    collapse_.SetSuccess(collapse_succeeds);
+    // Allocate two spans on one hugepage and subrelease the rest so the tracker
+    // is partially released.
+    PAlloc a0 = AllocateWithSpanAllocInfo(Length(1), kSparseInfo);
+    PAlloc a1 = AllocateWithSpanAllocInfo(Length(1), kSparseInfo);
+    ASSERT_EQ(a0.pt, a1.pt);
+    PageTracker* pt = a0.pt;
+    EXPECT_EQ(ReleasePages(kPagesPerHugePage - Length(2)),
+              kPagesPerHugePage - Length(2));
+    ASSERT_TRUE(pt->released());
+    ASSERT_FALSE(pt->unbroken());
+    ASSERT_EQ(filler_.unmapped_pages(), kPagesPerHugePage - Length(2));
+
+    // Free one span and mark the hugepage eligible for collapse.
+    DeleteRaw(a0);
+
+    FakePageFlags pageflags;
+    FakeResidency residency;
+    pageflags.MarkHugePageBacked(pt->location().start_addr(),
+                                 /*is_hugepage_backed=*/false);
+    residency.SetUnbackedAndSwappedBitmaps(pt->location().start_addr(), {}, {});
+    pageflags.SetStaleBitmap(pt->location().start_addr(), {});
+
+    int unback_calls = 0;
+    blocking_unback_without_lock_.unlocked_hook_ = [&](Range r) {
+      ++unback_calls;
+    };
+    collapse_.unlocked_hook_ = [&](Range r) {
+      // Free the last span while Collapse holds BeingCollapsed with
+      // pageheap_lock dropped.
+      PageTracker* ret;
+      {
+        PageHeapSpinLockHolder l;
+        ret = filler_.Put(a1.pt, Range(a1.p, a1.n), a1.span_alloc_info);
+      }
+      total_allocated_ -= a1.n;
+      // Put parks the pinned tracker and defers unbacking until Collapse ends.
+      EXPECT_EQ(ret, nullptr);
+      EXPECT_EQ(unback_calls, 0);
+    };
+
+    TreatHugepageTrackers(EnableCollapse::kEnabled,
+                          EnableUnfilteredCollapse::kDisabled, &pageflags,
+                          &residency);
+    collapse_.unlocked_hook_ = nullptr;
+    blocking_unback_without_lock_.unlocked_hook_ = nullptr;
+
+    // Retiring the tracker clears its prior subreleased-page accounting.
+    EXPECT_EQ(filler_.unmapped_pages(), Length(0));
+    EXPECT_EQ(filler_.stats().unmapped_bytes, 0);
+    if (collapse_succeeds) {
+      // Successful collapse re-backed the hugepage; no deferred unback runs and
+      // draining the retired tracker adds no newly unbacked pages.
+      EXPECT_EQ(unback_calls, 0);
+      EXPECT_FALSE(pt->released());
+      EXPECT_TRUE(pt->unbroken());
+      EXPECT_EQ(DrainFreedTrackers(), 1);
+      EXPECT_EQ(ReleasePages(Length(2)), Length(0));
+    } else {
+      // Failed collapse runs the deferred unback for the remaining 2 pages.
+      EXPECT_EQ(unback_calls, 1);
+      EXPECT_TRUE(pt->released());
+      EXPECT_FALSE(pt->unbroken());
+      EXPECT_EQ(DrainFreedTrackers(), 1);
+      EXPECT_EQ(ReleasePages(Length(2)), Length(2));
+    }
+  }
+}
+
+TEST_F(FillerTest, SampledDonatedTrackerReceivesAnonVmaName) {
+  randomize_density_ = false;
+  FakePageFlags pageflags;
+  FakeResidency residency;
+
+  PAlloc donated = Allocate(Length(1), /*donated=*/true);
+  ASSERT_TRUE(donated.pt->donated());
+  donated.pt->SetTagState({.sampled_for_tagging = true});
+  pageflags.MarkHugePageBacked(donated.pt->location().start_addr(),
+                               /*is_hugepage_backed=*/true);
+
+  const std::string expected_name = absl::StrFormat(
+      "tcmalloc_region_NORMAL_pg_%zu_lfr_%zu_na_0_no_1_d_0_r_0_a_1", kPageSize,
+      RoundDown((kPagesPerHugePage - Length(1)).raw_num(), /*align=*/16));
+  set_anon_vma_name_.SetExpectedName(expected_name);
+
+  FakeClock::Advance(absl::Minutes(10));
+  TreatHugepageTrackers(EnableCollapse::kDisabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_EQ(set_anon_vma_name_.TimesCalled(), 1);
+  EXPECT_TRUE(set_anon_vma_name_.LastCallNamed());
+
+  set_anon_vma_name_.SetExpectedName("tcmalloc_region_NORMAL");
+  Delete(donated);
+  EXPECT_EQ(set_anon_vma_name_.TimesCalled(), 2);
+}
+
+TEST_F(FillerTest, SampledOrColdMemorySkipsIsHugepageBacked) {
+  const SpanAllocInfo kSparse = {.objects_per_span = 1,
+                                 .density = AccessDensityPrediction::kSparse};
+  FakePageFlags pageflags;
+  FakeResidency residency;
+
+  int pageflags_hp_checks = 0;
+  int residency_scans = 0;
+  pageflags.unlocked_hook_ = [&](const void*) { ++pageflags_hp_checks; };
+  residency.unlocked_hook_ = [&](const void*) { ++residency_scans; };
+
+  for (MemoryTag tag :
+       {MemoryTag::kSampledOrCold, MemoryTag::kSampledOrColdP1}) {
+    HugePageFiller<PageTracker> cold_filler(
+        Clock{.now = FakeClock::now, .freq = FakeClock::freq}, tag,
+        blocking_unback_without_lock_, collapse_, set_anon_vma_name_,
+        SubreleaseUnbackedMode::kDisabled);
+
+    PageTracker pt(GetBacking(), /*was_donated=*/false, FakeClock::now());
+    PageId p;
+    {
+      PageHeapSpinLockHolder l;
+      p = pt.Get(Length(1), kSparse, PreferBackedPages::kDisabled).page;
+      cold_filler.Contribute(&pt, /*donated=*/false, kSparse);
+    }
+
+    pageflags.MarkHugePageBacked(pt.location().start_addr(),
+                                 /*is_hugepage_backed=*/false);
+    residency.SetUnbackedAndSwappedBitmaps(pt.location().start_addr(), {}, {});
+    pageflags.SetStaleBitmap(pt.location().start_addr(), {});
+
+    pageheap_lock.lock();
+    cold_filler.TreatHugepageTrackers(
+        EnableCollapse::kDisabled, EnableUnfilteredCollapse::kDisabled,
+        PreserveDonatedOnCollapse::kDisabled,
+        CollapseReleasedHugePages::kEnabled, ReobserveHugepageBacked::kDisabled,
+        &pageflags, &residency);
+    pageheap_lock.unlock();
+
+    PageTracker* ret = nullptr;
+    {
+      PageHeapSpinLockHolder l;
+      ret = cold_filler.Put(&pt, Range(p, Length(1)), kSparse);
+    }
+    EXPECT_EQ(ret, &pt);
+  }
+
+  EXPECT_EQ(pageflags_hp_checks, 0);
+  EXPECT_EQ(residency_scans, 2);
+
+  // Normal partition still queries IsHugepageBacked.
+  PAlloc normal_alloc = AllocateWithSpanAllocInfo(Length(1), kSparse);
+  pageflags.MarkHugePageBacked(normal_alloc.pt->location().start_addr(),
+                               /*is_hugepage_backed=*/false);
+  residency.SetUnbackedAndSwappedBitmaps(
+      normal_alloc.pt->location().start_addr(), {}, {});
+  pageflags.SetStaleBitmap(normal_alloc.pt->location().start_addr(), {});
+
+  TreatHugepageTrackers(EnableCollapse::kDisabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_EQ(pageflags_hp_checks, 1);
+  EXPECT_EQ(residency_scans, 3);
+
+  pageflags.unlocked_hook_ = nullptr;
+  residency.unlocked_hook_ = nullptr;
+  Delete(normal_alloc);
+}
+
+TEST_F(FillerTest, SetAnonVmaNameResetDropsPageHeapLock) {
+  randomize_density_ = false;
+  SpanAllocInfo info = {1, AccessDensityPrediction::kSparse};
+  FakePageFlags pageflags;
+  FakeResidency residency;
+
+  int resets_unlocked = 0;
+  set_anon_vma_name_.SetIgnoreName(true);
+  set_anon_vma_name_.unlocked_hook_ = [&](Range r,
+                                          std::optional<absl::string_view> n) {
+    // Acquire and immediately release pageheap_lock to verify this thread
+    // dropped it (unlike !pageheap_lock.IsHeld(), which can race with
+    // background threads) without holding it across the rest of the hook.
+    {
+      PageHeapSpinLockHolder l;
+    }
+    if (!n.has_value()) {
+      ++resets_unlocked;
+    }
+  };
+
+  // Case 1: Direct retirement in HandleFullyFreedTracker.
+  PAlloc direct = AllocateWithSpanAllocInfo(Length(1), info);
+  direct.pt->SetTagState({.sampled_for_tagging = true});
+  pageflags.MarkHugePageBacked(direct.p.start_addr(),
+                               /*is_hugepage_backed=*/true);
+  FakeClock::Advance(absl::Minutes(6));
+  TreatHugepageTrackers(EnableCollapse::kDisabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  Delete(direct);
+  EXPECT_EQ(resets_unlocked, 1);
+
+  // Case 2: Parked retirement drained via FetchFullyFreedTracker.
+  PAlloc parked = AllocateWithSpanAllocInfo(Length(1), info);
+  parked.pt->SetTagState({.sampled_for_tagging = true});
+  pageflags.MarkHugePageBacked(parked.p.start_addr(),
+                               /*is_hugepage_backed=*/true);
+  FakeClock::Advance(absl::Minutes(6));
+  TreatHugepageTrackers(EnableCollapse::kDisabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  parked.pt->SetDontFreeTracker(HugePageTreatmentType::kCollapse);
+  EXPECT_FALSE(DeleteRaw(parked));
+  EXPECT_EQ(resets_unlocked, 1);
+  parked.pt->ClearDontFreeTracker(HugePageTreatmentType::kCollapse);
+  EXPECT_EQ(DrainFreedTrackers(), 1);
+  EXPECT_EQ(resets_unlocked, 2);
+
+  set_anon_vma_name_.unlocked_hook_ = nullptr;
+}
+
+TEST_F(FillerTest, PreferReleasedOverDonated) {
+  if (kPagesPerHugePage < Length(8)) {
+    GTEST_SKIP() << "Requires at least 8 pages per hugepage.";
+  }
+  randomize_density_ = false;
+  const SpanAllocInfo sparse_info = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  const SpanAllocInfo dense_info = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kDense,
+  };
+
+  // Fill two regular hugepages completely so neither is on regular_alloc_.
+  PAlloc partial_keep =
+      AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(5), sparse_info);
+  PAlloc partial_unbacked = AllocateWithSpanAllocInfo(Length(1), sparse_info);
+  PAlloc partial_sep = AllocateWithSpanAllocInfo(Length(1), sparse_info);
+  PAlloc partial_backed = AllocateWithSpanAllocInfo(Length(3), sparse_info);
+  ASSERT_EQ(partial_keep.pt, partial_unbacked.pt);
+  ASSERT_EQ(partial_keep.pt, partial_sep.pt);
+  ASSERT_EQ(partial_keep.pt, partial_backed.pt);
+
+  PAlloc released_keep =
+      AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(3), sparse_info);
+  PAlloc released_unbacked = AllocateWithSpanAllocInfo(Length(3), sparse_info);
+  ASSERT_NE(released_keep.pt, partial_keep.pt);
+  ASSERT_EQ(released_keep.pt, released_unbacked.pt);
+
+  // Subrelease both holes, then free `partial_backed` so `partial_keep.pt`
+  // sits on regular_alloc_partial_released_ (longest_free = 3) and
+  // `released_keep.pt` sits on regular_alloc_released_ (longest_free = 3).
+  DeleteRaw(partial_unbacked);
+  DeleteRaw(released_unbacked);
+  ASSERT_EQ(HardReleasePages(Length(4)), Length(4));
+  DeleteRaw(partial_backed);
+
+  // Add a freshly donated hugepage with 3 free backed pages on donated_alloc_.
+  PAlloc donated1 = AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(3),
+                                              sparse_info, /*donated=*/true);
+  ASSERT_TRUE(donated1.pt->donated());
+
+  // With PreferReleasedOverDonated::kEnabled:
+  // 1) Picks regular_alloc_partial_released_ first.
+  PAlloc res1 = TryGetRaw(Length(2), sparse_info, PreferBackedPages::kDisabled,
+                          PreferReleasedOverDonated::kEnabled);
+  ASSERT_EQ(res1.pt, partial_keep.pt);
+  EXPECT_TRUE(donated1.pt->donated());
+
+  // 2) Picks regular_alloc_released_ next (partial now has longest_free == 1).
+  PAlloc res2 = TryGetRaw(Length(2), sparse_info, PreferBackedPages::kDisabled,
+                          PreferReleasedOverDonated::kEnabled);
+  ASSERT_EQ(res2.pt, released_keep.pt);
+  EXPECT_TRUE(res2.from_released);
+  EXPECT_TRUE(donated1.pt->donated());
+
+  // 3) Dense allocations never fall back to donated_alloc_.
+  PAlloc dense_miss =
+      TryGetRaw(Length(1), dense_info, PreferBackedPages::kDisabled,
+                PreferReleasedOverDonated::kEnabled);
+  EXPECT_EQ(dense_miss.pt, nullptr);
+  EXPECT_TRUE(donated1.pt->donated());
+
+  // 4) Once neither released list can satisfy Length(2), falls back to
+  //    donated_alloc_.
+  PAlloc res3 = TryGetRaw(Length(2), sparse_info, PreferBackedPages::kDisabled,
+                          PreferReleasedOverDonated::kEnabled);
+  ASSERT_EQ(res3.pt, donated1.pt);
+  EXPECT_FALSE(res3.from_released);
+  EXPECT_FALSE(donated1.pt->donated());
+
+  // Free res1 so `partial_keep.pt` returns to regular_alloc_partial_released_
+  // with longest_free >= 2, and contribute a second donated hugepage.
+  DeleteRaw(res1);
+  PAlloc donated2 = AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(3),
+                                              sparse_info, /*donated=*/true);
+  ASSERT_TRUE(donated2.pt->donated());
+
+  // Flip to kDisabled mid-test while live trackers remain: donated_alloc_ is
+  // once again preferred ahead of regular_alloc_partial_released_.
+  PAlloc res4 = TryGetRaw(Length(2), sparse_info, PreferBackedPages::kDisabled,
+                          PreferReleasedOverDonated::kDisabled);
+  ASSERT_EQ(res4.pt, donated2.pt);
+  EXPECT_FALSE(donated2.pt->donated());
+
+  // Flip back to kEnabled mid-test with a third donated hugepage: prefers
+  // regular_alloc_partial_released_ and leaves `donated3` untouched.
+  PAlloc donated3 = AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(3),
+                                              sparse_info, /*donated=*/true);
+  ASSERT_TRUE(donated3.pt->donated());
+  PAlloc res5 = TryGetRaw(Length(2), sparse_info, PreferBackedPages::kDisabled,
+                          PreferReleasedOverDonated::kEnabled);
+  ASSERT_EQ(res5.pt, partial_keep.pt);
+  EXPECT_TRUE(donated3.pt->donated());
+
+  // Clean up all remaining live allocations.
+  DeleteRaw(res5);
+  DeleteRaw(res4);
+  DeleteRaw(res3);
+  DeleteRaw(res2);
+  DeleteRaw(donated3);
+  DeleteRaw(donated2);
+  DeleteRaw(donated1);
+  DeleteRaw(released_keep);
+  DeleteRaw(partial_sep);
+  DeleteRaw(partial_keep);
+}
+
+TEST_F(FillerTest, SubreleaseOrderByAllocationTime) {
+  randomize_density_ = false;
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+  constexpr SpanAllocInfo kDenseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kDense,
+  };
+  constexpr Length kBand = BytesToLengthCeil(kHugePageSize / 16);
+
+  struct TrackedPage {
+    std::vector<PAlloc> keep;
+    std::vector<PAlloc> fill;
+    PageTracker* pt = nullptr;
+    Length free_pages;
+  };
+  auto make_tracker = [&](Length used, SpanAllocInfo info) {
+    FakeClock::Advance(absl::Seconds(100));
+    TrackedPage t;
+    t.keep = AllocateVectorWithSpanAllocInfo(used, info);
+    t.fill = AllocateVectorWithSpanAllocInfo(kPagesPerHugePage - used, info);
+    t.pt = t.keep.front().pt;
+    t.free_pages = kPagesPerHugePage - used;
+    EXPECT_EQ(t.fill.front().pt, t.pt);
+    return t;
+  };
+
+  // 1. Within the same 128 KiB occupancy band, TryGet refreshes
+  //    LastAllocationTime() even when sampled_for_tagging is false, and
+  //    flipping order_by_allocation_time_ back and forth alternates between
+  //    oldest-first and exact-occupancy/MRU ordering.
+  {
+    Length b_used = kBand;
+    Length c_used = kBand;
+    if constexpr (kBand >= Length(4)) {
+      b_used = kBand + Length(3);
+      c_used = kBand + Length(2);
+    }
+    TrackedPage a = make_tracker(kBand, kSparseInfo);
+    a.pt->SetTagState({.sampled_for_tagging = false, .record_time = 0});
+    TrackedPage b = make_tracker(b_used, kSparseInfo);
+    TrackedPage c = make_tracker(c_used, kSparseInfo);
+    TrackedPage d = make_tracker(kBand, kSparseInfo);
+
+    // Refresh `a` via TryGet so it becomes newer than `b`, `c`, and `d`.
+    EXPECT_FALSE(DeleteVector(a.fill));
+    FakeClock::Advance(absl::Seconds(100));
+    PAlloc a_recent = AllocateWithSpanAllocInfo(Length(1), kSparseInfo);
+    ASSERT_EQ(a_recent.pt, a.pt);
+    EXPECT_GT(a.pt->LastAllocationTime(), d.pt->LastAllocationTime());
+    if constexpr (kBand >= Length(4)) {
+      a.keep.push_back(a_recent);
+      a.free_pages -= Length(1);
+    } else {
+      EXPECT_FALSE(Delete(a.keep.front()));
+      a.keep[0] = a_recent;
+    }
+
+    EXPECT_FALSE(DeleteVector(b.fill));
+    EXPECT_FALSE(DeleteVector(c.fill));
+    EXPECT_FALSE(DeleteVector(d.fill));
+
+    order_by_allocation_time_ = SubreleaseOrderByAllocationTime::kEnabled;
+    EXPECT_EQ(ReleasePages(Length(1)), b.free_pages);
+    EXPECT_FALSE(b.pt->unbroken());
+
+    order_by_allocation_time_ = SubreleaseOrderByAllocationTime::kDisabled;
+    EXPECT_EQ(ReleasePages(Length(1)), d.free_pages);
+    EXPECT_FALSE(d.pt->unbroken());
+
+    order_by_allocation_time_ = SubreleaseOrderByAllocationTime::kEnabled;
+    EXPECT_EQ(ReleasePages(Length(1)), c.free_pages);
+    EXPECT_FALSE(c.pt->unbroken());
+    EXPECT_TRUE(a.pt->unbroken());
+
+    order_by_allocation_time_ = SubreleaseOrderByAllocationTime::kDisabled;
+    EXPECT_EQ(ReleasePages(Length(1)), a.free_pages);
+    EXPECT_FALSE(a.pt->unbroken());
+
+    const Length remaining_used = (kPagesPerHugePage - a.free_pages) +
+                                  (kPagesPerHugePage - b.free_pages) +
+                                  (kPagesPerHugePage - c.free_pages) +
+                                  (kPagesPerHugePage - d.free_pages);
+    EXPECT_TRUE(DeleteVector(a.keep));
+    EXPECT_TRUE(DeleteVector(b.keep));
+    EXPECT_TRUE(DeleteVector(c.keep));
+    EXPECT_TRUE(DeleteVector(d.keep));
+    EXPECT_EQ(ReleasePages(remaining_used), remaining_used);
+  }
+
+  // 2. Emptier occupancy bands win first; within a band, sparse wins over
+  //    dense regardless of single-page differences or age.
+  {
+    Length lower_band_used = Length(1);
+    Length upper_dense_used = Length(2);
+    Length upper_sparse_used = Length(2);
+    if constexpr (kBand > Length(1)) {
+      lower_band_used = kBand - Length(1);
+      upper_dense_used = kBand + Length(1);
+      upper_sparse_used = kBand + Length(2);
+    }
+
+    TrackedPage d1 = make_tracker(upper_dense_used, kDenseInfo);
+    TrackedPage s1 = make_tracker(upper_sparse_used, kSparseInfo);
+    TrackedPage d0 = make_tracker(lower_band_used, kDenseInfo);
+    EXPECT_FALSE(DeleteVector(d1.fill));
+    EXPECT_FALSE(DeleteVector(s1.fill));
+    EXPECT_FALSE(DeleteVector(d0.fill));
+
+    order_by_allocation_time_ = SubreleaseOrderByAllocationTime::kEnabled;
+    EXPECT_EQ(ReleasePages(Length(1)), d0.free_pages);
+    EXPECT_FALSE(d0.pt->unbroken());
+    EXPECT_EQ(ReleasePages(Length(1)), s1.free_pages);
+    EXPECT_FALSE(s1.pt->unbroken());
+    EXPECT_TRUE(d1.pt->unbroken());
+
+    EXPECT_TRUE(DeleteVector(d0.keep));
+    EXPECT_TRUE(DeleteVector(s1.keep));
+    EXPECT_TRUE(DeleteVector(d1.keep));
+    EXPECT_EQ(ReleasePages(lower_band_used + upper_sparse_used),
+              lower_band_used + upper_sparse_used);
+  }
+}
 }  // namespace
 }  // namespace tcmalloc_internal
 }  // namespace tcmalloc

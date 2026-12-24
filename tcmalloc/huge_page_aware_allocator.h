@@ -34,6 +34,7 @@
 #include "tcmalloc/huge_allocator.h"
 #include "tcmalloc/huge_cache.h"
 #include "tcmalloc/huge_page_filler.h"
+#include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/allocation_guard.h"
@@ -42,6 +43,7 @@
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/metadata_allocator.h"
 #include "tcmalloc/internal/packed_ptr.h"
+#include "tcmalloc/internal/page_allocation_status.h"
 #include "tcmalloc/internal/pageflags.h"
 #include "tcmalloc/internal/parameter_accessors.h"
 #include "tcmalloc/internal/prefetch.h"
@@ -58,6 +60,12 @@
 GOOGLE_MALLOC_SECTION_BEGIN
 namespace tcmalloc {
 namespace tcmalloc_internal {
+
+struct HugePageAllocationStatus {
+  PageBitmap allocated;
+  PageSuballocator suballocator = PageSuballocator::kUnknown;
+};
+
 namespace huge_page_allocator_internal {
 
 struct HugePageAwareAllocatorOptions {
@@ -86,9 +94,10 @@ class HugePageAwareAllocator final : public PageAllocatorInterface {
 
   static void operator delete(void*) { __builtin_trap(); }
 
-  // Allocate a run of "n" pages.  Returns zero if out of memory.
-  // Caller should not pass "n == 0" -- instead, n should have
-  // been rounded up already.
+  // Allocate a run of at least "n" pages.  The actual allocated page count is
+  // returned in `AllocationState::r.n` and must be preserved for `Delete`.
+  // Returns zero if out of memory.  Caller should not pass "n == 0" -- instead,
+  // n should have been rounded up already.
   [[nodiscard]] AllocationState New(Length n, SpanAllocInfo span_alloc_info)
       ABSL_LOCKS_EXCLUDED(pageheap_lock) override;
 
@@ -97,6 +106,10 @@ class HugePageAwareAllocator final : public PageAllocatorInterface {
   [[nodiscard]] AllocationState NewAligned(Length n, Length align,
                                            SpanAllocInfo span_alloc_info)
       ABSL_LOCKS_EXCLUDED(pageheap_lock) override;
+
+  // Returns the number of pages that a request of `n` pages will actually
+  // allocate.
+  [[nodiscard]] Length AllocatedPages(Length n) const;
 
   // Delete the span "[p, p+n-1]".
   // REQUIRES: span was returned by earlier call to New() and
@@ -195,34 +208,13 @@ class HugePageAwareAllocator final : public PageAllocatorInterface {
   // IsValidSizeClass verifies size class parameters from the HPAA perspective.
   [[nodiscard]] static bool IsValidSizeClass(size_t size, Length pages);
 
-  [[nodiscard]] bool GetPageAllocationStatus(HugePage hp,
-                                             PageBitmap& pages) const
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
+  [[nodiscard]] HugePageAllocationStatus GetPageAllocationStatus(
+      HugePage hp) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
 
   [[nodiscard]] Forwarder& forwarder() { return forwarder_; }
 
  private:
   static constexpr Length kSmallAllocPages = kPagesPerHugePage / 2;
-
-  class Unback final : public MemoryModifyFunction {
-   public:
-    explicit Unback(HugePageAwareAllocator& hpaa ABSL_ATTRIBUTE_LIFETIME_BOUND)
-        : hpaa_(hpaa) {}
-    ~Unback() override = default;
-
-    static void operator delete(void*) { __builtin_trap(); }
-
-    [[nodiscard]] MemoryModifyStatus operator()(Range r) override
-        ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
-#ifndef NDEBUG
-      pageheap_lock.AssertHeld();
-#endif  // NDEBUG
-      return hpaa_.forwarder_.ReleasePages(r);
-    }
-
-   public:
-    HugePageAwareAllocator& hpaa_;
-  };
 
   class UnbackWithoutLock final : public MemoryModifyFunction {
    public:
@@ -234,7 +226,7 @@ class HugePageAwareAllocator final : public PageAllocatorInterface {
     static void operator delete(void*) { __builtin_trap(); }
 
     [[nodiscard]] MemoryModifyStatus operator()(Range r) override
-        ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
 #ifndef NDEBUG
       pageheap_lock.AssertHeld();
 #endif  // NDEBUG
@@ -285,7 +277,6 @@ class HugePageAwareAllocator final : public PageAllocatorInterface {
 
   ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS Forwarder forwarder_;
 
-  Unback unback_ ABSL_GUARDED_BY(pageheap_lock);
   UnbackWithoutLock unback_without_lock_ ABSL_GUARDED_BY(pageheap_lock);
   Collapse collapse_;
   SetAnonVmaName set_anon_vma_name_;
@@ -427,19 +418,21 @@ class HugePageAwareAllocator final : public PageAllocatorInterface {
   // Whether this HPAA should use subrelease. This delegates to the appropriate
   // parameter depending whether this is for the cold heap or another heap.
   [[nodiscard]] bool hpaa_subrelease() const;
+
+  [[nodiscard]] MinFreePagesToBreak min_free_pages_to_break(
+      bool hit_limit) const;
 };
 
 template <class Forwarder>
 inline HugePageAwareAllocator<Forwarder>::HugePageAwareAllocator(
     const HugePageAwareAllocatorOptions& options)
     : PageAllocatorInterface("HugePageAware", options.tag),
-      unback_(*this),
       unback_without_lock_(*this),
       collapse_(*this),
       set_anon_vma_name_(*this),
       filler_(forwarder_.clock(), tag_, unback_without_lock_, collapse_,
               set_anon_vma_name_, forwarder_.subrelease_unbacked_hugepages()),
-      regions_(options.use_huge_region_more_often),
+      regions_(options.use_huge_region_more_often, forwarder_.clock()),
       tracker_allocator_(forwarder_.arena()),
       region_allocator_(forwarder_.arena()),
       vm_allocator_(*this),
@@ -499,7 +492,9 @@ inline PageId HugePageAwareAllocator<Forwarder>::AllocAndContribute(
   if (pt->was_donated()) {
     pt->set_abandoned_count(n);
   }
-  PageId page = pt->Get(n, span_alloc_info).page;
+  // A fresh hugepage is either entirely backed or entirely unbacked, so
+  // preferring backed pages has no effect here.
+  PageId page = pt->Get(n, span_alloc_info, PreferBackedPages::kDisabled).page;
   TC_ASSERT_EQ(page, p.first_page());
   SetTracker(
       p, pt,
@@ -543,7 +538,9 @@ inline typename HugePageAwareAllocator<Forwarder>::AllocationState
 HugePageAwareAllocator<Forwarder>::AllocSmall(Length n,
                                               SpanAllocInfo span_alloc_info,
                                               bool* from_released) {
-  auto [pt, page, released] = filler_.TryGet(n, span_alloc_info);
+  auto [pt, page, released] = filler_.TryGet(
+      n, span_alloc_info, forwarder_.prefer_backed_filler_pages(),
+      forwarder_.filler_prefer_released_over_donated());
   *from_released = released;
   if (ABSL_PREDICT_TRUE(pt != nullptr)) {
     return Finalize(Range(page, n), *from_released);
@@ -576,7 +573,9 @@ HugePageAwareAllocator<Forwarder>::AllocLarge(Length n,
   PageId page;
   // If we fit in a single hugepage, try the Filler.p.
   if (n < kPagesPerHugePage) {
-    auto [pt, page, released] = filler_.TryGet(n, span_alloc_info);
+    auto [pt, page, released] = filler_.TryGet(
+        n, span_alloc_info, forwarder_.prefer_backed_filler_pages(),
+        forwarder_.filler_prefer_released_over_donated());
     *from_released = released;
     if (ABSL_PREDICT_TRUE(pt != nullptr)) {
       return Finalize(Range(page, n), *from_released);
@@ -675,6 +674,21 @@ HugePageAwareAllocator<Forwarder>::AllocRawHugepages(
 
 // public
 template <class Forwarder>
+inline Length HugePageAwareAllocator<Forwarder>::AllocatedPages(
+    Length n) const {
+  if (ABSL_PREDICT_FALSE(n > HugeRegion::size().in_pages() &&
+                         forwarder_.round_enormous_allocs_to_hugepage() ==
+                             RoundEnormousAllocsToHugepage::kEnabled)) {
+    const HugeLength hl = HLFromPages(n);
+    if (ABSL_PREDICT_TRUE(!hl.overflows())) {
+      return hl.in_pages();
+    }
+  }
+  return n;
+}
+
+// public
+template <class Forwarder>
 inline PageAllocatorInterface::AllocationState
 HugePageAwareAllocator<Forwarder>::New(Length n,
                                        SpanAllocInfo span_alloc_info) {
@@ -714,7 +728,7 @@ HugePageAwareAllocator<Forwarder>::LockAndAlloc(Length n,
 
   // In the worst case, we just fall back to directly allocating a run
   // of hugepages.
-  return AllocEnormous(n, span_alloc_info, from_released);
+  return AllocEnormous(AllocatedPages(n), span_alloc_info, from_released);
 }
 
 // public
@@ -732,7 +746,7 @@ HugePageAwareAllocator<Forwarder>::NewAligned(Length n, Length align,
   AllocationState f;
   {
     PageHeapSpinLockHolder l;
-    f = AllocRawHugepages(n, span_alloc_info, &from_released);
+    f = AllocRawHugepages(AllocatedPages(n), span_alloc_info, &from_released);
   }
   if (f) {
     Range r = f.r;
@@ -791,7 +805,8 @@ inline bool HugePageAwareAllocator<Forwarder>::AddRegion() {
     } while (madvise_failed && errno == EAGAIN);
   }
 
-  HugeRegion* region = region_allocator_.New(r, unback_, set_anon_vma_name_);
+  HugeRegion* region =
+      region_allocator_.New(r, unback_without_lock_, set_anon_vma_name_);
   regions_.Contribute(region);
   return true;
 }
@@ -997,7 +1012,8 @@ inline Length HugePageAwareAllocator<Forwarder>::ReleaseAtLeastNPages(
           SkipSubreleaseIntervals{.short_interval = short_interval,
                                   .long_interval = long_interval},
           forwarder_.release_partial_alloc_pages(),
-          /*hit_limit*/ false);
+          /*hit_limit=*/false, min_free_pages_to_break(/*hit_limit=*/false),
+          forwarder_.subrelease_order_by_allocation_time());
       DrainFreedTrackers();
     }
   }
@@ -1020,16 +1036,16 @@ inline void HugePageAwareAllocator<Forwarder>::TreatHugepageTrackers(
     Residency* residency) {
   const EnableUnfilteredCollapse enable_unfiltered_collapse =
       forwarder_.enable_unfiltered_collapse();
-  const ReleaseStalePages release_stale_pages =
-      forwarder_.release_stale_pages();
   const PreserveDonatedOnCollapse preserve_donated_on_collapse =
       forwarder_.preserve_donated_on_collapse();
   const CollapseReleasedHugePages collapse_released =
       forwarder_.collapse_released_hugepages();
+  const ReobserveHugepageBacked reobserve_hugepage_backed =
+      forwarder_.reobserve_hugepage_backed();
   PageHeapSpinLockHolder l;
   filler_.TreatHugepageTrackers(
-      enable_collapse, enable_unfiltered_collapse, release_stale_pages,
-      preserve_donated_on_collapse, collapse_released, pageflags, residency);
+      enable_collapse, enable_unfiltered_collapse, preserve_donated_on_collapse,
+      collapse_released, reobserve_hugepage_backed, pageflags, residency);
   DrainFreedTrackers();
 }
 
@@ -1210,9 +1226,11 @@ HugePageAwareAllocator<Forwarder>::ReleaseAtLeastNPagesBreakingHugepages(
     return released;
   }
 
-  released += filler_.ReleasePages(n - released, SkipSubreleaseIntervals{},
-                                   ReleasePartialAllocPages::kDisabled,
-                                   /*hit_limit=*/true);
+  released += filler_.ReleasePages(
+      n - released, SkipSubreleaseIntervals{},
+      ReleasePartialAllocPages::kDisabled,
+      /*hit_limit=*/true, min_free_pages_to_break(/*hit_limit=*/true),
+      forwarder_.subrelease_order_by_allocation_time());
   DrainFreedTrackers();
 
   info_.RecordRelease(n, released, reason);
@@ -1247,30 +1265,62 @@ inline bool HugePageAwareAllocator<Forwarder>::hpaa_subrelease() const {
 }
 
 template <class Forwarder>
-inline bool HugePageAwareAllocator<Forwarder>::GetPageAllocationStatus(
-    HugePage hp, PageBitmap& pages) const {
+inline MinFreePagesToBreak
+HugePageAwareAllocator<Forwarder>::min_free_pages_to_break(
+    bool hit_limit) const {
+  if (hit_limit || IsSampledOrColdMemory(tag_)) {
+    return MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)};
+  }
+  return MinFreePagesToBreak{
+      .dense = forwarder_.min_free_pages_to_break_dense_hugepage(),
+      .sparse = forwarder_.min_free_pages_to_break_sparse_hugepage(),
+  };
+}
+
+template <class Forwarder>
+inline HugePageAllocationStatus
+HugePageAwareAllocator<Forwarder>::GetPageAllocationStatus(HugePage hp) const {
   // 1. Check PageTracker (HugePageFiller).
   FillerType::Tracker* pt = GetTracker(hp);
   if (ABSL_PREDICT_TRUE(pt != nullptr)) {
-    pages = pt->allocated_pages_bitmap();
-    return true;
+    PageSuballocator suballocator;
+    if (pt->HasDenseSpans()) {
+      suballocator = PageSuballocator::kFillerDense;
+    } else if (pt->donated()) {
+      suballocator = PageSuballocator::kFillerDonated;
+    } else {
+      suballocator = PageSuballocator::kFillerSparse;
+    }
+    return HugePageAllocationStatus{
+        .allocated = pt->allocated_pages_bitmap(),
+        .suballocator = suballocator,
+    };
   }
 
   // 2. Check HugeRegions.
-  if (regions_.GetPageAllocationStatus(hp, pages)) {
-    return true;
+  if (PageBitmap pages; regions_.GetPageAllocationStatus(hp, pages)) {
+    return HugePageAllocationStatus{
+        .allocated = pages,
+        .suballocator = PageSuballocator::kHugeRegion,
+    };
   }
 
   // 3. Check HugeCache / HugeAllocator (unallocated / free hugepages).
   if (cache_.Contains(hp) || alloc_.Contains(hp)) {
-    pages.Clear();
-    return true;
+    return HugePageAllocationStatus{
+        .allocated = PageBitmap{},
+        .suballocator = PageSuballocator::kHugeCacheOrAlloc,
+    };
   }
 
   // 4. If the pagemap leaf exists, the hugepage was allocated to TCMalloc and
   // is in active use (e.g. allocated via AllocRawHugepages).
+  PageBitmap pages;
   pages.SetRange(0, kPagesPerHugePage.raw_num());
-  return true;
+  return HugePageAllocationStatus{
+      .allocated = pages,
+      .suballocator = PageSuballocator::kRawHugepages,
+  };
 }
 
 }  // namespace huge_page_allocator_internal

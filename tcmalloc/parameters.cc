@@ -25,6 +25,7 @@
 #include "absl/base/internal/spinlock.h"
 #include "absl/time/time.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
 #include "tcmalloc/experiment.h"
@@ -126,24 +127,21 @@ static std::atomic<bool>& hpaa_subrelease_ptr() {
 }
 
 void Parameters::InitializeFromExperiments() {
+  // TCMALLOC_INTERNAL_SMALL_BUT_SLOW disables skip-subrelease by setting all
+  // intervals to zero to minimize memory footprint; avoid re-enabling it here.
 #if !defined(TCMALLOC_INTERNAL_SMALL_BUT_SLOW)
-  if (IsExperimentActive(Experiment::TCMALLOC_DEMAND_CYCLE_120S)) {
-    skip_subrelease_short_interval_ns_.store(
-        absl::ToInt64Nanoseconds(absl::Seconds(60)), std::memory_order_relaxed);
+  if (IsExperimentActive(Experiment::TCMALLOC_SONIC_DEMAND_CYCLE_60S)) {
     skip_subrelease_long_interval_ns_.store(
-        absl::ToInt64Nanoseconds(absl::Seconds(300)),
-        std::memory_order_relaxed);
-    skip_subrelease_cold_short_interval_ns_.store(
         absl::ToInt64Nanoseconds(absl::Seconds(60)), std::memory_order_relaxed);
     skip_subrelease_cold_long_interval_ns_.store(
-        absl::ToInt64Nanoseconds(absl::Seconds(300)),
-        std::memory_order_relaxed);
+        absl::ToInt64Nanoseconds(absl::Seconds(60)), std::memory_order_relaxed);
   }
 #endif
 
-  if (IsExperimentActive(Experiment::TCMALLOC_SONIC_TRACK_BROKEN_HUGEPAGES)) {
-    track_broken_hugepages_.store(TrackBrokenHugepages::kEnabled,
-                                  std::memory_order_relaxed);
+  if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_ENABLE_UNFILTERED_COLLAPSE)) {
+    enable_unfiltered_collapse_.store(EnableUnfilteredCollapse::kEnabled,
+                                      std::memory_order_relaxed);
   }
 
   if (IsExperimentActive(
@@ -153,29 +151,76 @@ void Parameters::InitializeFromExperiments() {
   }
 
   if (IsExperimentActive(
-          Experiment::TCMALLOC_SONIC_COLLAPSE_RELEASED_HUGEPAGES)) {
-    collapse_released_hugepages_.store(CollapseReleasedHugePages::kEnabled,
-                                       std::memory_order_relaxed);
+          Experiment::TCMALLOC_SONIC_PREFER_BACKED_FILLER_PAGES)) {
+    prefer_backed_filler_pages_.store(PreferBackedPages::kEnabled,
+                                      std::memory_order_relaxed);
   }
 
-  if (IsExperimentActive(Experiment::TCMALLOC_SONIC_MADV_NOHUGEPAGE_REGIONS)) {
-    madvise_cold_regions_nohugepage_.store(MadviseRegionsNoHugepage::kEnabled,
-                                           std::memory_order_relaxed);
+  if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_FILLER_PREFER_RELEASED_OVER_DONATED)) {
+    filler_prefer_released_over_donated_.store(
+        PreferReleasedOverDonated::kEnabled, std::memory_order_relaxed);
   }
 
-  if (IsExperimentActive(Experiment::TCMALLOC_RELEASE_FREE_STALE)) {
-    release_stale_pages_.store(ReleaseStalePages::kEnabled,
+  if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_SUBRELEASE_ORDER_BY_ALLOCATION_TIME)) {
+    subrelease_order_by_allocation_time_.store(
+        SubreleaseOrderByAllocationTime::kEnabled, std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_ROUND_ENORMOUS_ALLOCS_TO_HUGEPAGE)) {
+    round_enormous_allocs_to_hugepage_.store(
+        RoundEnormousAllocsToHugepage::kEnabled, std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_CFL_HUGEPAGE_OCCUPANCY_PRIORITIZATION)) {
+    cfl_hugepage_occupancy_prioritization_.store(
+        central_freelist_internal::CflHugepageOccupancyPrioritization::kEnabled,
+        std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
+          Experiment::
+              TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K)) {
+    min_free_bytes_to_break_dense_hugepage_.store(128 * 1024,
+                                                  std::memory_order_relaxed);
+    min_free_bytes_to_break_sparse_hugepage_.store(0,
+                                                   std::memory_order_relaxed);
+  } else if (
+      IsExperimentActive(
+          Experiment::
+              TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_64K_SPARSE_64K)) {
+    min_free_bytes_to_break_dense_hugepage_.store(64 * 1024,
+                                                  std::memory_order_relaxed);
+    min_free_bytes_to_break_sparse_hugepage_.store(64 * 1024,
+                                                   std::memory_order_relaxed);
+  } else if (
+      IsExperimentActive(
+          Experiment::
+              TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K_SPARSE_64K)) {
+    min_free_bytes_to_break_dense_hugepage_.store(128 * 1024,
+                                                  std::memory_order_relaxed);
+    min_free_bytes_to_break_sparse_hugepage_.store(64 * 1024,
+                                                   std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(Experiment::TCMALLOC_SONIC_PGHO_COLD_HINT_ABLATION)) {
+    min_hot_access_hint_.store(static_cast<tcmalloc::hot_cold_t>(1),
                                std::memory_order_relaxed);
-  }
-
-  if (IsExperimentActive(Experiment::TCMALLOC_PGHO_EXPERIMENT)
-  ) {
+  } else if (IsExperimentActive(Experiment::TCMALLOC_PGHO_EXPERIMENT)) {
     min_hot_access_hint_.store(static_cast<tcmalloc::hot_cold_t>(2),
                                std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(Experiment::TEST_ONLY_TCMALLOC_CAPACITY_PI)) {
+    capacity_pi_.store(CapacityControlMode::kPI, std::memory_order_relaxed);
   }
 }
 
 uint64_t Parameters::heap_size_hard_limit() {
+  tc_globals.InitIfNecessary();
   return tc_globals.page_allocator().limit(PageAllocator::kHard);
 }
 
@@ -208,6 +253,10 @@ static SubreleaseUnbackedMode want_subrelease_unbacked_hugepages() {
       default:
         TC_BUG("bad env var '%s'", e);
     }
+  }
+  if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_SUBRELEASE_UNBACKED_PAGES_HOLDBACK)) {
+    return SubreleaseUnbackedMode::kDisabled;
   }
   return SubreleaseUnbackedMode::kEnabled;
 }
@@ -270,7 +319,7 @@ ABSL_CONST_INIT std::atomic<int64_t> Parameters::profile_sampling_interval_(
 
 ABSL_CONST_INIT std::atomic<CollapseReleasedHugePages>
     Parameters::collapse_released_hugepages_(
-        CollapseReleasedHugePages::kDisabled);
+        CollapseReleasedHugePages::kEnabled);
 
 // TODO: b/134694141 - Remove this opt out.
 ABSL_CONST_INIT std::atomic<bool> Parameters::back_small_allocations_(false);
@@ -287,15 +336,25 @@ ABSL_CONST_INIT std::atomic<size_t> Parameters::event_trace_memory_limit_(
 ABSL_CONST_INIT std::atomic<HugeRegionAdaptiveRelease>
     Parameters::huge_region_adaptive_release_(
         HugeRegionAdaptiveRelease::kEnabled);
-ABSL_CONST_INIT std::atomic<ReleaseStalePages> Parameters::release_stale_pages_(
-    ReleaseStalePages::kDisabled);
 
-static std::atomic<bool>& release_drained_slab_metadata_enabled() {
+ABSL_CONST_INIT std::atomic<CapacityControlMode> Parameters::capacity_pi_(
+    CapacityControlMode::kClassic);
+ABSL_CONST_INIT std::atomic<float> Parameters::capacity_multi_span_lambda_(
+    0.17f);
+ABSL_CONST_INIT std::atomic<float> Parameters::capacity_single_span_lambda_(
+    1.0f);
+ABSL_CONST_INIT
+std::atomic<central_freelist_internal::CflHugepageOccupancyPrioritization>
+    Parameters::cfl_hugepage_occupancy_prioritization_(
+        central_freelist_internal::CflHugepageOccupancyPrioritization::
+            kDisabled);
+
+static std::atomic<bool>& fix_max_capacity_bug_enabled() {
   ABSL_CONST_INIT static absl::once_flag flag;
   ABSL_CONST_INIT static std::atomic<bool> v{true};
   absl::base_internal::LowLevelCallOnce(&flag, [&]() {
     if (IsExperimentActive(
-            Experiment::TCMALLOC_RELEASE_DRAINED_METADATA_ABLATION)) {
+            Experiment::TCMALLOC_SONIC_FIX_MAX_CAPACITY_BUG_ABLATION)) {
       v.store(false, std::memory_order_relaxed);
     }
   });
@@ -336,15 +395,34 @@ ABSL_CONST_INIT std::atomic<int64_t>
         absl::ToInt64Nanoseconds(absl::Seconds(120))
 #endif
     );
-ABSL_CONST_INIT std::atomic<bool> Parameters::release_max_filler_pages_(false);
+ABSL_CONST_INIT std::atomic<bool> Parameters::release_max_filler_pages_(
+    false
+);
+ABSL_CONST_INIT std::atomic<size_t>
+    Parameters::min_free_bytes_to_break_dense_hugepage_(0);
+ABSL_CONST_INIT std::atomic<size_t>
+    Parameters::min_free_bytes_to_break_sparse_hugepage_(0);
 ABSL_CONST_INIT std::atomic<TrackBrokenHugepages>
-    Parameters::track_broken_hugepages_(TrackBrokenHugepages::kDisabled);
+    Parameters::track_broken_hugepages_(TrackBrokenHugepages::kEnabled);
 ABSL_CONST_INIT std::atomic<PreserveDonatedOnCollapse>
     Parameters::preserve_donated_on_collapse_(
         PreserveDonatedOnCollapse::kDisabled);
+ABSL_CONST_INIT std::atomic<PreferBackedPages>
+    Parameters::prefer_backed_filler_pages_(PreferBackedPages::kDisabled);
+ABSL_CONST_INIT std::atomic<PreferReleasedOverDonated>
+    Parameters::filler_prefer_released_over_donated_(
+        PreferReleasedOverDonated::kDisabled);
+ABSL_CONST_INIT std::atomic<SubreleaseOrderByAllocationTime>
+    Parameters::subrelease_order_by_allocation_time_(
+        SubreleaseOrderByAllocationTime::kDisabled);
+ABSL_CONST_INIT std::atomic<RoundEnormousAllocsToHugepage>
+    Parameters::round_enormous_allocs_to_hugepage_(
+        RoundEnormousAllocsToHugepage::kDisabled);
 ABSL_CONST_INIT std::atomic<MadviseRegionsNoHugepage>
     Parameters::madvise_cold_regions_nohugepage_(
         MadviseRegionsNoHugepage::kDisabled);
+ABSL_CONST_INIT std::atomic<ReobserveHugepageBacked>
+    Parameters::reobserve_hugepage_backed_(ReobserveHugepageBacked::kDisabled);
 
 static std::atomic<HeapPartitioningMode>& heap_partitioning_mode_ptr() {
   ABSL_CONST_INIT static absl::once_flag flag;
@@ -410,50 +488,12 @@ HugeRegionUsageOption Parameters::huge_region_option() {
              : HugeRegionUsageOption::kDefault;
 }
 
-bool Parameters::release_drained_slab_metadata() {
-  return release_drained_slab_metadata_enabled().load(
-      std::memory_order_relaxed);
+bool Parameters::fix_max_capacity_bug() {
+  return fix_max_capacity_bug_enabled().load(std::memory_order_relaxed);
 }
 
 HeapPartitioningMode Parameters::heap_partitioning_mode() {
   return heap_partitioning_mode_ptr().load(std::memory_order_relaxed);
-}
-
-extern "C" ABSL_ATTRIBUTE_WEAK bool
-default_want_disable_cfl_subbucket_prioritization();
-static central_freelist_internal::CflSubbucketPrioritization
-want_cfl_subbucket_prioritization() {
-  if (default_want_disable_cfl_subbucket_prioritization != nullptr) {
-    return central_freelist_internal::CflSubbucketPrioritization::kDisabled;
-  }
-  const char* e =
-      thread_safe_getenv("TCMALLOC_DISABLE_CFL_SUBBUCKET_PRIORITIZATION");
-  if (e) {
-    switch (e[0]) {
-      case '0':
-        return central_freelist_internal::CflSubbucketPrioritization::kEnabled;
-      case '1':
-        return central_freelist_internal::CflSubbucketPrioritization::kDisabled;
-      default:
-        TC_BUG("bad env var '%s'", e);
-    }
-  }
-  if (IsExperimentActive(Experiment::TCMALLOC_CFL_PRIORITIZATION_ABLATION)) {
-    return central_freelist_internal::CflSubbucketPrioritization::kDisabled;
-  }
-  return central_freelist_internal::CflSubbucketPrioritization::kEnabled;
-}
-
-central_freelist_internal::CflSubbucketPrioritization
-Parameters::cfl_subbucket_prioritization() {
-  ABSL_CONST_INIT static absl::once_flag flag;
-  ABSL_CONST_INIT static std::atomic<
-      central_freelist_internal::CflSubbucketPrioritization>
-      v{central_freelist_internal::CflSubbucketPrioritization::kDisabled};
-  absl::base_internal::LowLevelCallOnce(&flag, [&]() {
-    v.store(want_cfl_subbucket_prioritization(), std::memory_order_relaxed);
-  });
-  return v.load(std::memory_order_relaxed);
 }
 
 int32_t Parameters::max_per_cpu_cache_size() {
@@ -701,6 +741,11 @@ void TCMalloc_Internal_GetHugePageFillerSkipSubreleaseShortInterval(
 
 void TCMalloc_Internal_SetHugePageFillerSkipSubreleaseShortInterval(
     absl::Duration v) {
+  if (v < absl::ZeroDuration()) {
+    TC_LOG("Ignoring negative skip_subrelease_short_interval: %v ns",
+           absl::ToInt64Nanoseconds(v));
+    return;
+  }
   tc_globals.InitIfNecessary();
   Parameters::skip_subrelease_short_interval_ns_.store(
       absl::ToInt64Nanoseconds(v), std::memory_order_relaxed);
@@ -714,6 +759,11 @@ void TCMalloc_Internal_GetHugePageFillerSkipSubreleaseLongInterval(
 
 void TCMalloc_Internal_SetHugePageFillerSkipSubreleaseLongInterval(
     absl::Duration v) {
+  if (v < absl::ZeroDuration()) {
+    TC_LOG("Ignoring negative skip_subrelease_long_interval: %v ns",
+           absl::ToInt64Nanoseconds(v));
+    return;
+  }
   tc_globals.InitIfNecessary();
   Parameters::skip_subrelease_long_interval_ns_.store(
       absl::ToInt64Nanoseconds(v), std::memory_order_relaxed);
@@ -727,6 +777,11 @@ void TCMalloc_Internal_GetHugePageFillerSkipSubreleaseColdShortInterval(
 
 void TCMalloc_Internal_SetHugePageFillerSkipSubreleaseColdShortInterval(
     absl::Duration v) {
+  if (v < absl::ZeroDuration()) {
+    TC_LOG("Ignoring negative skip_subrelease_cold_short_interval: %v ns",
+           absl::ToInt64Nanoseconds(v));
+    return;
+  }
   tc_globals.InitIfNecessary();
   Parameters::skip_subrelease_cold_short_interval_ns_.store(
       absl::ToInt64Nanoseconds(v), std::memory_order_relaxed);
@@ -740,6 +795,11 @@ void TCMalloc_Internal_GetHugePageFillerSkipSubreleaseColdLongInterval(
 
 void TCMalloc_Internal_SetHugePageFillerSkipSubreleaseColdLongInterval(
     absl::Duration v) {
+  if (v < absl::ZeroDuration()) {
+    TC_LOG("Ignoring negative skip_subrelease_cold_long_interval: %v ns",
+           absl::ToInt64Nanoseconds(v));
+    return;
+  }
   tc_globals.InitIfNecessary();
   Parameters::skip_subrelease_cold_long_interval_ns_.store(
       absl::ToInt64Nanoseconds(v), std::memory_order_relaxed);
@@ -776,11 +836,13 @@ void TCMalloc_Internal_SetBackSizeThresholdBytes(int32_t v) {
 }
 
 bool TCMalloc_Internal_GetEnableUnfilteredCollapse() {
+  tc_globals.InitIfNecessary();
   return Parameters::enable_unfiltered_collapse() ==
          EnableUnfilteredCollapse::kEnabled;
 }
 
 void TCMalloc_Internal_SetEnableUnfilteredCollapse(bool v) {
+  tc_globals.InitIfNecessary();
   Parameters::enable_unfiltered_collapse_.store(
       v ? EnableUnfilteredCollapse::kEnabled
         : EnableUnfilteredCollapse::kDisabled,
@@ -807,6 +869,28 @@ bool TCMalloc_Internal_GetReleaseMaxFillerPages() {
 void TCMalloc_Internal_SetReleaseMaxFillerPages(bool v) {
   tc_globals.InitIfNecessary();
   Parameters::release_max_filler_pages_.store(v, std::memory_order_relaxed);
+}
+
+size_t TCMalloc_Internal_GetMinFreeBytesToBreakDenseHugepage() {
+  tc_globals.InitIfNecessary();
+  return Parameters::min_free_bytes_to_break_dense_hugepage();
+}
+
+void TCMalloc_Internal_SetMinFreeBytesToBreakDenseHugepage(size_t v) {
+  tc_globals.InitIfNecessary();
+  Parameters::min_free_bytes_to_break_dense_hugepage_.store(
+      v, std::memory_order_relaxed);
+}
+
+size_t TCMalloc_Internal_GetMinFreeBytesToBreakSparseHugepage() {
+  tc_globals.InitIfNecessary();
+  return Parameters::min_free_bytes_to_break_sparse_hugepage();
+}
+
+void TCMalloc_Internal_SetMinFreeBytesToBreakSparseHugepage(size_t v) {
+  tc_globals.InitIfNecessary();
+  Parameters::min_free_bytes_to_break_sparse_hugepage_.store(
+      v, std::memory_order_relaxed);
 }
 
 bool TCMalloc_Internal_GetTrackBrokenHugepages() {
@@ -836,7 +920,6 @@ void TCMalloc_Internal_SetPreserveDonatedOnCollapse(bool v) {
         : tcmalloc::tcmalloc_internal::PreserveDonatedOnCollapse::kDisabled,
       std::memory_order_relaxed);
 }
-
 bool TCMalloc_Internal_GetCollapseReleasedHugepages() {
   tc_globals.InitIfNecessary();
   return Parameters::collapse_released_hugepages() ==
@@ -851,6 +934,63 @@ void TCMalloc_Internal_SetCollapseReleasedHugepages(bool v) {
       std::memory_order_relaxed);
 }
 
+bool TCMalloc_Internal_GetPreferBackedFillerPages() {
+  tc_globals.InitIfNecessary();
+  return Parameters::prefer_backed_filler_pages() ==
+         tcmalloc::tcmalloc_internal::PreferBackedPages::kEnabled;
+}
+
+void TCMalloc_Internal_SetPreferBackedFillerPages(bool v) {
+  tc_globals.InitIfNecessary();
+  Parameters::prefer_backed_filler_pages_.store(
+      v ? tcmalloc::tcmalloc_internal::PreferBackedPages::kEnabled
+        : tcmalloc::tcmalloc_internal::PreferBackedPages::kDisabled,
+      std::memory_order_relaxed);
+}
+
+bool TCMalloc_Internal_GetFillerPreferReleasedOverDonated() {
+  tc_globals.InitIfNecessary();
+  return Parameters::filler_prefer_released_over_donated() ==
+         tcmalloc::tcmalloc_internal::PreferReleasedOverDonated::kEnabled;
+}
+
+void TCMalloc_Internal_SetFillerPreferReleasedOverDonated(bool v) {
+  tc_globals.InitIfNecessary();
+  Parameters::filler_prefer_released_over_donated_.store(
+      v ? tcmalloc::tcmalloc_internal::PreferReleasedOverDonated::kEnabled
+        : tcmalloc::tcmalloc_internal::PreferReleasedOverDonated::kDisabled,
+      std::memory_order_relaxed);
+}
+
+bool TCMalloc_Internal_GetSubreleaseOrderByAllocationTime() {
+  tc_globals.InitIfNecessary();
+  return Parameters::subrelease_order_by_allocation_time() ==
+         tcmalloc::tcmalloc_internal::SubreleaseOrderByAllocationTime::kEnabled;
+}
+
+void TCMalloc_Internal_SetSubreleaseOrderByAllocationTime(bool v) {
+  tc_globals.InitIfNecessary();
+  Parameters::subrelease_order_by_allocation_time_.store(
+      v ? tcmalloc::tcmalloc_internal::SubreleaseOrderByAllocationTime::kEnabled
+        : tcmalloc::tcmalloc_internal::SubreleaseOrderByAllocationTime::
+              kDisabled,
+      std::memory_order_relaxed);
+}
+
+bool TCMalloc_Internal_GetRoundEnormousAllocsToHugepage() {
+  tc_globals.InitIfNecessary();
+  return Parameters::round_enormous_allocs_to_hugepage() ==
+         tcmalloc::tcmalloc_internal::RoundEnormousAllocsToHugepage::kEnabled;
+}
+
+void TCMalloc_Internal_SetRoundEnormousAllocsToHugepage(bool v) {
+  tc_globals.InitIfNecessary();
+  Parameters::round_enormous_allocs_to_hugepage_.store(
+      v ? tcmalloc::tcmalloc_internal::RoundEnormousAllocsToHugepage::kEnabled
+        : tcmalloc::tcmalloc_internal::RoundEnormousAllocsToHugepage::kDisabled,
+      std::memory_order_relaxed);
+}
+
 bool TCMalloc_Internal_GetMadviseColdRegionsNoHugepage() {
   tc_globals.InitIfNecessary();
   return Parameters::madvise_cold_regions_nohugepage() ==
@@ -862,6 +1002,20 @@ void TCMalloc_Internal_SetMadviseColdRegionsNoHugepage(bool v) {
   Parameters::madvise_cold_regions_nohugepage_.store(
       v ? tcmalloc::tcmalloc_internal::MadviseRegionsNoHugepage::kEnabled
         : tcmalloc::tcmalloc_internal::MadviseRegionsNoHugepage::kDisabled,
+      std::memory_order_relaxed);
+}
+
+bool TCMalloc_Internal_GetReobserveHugepageBacked() {
+  tc_globals.InitIfNecessary();
+  return Parameters::reobserve_hugepage_backed() ==
+         tcmalloc::tcmalloc_internal::ReobserveHugepageBacked::kEnabled;
+}
+
+void TCMalloc_Internal_SetReobserveHugepageBacked(bool v) {
+  tc_globals.InitIfNecessary();
+  Parameters::reobserve_hugepage_backed_.store(
+      v ? tcmalloc::tcmalloc_internal::ReobserveHugepageBacked::kEnabled
+        : tcmalloc::tcmalloc_internal::ReobserveHugepageBacked::kDisabled,
       std::memory_order_relaxed);
 }
 
@@ -882,15 +1036,36 @@ void TCMalloc_Internal_SetEventTraceMemoryLimit(size_t v) {
   Parameters::event_trace_memory_limit_.store(v, std::memory_order_relaxed);
 }
 
-bool TCMalloc_Internal_GetReleaseDrainedSlabMetadata() {
-  return tcmalloc::tcmalloc_internal::release_drained_slab_metadata_enabled()
-      .load(std::memory_order_relaxed);
+bool TCMalloc_Internal_GetFixMaxCapacityBug() {
+  return tcmalloc::tcmalloc_internal::fix_max_capacity_bug_enabled().load(
+      std::memory_order_relaxed);
 }
 
-void TCMalloc_Internal_SetReleaseDrainedSlabMetadata(bool v) {
-  tcmalloc::tcmalloc_internal::release_drained_slab_metadata_enabled().store(
+void TCMalloc_Internal_SetFixMaxCapacityBug(bool v) {
+  tcmalloc::tcmalloc_internal::fix_max_capacity_bug_enabled().store(
       v, std::memory_order_relaxed);
 }
+
+float TCMalloc_Internal_GetCapacityMultiSpanLambda() {
+  tc_globals.InitIfNecessary();
+  return Parameters::capacity_multi_span_lambda();
+}
+
+void TCMalloc_Internal_SetCapacityMultiSpanLambda(float v) {
+  tc_globals.InitIfNecessary();
+  Parameters::capacity_multi_span_lambda_.store(v, std::memory_order_relaxed);
+}
+
+float TCMalloc_Internal_GetCapacitySingleSpanLambda() {
+  tc_globals.InitIfNecessary();
+  return Parameters::capacity_single_span_lambda();
+}
+
+void TCMalloc_Internal_SetCapacitySingleSpanLambda(float v) {
+  tc_globals.InitIfNecessary();
+  Parameters::capacity_single_span_lambda_.store(v, std::memory_order_relaxed);
+}
+
 }  // extern "C"
 
 GOOGLE_MALLOC_SECTION_END

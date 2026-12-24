@@ -26,6 +26,7 @@
 #include "absl/time/time.h"
 #include "tcmalloc/arena.h"
 #include "tcmalloc/central_freelist.h"
+#include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
 #include "tcmalloc/experiment.h"
@@ -90,6 +91,7 @@ void ExtractStats(TCMallocStats& r, uint64_t* absl_nullable class_count,
                   SmallSpanStats* absl_nullable small_spans,
                   LargeSpanStats* absl_nullable large_spans,
                   bool report_residence) {
+  tc_globals.InitIfNecessary();
   r.central_bytes = 0;
   r.transfer_bytes = 0;
   for (int size_class = 0; size_class < kNumClasses; ++size_class) {
@@ -106,7 +108,7 @@ void ExtractStats(TCMallocStats& r, uint64_t* absl_nullable class_count,
       // Sum the lengths of all per-class freelists, except the per-thread
       // freelists, which get counted when we call GetThreadStats(), below.
       class_count[size_class] = length + tc_length + sharded_tc_length;
-      if (UsePerCpuCache(tc_globals)) {
+      if (tc_globals.CpuCacheActive()) {
         class_count[size_class] +=
             tc_globals.cpu_cache().TotalObjectsOfClass(size_class);
       }
@@ -155,12 +157,13 @@ void ExtractStats(TCMallocStats& r, uint64_t* absl_nullable class_count,
         release_stats.process_background_actions;
     r.num_released_soft_limit_exceeded = release_stats.soft_limit_exceeded;
     r.num_released_hard_limit_exceeded = release_stats.hard_limit_exceeded;
+    r.limit_stats = tc_globals.page_allocator().GetLimitStats();
 
     r.per_cpu_bytes = 0;
     r.sharded_transfer_bytes = 0;
     r.percpu_metadata_bytes_res = 0;
     r.percpu_metadata_bytes = 0;
-    if (UsePerCpuCache(tc_globals)) {
+    if (tc_globals.CpuCacheActive()) {
       r.per_cpu_bytes = tc_globals.cpu_cache().TotalUsedBytes();
       r.sharded_transfer_bytes =
           tc_globals.sharded_transfer_cache().TotalBytes();
@@ -182,8 +185,8 @@ void ExtractStats(TCMallocStats& r, uint64_t* absl_nullable class_count,
   if (report_residence) {
     auto resident_bytes = tc_globals.pagemap_residence();
     r.pagemap_root_bytes_res = resident_bytes;
-    TC_ASSERT_GE(r.metadata_bytes, r.pagemap_bytes);
-    r.metadata_bytes = r.metadata_bytes - r.pagemap_bytes + resident_bytes;
+    TC_ASSERT_GE(r.metadata_bytes, r.pagemap_root_size);
+    r.metadata_bytes = r.metadata_bytes - r.pagemap_root_size + resident_bytes;
   } else {
     r.pagemap_root_bytes_res = 0;
   }
@@ -536,7 +539,7 @@ void DumpStats(Printer& out, int level) {
     tc_globals.sharded_transfer_cache().Print(
         tc_globals.per_size_class_counts(), out);
 
-    if (UsePerCpuCache(tc_globals)) {
+    if (tc_globals.CpuCacheActive()) {
       tc_globals.cpu_cache().Print(out);
     }
 
@@ -556,23 +559,18 @@ void DumpStats(Printer& out, int level) {
     out.printf("------------------------------------------------\n");
     out.printf("Configured limits and related statistics\n");
     out.printf("------------------------------------------------\n");
-    uint64_t soft_limit_bytes =
-        tc_globals.page_allocator().limit(PageAllocator::kSoft);
-    uint64_t hard_limit_bytes =
-        tc_globals.page_allocator().limit(PageAllocator::kHard);
-
-    out.printf("PARAMETER desired_usage_limit_bytes %u\n", soft_limit_bytes);
-    out.printf("PARAMETER hard_usage_limit_bytes %u\n", hard_limit_bytes);
+    out.printf("PARAMETER desired_usage_limit_bytes %u\n",
+               stats.limit_stats.soft_limit_bytes);
+    out.printf("PARAMETER hard_usage_limit_bytes %u\n",
+               stats.limit_stats.hard_limit_bytes);
     out.printf("Number of times soft limit was hit: %lld\n",
-               tc_globals.page_allocator().limit_hits(PageAllocator::kSoft));
+               stats.limit_stats.soft_limit_hits);
     out.printf("Number of times hard limit was hit: %lld\n",
-               tc_globals.page_allocator().limit_hits(PageAllocator::kHard));
+               stats.limit_stats.hard_limit_hits);
     out.printf("Number of times memory shrank below soft limit: %lld\n",
-               tc_globals.page_allocator().successful_shrinks_after_limit_hit(
-                   PageAllocator::kSoft));
+               stats.limit_stats.successful_shrinks_after_soft_limit_hit);
     out.printf("Number of times memory shrank below hard limit: %lld\n",
-               tc_globals.page_allocator().successful_shrinks_after_limit_hit(
-                   PageAllocator::kHard));
+               stats.limit_stats.successful_shrinks_after_hard_limit_hit);
 
     out.printf("Total number of pages released: %v (%7.1f MiB)\n",
                stats.num_released_total.in_pages(),
@@ -641,6 +639,12 @@ void DumpStats(Printer& out, int level) {
     out.printf("PARAMETER tcmalloc_release_max_filler_pages %d\n",
                Parameters::release_max_filler_pages() ? 1 : 0);
     out.printf(
+        "PARAMETER tcmalloc_min_free_bytes_to_break_dense_hugepage %llu\n",
+        Parameters::min_free_bytes_to_break_dense_hugepage());
+    out.printf(
+        "PARAMETER tcmalloc_min_free_bytes_to_break_sparse_hugepage %llu\n",
+        Parameters::min_free_bytes_to_break_sparse_hugepage());
+    out.printf(
         "PARAMETER tcmalloc_track_broken_hugepages %d\n",
         Parameters::track_broken_hugepages() == TrackBrokenHugepages::kEnabled
             ? 1
@@ -655,11 +659,29 @@ void DumpStats(Printer& out, int level) {
                        CollapseReleasedHugePages::kEnabled
                    ? 1
                    : 0);
+    out.printf(
+        "PARAMETER tcmalloc_prefer_backed_filler_pages %d\n",
+        Parameters::prefer_backed_filler_pages() == PreferBackedPages::kEnabled
+            ? 1
+            : 0);
+    out.printf("PARAMETER tcmalloc_filler_prefer_released_over_donated %d\n",
+               Parameters::filler_prefer_released_over_donated() ==
+                       PreferReleasedOverDonated::kEnabled
+                   ? 1
+                   : 0);
+    out.printf("PARAMETER tcmalloc_subrelease_order_by_allocation_time %d\n",
+               Parameters::subrelease_order_by_allocation_time() ==
+                       SubreleaseOrderByAllocationTime::kEnabled
+                   ? 1
+                   : 0);
+    out.printf("PARAMETER tcmalloc_round_enormous_allocs_to_hugepage %d\n",
+               Parameters::round_enormous_allocs_to_hugepage() ==
+                       RoundEnormousAllocsToHugepage::kEnabled
+                   ? 1
+                   : 0);
     out.printf("PARAMETER tcmalloc_madvise_sampled_allocations %d\n",
                Parameters::madvise_sampled_allocations() ==
                    MadviseSampledAllocations::kEnabled);
-    out.printf("PARAMETER tcmalloc_use_wider_slabs %d\n",
-               tc_globals.cpu_cache().UseWiderSlabs() ? 1 : 0);
     out.printf("PARAMETER heap_partitioning %d\n",
                tc_globals.multiple_non_numa_partitions() ? 1 : 0);
 
@@ -671,8 +693,6 @@ void DumpStats(Printer& out, int level) {
     out.printf("PARAMETER madvise %s\n", MadviseString());
     out.printf("PARAMETER tcmalloc_resize_size_class_max_capacity %d\n",
                Parameters::resize_size_class_max_capacity() ? 1 : 0);
-    out.printf(
-        "PARAMETER tcmalloc_dense_trackers_sorted_on_spans_allocated 1\n");
     out.printf("PARAMETER min_hot_access_hint %d\n",
                static_cast<int>(Parameters::min_hot_access_hint()));
     out.printf(
@@ -695,7 +715,7 @@ void DumpStats(Printer& out, int level) {
                absl::ToInt64Nanoseconds(
                    Parameters::background_process_sleep_interval()));
 
-    if (UsePerCpuCache(tc_globals)) {
+    if (tc_globals.CpuCacheActive()) {
       out.printf("PARAMETER tcmalloc_cpu_cache_touched %d\n",
                  tc_globals.cpu_cache().CountTouchedCpus());
       out.printf("PARAMETER max_tcmalloc_cpu_cache_touched %d\n",
@@ -706,19 +726,20 @@ void DumpStats(Printer& out, int level) {
                        EnableUnfilteredCollapse::kEnabled
                    ? 1
                    : 0);
-    out.printf("PARAMETER tcmalloc_release_stale_pages %d\n",
-               Parameters::release_stale_pages() == ReleaseStalePages::kEnabled
+    out.printf("PARAMETER tcmalloc_reobserve_hugepage_backed %d\n",
+               Parameters::reobserve_hugepage_backed() ==
+                       ReobserveHugepageBacked::kEnabled
                    ? 1
                    : 0);
 
-    out.printf("PARAMETER tcmalloc_release_drained_slab_metadata %d\n",
-               Parameters::release_drained_slab_metadata());
-    out.printf(
-        "PARAMETER tcmalloc_cfl_subbucket_prioritization %d\n",
-        Parameters::cfl_subbucket_prioritization() ==
-                central_freelist_internal::CflSubbucketPrioritization::kEnabled
-            ? 1
-            : 0);
+    out.printf("PARAMETER tcmalloc_fix_max_capacity_bug %d\n",
+               Parameters::fix_max_capacity_bug());
+    out.printf("PARAMETER tcmalloc_cfl_hugepage_occupancy_prioritization %d\n",
+               Parameters::cfl_hugepage_occupancy_prioritization() ==
+                       central_freelist_internal::
+                           CflHugepageOccupancyPrioritization::kEnabled
+                   ? 1
+                   : 0);
   }
 }
 
@@ -849,7 +870,7 @@ void DumpStatsInPbtxt(Printer& out, int level) {
     tc_globals.sharded_transfer_cache().PrintInPbtxt(
         tc_globals.per_size_class_counts(), region);
   }
-  if (UsePerCpuCache(tc_globals)) {
+  if (tc_globals.CpuCacheActive()) {
     tc_globals.cpu_cache().PrintInPbtxt(region);
   }
 
@@ -868,25 +889,15 @@ void DumpStatsInPbtxt(Printer& out, int level) {
   }
   // We do not collect tracking information in pbtxt.
 
-  size_t soft_limit_bytes =
-      tc_globals.page_allocator().limit(PageAllocator::kSoft);
-  size_t hard_limit_bytes =
-      tc_globals.page_allocator().limit(PageAllocator::kHard);
-
-  region.PrintI64("desired_usage_limit_bytes", soft_limit_bytes);
-  region.PrintI64("hard_usage_limit_bytes", hard_limit_bytes);
-  region.PrintI64("soft_limit_hits",
-                  tc_globals.page_allocator().limit_hits(PageAllocator::kSoft));
-  region.PrintI64("hard_limit_hits",
-                  tc_globals.page_allocator().limit_hits(PageAllocator::kHard));
-  region.PrintI64(
-      "successful_shrinks_after_soft_limit_hit",
-      tc_globals.page_allocator().successful_shrinks_after_limit_hit(
-          PageAllocator::kSoft));
-  region.PrintI64(
-      "successful_shrinks_after_hard_limit_hit",
-      tc_globals.page_allocator().successful_shrinks_after_limit_hit(
-          PageAllocator::kHard));
+  region.PrintI64("desired_usage_limit_bytes",
+                  stats.limit_stats.soft_limit_bytes);
+  region.PrintI64("hard_usage_limit_bytes", stats.limit_stats.hard_limit_bytes);
+  region.PrintI64("soft_limit_hits", stats.limit_stats.soft_limit_hits);
+  region.PrintI64("hard_limit_hits", stats.limit_stats.hard_limit_hits);
+  region.PrintI64("successful_shrinks_after_soft_limit_hit",
+                  stats.limit_stats.successful_shrinks_after_soft_limit_hit);
+  region.PrintI64("successful_shrinks_after_hard_limit_hit",
+                  stats.limit_stats.successful_shrinks_after_hard_limit_hit);
 
   region.PrintI64("num_released_total_pages",
                   stats.num_released_total.in_pages().raw_num());
@@ -942,6 +953,10 @@ void DumpStatsInPbtxt(Printer& out, int level) {
                        MadviseRegionsNoHugepage::kEnabled);
   region.PrintBool("tcmalloc_release_max_filler_pages",
                    Parameters::release_max_filler_pages());
+  region.PrintI64("tcmalloc_min_free_bytes_to_break_dense_hugepage",
+                  Parameters::min_free_bytes_to_break_dense_hugepage());
+  region.PrintI64("tcmalloc_min_free_bytes_to_break_sparse_hugepage",
+                  Parameters::min_free_bytes_to_break_sparse_hugepage());
   region.PrintBool(
       "tcmalloc_track_broken_hugepages",
       Parameters::track_broken_hugepages() == TrackBrokenHugepages::kEnabled);
@@ -951,15 +966,24 @@ void DumpStatsInPbtxt(Printer& out, int level) {
   region.PrintBool("tcmalloc_collapse_released_hugepages",
                    Parameters::collapse_released_hugepages() ==
                        CollapseReleasedHugePages::kEnabled);
+  region.PrintBool(
+      "tcmalloc_prefer_backed_filler_pages",
+      Parameters::prefer_backed_filler_pages() == PreferBackedPages::kEnabled);
+  region.PrintBool("tcmalloc_filler_prefer_released_over_donated",
+                   Parameters::filler_prefer_released_over_donated() ==
+                       PreferReleasedOverDonated::kEnabled);
+  region.PrintBool("tcmalloc_subrelease_order_by_allocation_time",
+                   Parameters::subrelease_order_by_allocation_time() ==
+                       SubreleaseOrderByAllocationTime::kEnabled);
+  region.PrintBool("tcmalloc_round_enormous_allocs_to_hugepage",
+                   Parameters::round_enormous_allocs_to_hugepage() ==
+                       RoundEnormousAllocsToHugepage::kEnabled);
   region.PrintI64("profile_sampling_interval",
                   Parameters::profile_sampling_interval());
   region.PrintRaw("percpu_vcpu_type",
                   PerCpuTypeString(subtle::percpu::GetRseqVcpuMode()));
-  region.PrintBool("tcmalloc_use_wider_slabs",
-                   tc_globals.cpu_cache().UseWiderSlabs());
   region.PrintI64("active_partitions", tc_globals.active_partitions());
   region.PrintRaw("heap_partitioning", HeapPartitioningModeString());
-  region.PrintBool("tcmalloc_dense_trackers_sorted_on_spans_allocated", true);
   region.PrintI64("min_hot_access_hint",
                   static_cast<int>(Parameters::min_hot_access_hint()));
   region.PrintBool(
@@ -992,23 +1016,23 @@ void DumpStatsInPbtxt(Printer& out, int level) {
                    Parameters::enable_unfiltered_collapse() ==
                        EnableUnfilteredCollapse::kEnabled);
 
-  region.PrintBool(
-      "tcmalloc_release_stale_pages",
-      Parameters::release_stale_pages() == ReleaseStalePages::kEnabled);
+  region.PrintBool("tcmalloc_reobserve_hugepage_backed",
+                   Parameters::reobserve_hugepage_backed() ==
+                       ReobserveHugepageBacked::kEnabled);
 
-  region.PrintBool("tcmalloc_release_drained_slab_metadata",
-                   Parameters::release_drained_slab_metadata());
-
-  region.PrintBool(
-      "tcmalloc_cfl_subbucket_prioritization",
-      Parameters::cfl_subbucket_prioritization() ==
-          central_freelist_internal::CflSubbucketPrioritization::kEnabled);
+  region.PrintBool("tcmalloc_fix_max_capacity_bug",
+                   Parameters::fix_max_capacity_bug());
+  region.PrintBool("tcmalloc_cfl_hugepage_occupancy_prioritization",
+                   Parameters::cfl_hugepage_occupancy_prioritization() ==
+                       central_freelist_internal::
+                           CflHugepageOccupancyPrioritization::kEnabled);
 }
 
 bool GetNumericProperty(const char* name_data, size_t name_size,
                         size_t* absl_nonnull value) {
   TC_ASSERT(name_data != nullptr || name_size == 0);
   TC_ASSERT_NE(value, nullptr);
+  tc_globals.InitIfNecessary();
   const absl::string_view name(name_data, name_size);
 
   // LINT.IfChange

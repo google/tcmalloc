@@ -23,6 +23,7 @@
 #include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/hash/hash.h"
+#include "absl/random/random.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -30,6 +31,7 @@
 #include "absl/types/span.h"
 #include "tcmalloc/internal/compressibility.h"
 #include "tcmalloc/internal/pageflags.h"
+#include "tcmalloc/internal_malloc_extension.h"
 #include "tcmalloc/malloc_extension.h"
 
 #if defined(__linux__)
@@ -104,6 +106,58 @@ static const char* GetSoName(const dl_phdr_info* const info) {
 }
 #endif  // defined(__linux__)
 
+// Returns the reservoir capacity (in spans) for a merged callstack group with
+// allocation size `size`, capped by both
+// `CompressionAnalyzer::kMaxCompressibilityBytesPerGroup` and
+// `CompressionAnalyzer::kMaxCompressibilitySamplesPerGroup`.
+size_t MaxCompressibilitySamplesForGroup(size_t size) {
+  const size_t sample_bytes = std::clamp(
+      size, size_t{1}, CompressionAnalyzer::kDefaultMaxLocalCopySize);
+  return std::clamp(
+      CompressionAnalyzer::kMaxCompressibilityBytesPerGroup / sample_bytes,
+      size_t{1}, CompressionAnalyzer::kMaxCompressibilitySamplesPerGroup);
+}
+
+// Online reservoir sampler (Algorithm R) retaining a uniform random subset of
+// at most `max_samples` items from a stream.
+template <typename T>
+class Reservoir {
+ public:
+  void Add(const T& item, size_t max_samples, absl::BitGen& rng) {
+    ++seen_;
+    if (items_.size() < max_samples) {
+      items_.push_back(item);
+      return;
+    }
+    const size_t idx = absl::Uniform<size_t>(rng, 0, seen_);
+    if (idx < max_samples) {
+      items_[idx] = item;
+    }
+  }
+
+  size_t size() const { return items_.size(); }
+  const T& operator[](size_t index) const { return items_[index]; }
+
+ private:
+  size_t seen_ = 0;
+  std::vector<T> items_;
+};
+
+// A sampled resident span retained during the first pass of profile merging for
+// deferred compressibility analysis in the second pass.
+struct CompressibilityCandidate {
+  // Start address of the sampled span in the target process.
+  const void* span_start_address = nullptr;
+  // Meaningful byte size of a single sampled object in the span
+  // (`allocated_size` when size-returning, otherwise `requested_size`).
+  size_t size = 0;
+  // Sample weight (`Profile::Sample::count`), i.e. the estimated number of live
+  // objects represented by this sample.
+  int64_t count = 0;
+  // Residency bitmap and byte counts for `[span_start_address, +size)`.
+  Residency::Info residency_info;
+};
+
 struct SampleMergedData {
   int64_t count = 0;
   int64_t sum = 0;
@@ -113,8 +167,31 @@ struct SampleMergedData {
   std::optional<size_t> locked_size;
   std::optional<size_t> incompressible_size;
   std::optional<uint64_t> stale_scan_period;
+  size_t remote_numa_size = 0;
   size_t compressed_size = 0;
   size_t zero_size = 0;
+
+  // Total unbacked bytes (`size - (resident + swapped)`) across all
+  // samples in this group, pre-multiplied by each sample's `count`.
+  size_t unbacked_size = 0;
+  // Total backed bytes (`resident + swapped`) across the subset of candidate
+  // spans in this group that were analyzed by `CompressionAnalyzer`,
+  // pre-multiplied by each candidate's `count`. Although `CompressionAnalyzer`
+  // only reads resident pages (never swapped pages), this field and the
+  // exported `analyzed_compressibility_space` metric include each analyzed
+  // span's full backed bytes because `analyzed_backed_compressed` and
+  // `analyzed_backed_zero` are scaled to backed bytes.
+  size_t analyzed_backed = 0;
+  // Estimated compressed bytes across the analyzed candidates in this group,
+  // pre-multiplied by each candidate's `count`.
+  size_t analyzed_backed_compressed = 0;
+  // Estimated zero bytes within backed (resident + swapped) pages across the
+  // analyzed candidates in this group, pre-multiplied by each candidate's
+  // `count`.
+  size_t analyzed_backed_zero = 0;
+  // Reservoir of resident candidate spans sampled from this group for
+  // second-pass compressibility analysis.
+  Reservoir<CompressibilityCandidate> candidates;
 };
 
 // The equality and hash methods of Profile::Sample only use a subset of its
@@ -152,6 +229,9 @@ struct SampleMergeResult {
   // Collection being enabled does not imply this: analysis is skipped for any
   // sample lacking residency information, a span address, or a requested size.
   bool measured_compressibility = false;
+  // Whether Residency::GetRemoteNumaBytes produced a result for at least one
+  // sample.
+  bool measured_numa = false;
 };
 
 SampleMergeResult MergeProfileSamplesAndMaybeGetResidencyInfo(
@@ -163,6 +243,8 @@ SampleMergeResult MergeProfileSamplesAndMaybeGetResidencyInfo(
   if (collecting_compressibility) {
     compression_analyzer.emplace();
   }
+  absl::BitGen rng;
+  const int local_numa_node = GetCurrentNumaNode();
 
   profile.Iterate([&](const tcmalloc::Profile::Sample& entry) {
     SampleMergedData& data = map[entry];
@@ -191,6 +273,17 @@ SampleMergeResult MergeProfileSamplesAndMaybeGetResidencyInfo(
         } else {
           data.resident_size.value() += resident_size;
           data.swapped_size.value() += swapped_size;
+        }
+        if (residency_info->bytes_resident > 0 &&
+            entry.span_start_address != nullptr) {
+          std::optional<size_t> remote_bytes = residency->GetRemoteNumaBytes(
+              entry.span_start_address, size, local_numa_node);
+          if (remote_bytes.has_value()) {
+            result.measured_numa = true;
+            data.remote_numa_size +=
+                entry.count *
+                std::min(*remote_bytes, residency_info->bytes_resident);
+          }
         }
       }
     }
@@ -227,16 +320,95 @@ SampleMergeResult MergeProfileSamplesAndMaybeGetResidencyInfo(
 
     if (compression_analyzer.has_value() && residency_info.has_value() &&
         entry.span_start_address != nullptr && entry.requested_size > 0) {
-      absl::Span<const char> sample_mem(
-          reinterpret_cast<const char*>(entry.span_start_address), size);
-      absl::StatusOr<CompressionAnalyzer::Results> res =
-          compression_analyzer->Analyze(sample_mem, *residency_info);
-      if (res.ok()) {
+      const size_t backed =
+          residency_info->bytes_resident + residency_info->bytes_swapped;
+      TC_ASSERT_LE(backed, size);
+      data.unbacked_size += entry.count * (size - backed);
+      if (residency_info->bytes_resident > 0) {
+        data.candidates.Add(
+            CompressibilityCandidate{
+                .span_start_address = entry.span_start_address,
+                .size = size,
+                .count = entry.count,
+                .residency_info = *residency_info,
+            },
+            MaxCompressibilitySamplesForGroup(size), rng);
+      } else {
         result.measured_compressibility = true;
-        data.zero_size += entry.count * res->zero_bytes;
       }
     }
   });
+
+  if (compression_analyzer.has_value()) {
+    size_t bytes_analyzed = 0;
+    for (size_t round = 0;
+         round < CompressionAnalyzer::kMaxCompressibilitySamplesPerGroup;
+         ++round) {
+      bool any_in_round = false;
+      for (auto& [entry, data] : map) {
+        if (round >= data.candidates.size()) {
+          continue;
+        }
+        any_in_round = true;
+        if (bytes_analyzed >=
+            CompressionAnalyzer::kMaxCompressibilityBytesPerProfile) {
+          break;
+        }
+        const CompressibilityCandidate& cand = data.candidates[round];
+        absl::Span<const char> sample_mem(
+            reinterpret_cast<const char*>(cand.span_start_address), cand.size);
+        absl::StatusOr<CompressionAnalyzer::Results> res =
+            compression_analyzer->Analyze(sample_mem, cand.residency_info);
+        bytes_analyzed +=
+            std::min(cand.residency_info.bytes_resident,
+                     CompressionAnalyzer::kDefaultMaxLocalCopySize);
+        if (res.ok()) {
+          result.measured_compressibility = true;
+          const size_t cand_backed = cand.residency_info.bytes_resident +
+                                     cand.residency_info.bytes_swapped;
+          TC_ASSERT_LE(cand_backed, cand.size);
+          const size_t cand_unbacked = cand.size - cand_backed;
+          const size_t cand_backed_zero = res->zero_bytes > cand_unbacked
+                                              ? res->zero_bytes - cand_unbacked
+                                              : 0;
+          data.analyzed_backed += cand.count * cand_backed;
+          data.analyzed_backed_compressed +=
+              cand.count * std::min(cand_backed, res->compressed_size);
+          data.analyzed_backed_zero += cand.count * cand_backed_zero;
+        }
+      }
+      if (!any_in_round ||
+          bytes_analyzed >=
+              CompressionAnalyzer::kMaxCompressibilityBytesPerProfile) {
+        break;
+      }
+    }
+
+    if (result.measured_compressibility) {
+      for (auto& [entry, data] : map) {
+        const size_t backed =
+            data.resident_size.value_or(0) + data.swapped_size.value_or(0);
+        TC_ASSERT_LE(data.analyzed_backed, backed);
+        if (data.analyzed_backed == backed) {
+          data.compressed_size = data.analyzed_backed_compressed;
+          data.zero_size = data.unbacked_size + data.analyzed_backed_zero;
+        } else if (data.analyzed_backed > 0) {
+          const double scale =
+              static_cast<double>(backed) / data.analyzed_backed;
+          data.compressed_size = std::min(
+              backed, static_cast<size_t>(
+                          data.analyzed_backed_compressed * scale + 0.5));
+          data.zero_size =
+              data.unbacked_size +
+              std::min(backed, static_cast<size_t>(
+                                   data.analyzed_backed_zero * scale + 0.5));
+        } else {
+          data.compressed_size = backed;
+          data.zero_size = data.unbacked_size;
+        }
+      }
+    }
+  }
   return result;
 }
 
@@ -263,7 +435,13 @@ std::string GetBuildId(const dl_phdr_info* const info) {
     const char* note =
         reinterpret_cast<char*>(info->dlpi_addr + pt_note->p_vaddr);
     const char* const last = note + pt_note->p_filesz;
-    const ElfW(Word) align = pt_note->p_align;
+    const ElfW(Word) align =
+        pt_note->p_align <= 1 ? alignof(ElfW(Nhdr)) : pt_note->p_align;
+    if (align < alignof(ElfW(Nhdr)) || (align & (align - 1)) != 0 ||
+        reinterpret_cast<uintptr_t>(note) % alignof(ElfW(Nhdr)) != 0) {
+      // Corrupt PT_NOTE alignment.
+      continue;
+    }
     while (note < last) {
       const ElfW(Nhdr)* const nhdr = reinterpret_cast<const ElfW(Nhdr)*>(note);
       if (note + sizeof(*nhdr) > last) {
@@ -876,6 +1054,9 @@ absl::StatusOr<std::unique_ptr<perftools::profiles::Profile>> MakeProfileProto(
     const ::tcmalloc::Profile& profile, PageFlagsBase* pageflags,
     Residency* residency) {
   if (profile.Type() == ProfileType::kDoNotUse) {
+    if (MallocExtension::GetProfileSamplingInterval() == 0) {
+      return absl::NotFoundError("Profile sampling is disabled");
+    }
 #if defined(ABSL_HAVE_ADDRESS_SANITIZER) || \
     defined(ABSL_HAVE_LEAK_SANITIZER) ||    \
     defined(ABSL_HAVE_MEMORY_SANITIZER) || defined(ABSL_HAVE_THREAD_SANITIZER)
@@ -883,7 +1064,7 @@ absl::StatusOr<std::unique_ptr<perftools::profiles::Profile>> MakeProfileProto(
         "Program was built with sanitizers enabled, which do not support heap "
         "profiling");
 #else
-    return absl::InvalidArgumentError(
+    return absl::NotFoundError(
         "Empty heap profile: TCMalloc appears disabled or unavailable (e.g. a "
         "custom allocator may be linked)");
 #endif
@@ -901,20 +1082,48 @@ absl::StatusOr<std::unique_ptr<perftools::profiles::Profile>> MakeProfileProto(
     return std::move(builder).Finalize();
   }
 
+  // Units.
   const int bytes_id = builder.InternString("bytes");
   const int count_id = builder.InternString("count");
-  const int objects_id = builder.InternString("objects");
-  const int stale_scan_period_id = builder.InternString("stale_scan_period");
   const int seconds_id = builder.InternString("seconds");
+
+  // Sample types: base allocation metrics.
+  // Number of allocated objects (unit: "count").
+  const int objects_id = builder.InternString("objects");
+  // Total allocated virtual memory size (unit: "bytes").
   const int space_id = builder.InternString("space");
+
+  // Sample types: page residency and kernel pageflags (`kHeap` profiles).
+  // Bytes resident in physical RAM (unit: "bytes").
   const int resident_space_id = builder.InternString("resident_space");
+  // Bytes swapped out (unit: "bytes").
   const int swapped_space_id = builder.InternString("swapped_space");
+  // Bytes on pages not accessed within `stale_scan_period` (unit: "bytes").
   const int stale_space_id = builder.InternString("stale_space");
+  // Bytes on `mlock`ed pages (unit: "bytes").
   const int locked_space_id = builder.InternString("locked_space");
+  // Bytes on pages marked incompressible by kernel pageflags (unit: "bytes").
   const int incompressible_space_id =
       builder.InternString("incompressible_space");
+  // Bytes resident on NUMA nodes other than the profiler collection thread's
+  // home NUMA node (unit: "bytes").
+  const int remote_numa_space_id = builder.InternString("remote_numa_space");
+
+  // Sample types: content compressibility analysis (`kHeap` profiles).
+  // Estimated ZSTD-compressed size of backed (`resident_space + swapped_space`)
+  // memory, extrapolated to the group's full backed bytes (unit: "bytes").
   const int space_compressed_id = builder.InternString("space_compressed");
+  // Estimated zero bytes across `space`: all unbacked bytes plus the
+  // extrapolated zero bytes within backed pages (unit: "bytes").
   const int zero_space_id = builder.InternString("zero_space");
+  // Backed (`resident_space + swapped_space`) bytes in this group whose spans
+  // were analyzed by `CompressionAnalyzer`, counted against backed space
+  // (unit: "bytes").
+  const int analyzed_compressibility_space_id =
+      builder.InternString("analyzed_compressibility_space");
+
+  // Sample labels.
+  const int stale_scan_period_id = builder.InternString("stale_scan_period");
 
   perftools::profiles::Profile& converted = builder.profile();
 
@@ -967,19 +1176,27 @@ absl::StatusOr<std::unique_ptr<perftools::profiles::Profile>> MakeProfileProto(
 
   bool collecting_compressibility = false;
 
-  // Only advertise space_compressed/zero_space when at least one sample was
-  // actually analyzed.  Emitting the columns with a zero in every sample is
-  // indistinguishable downstream from a genuinely incompressible heap, so a
-  // profile that never ran the analyzer would otherwise be reported as 100%
-  // compressible rather than as having no data.
-  const auto [samples, exporting_compressibility] =
+  // Only advertise space_compressed/zero_space and remote_numa_space when at
+  // least one sample was actually measured.  Emitting the columns with a zero
+  // in every sample is indistinguishable downstream from a genuinely
+  // incompressible or 100% NUMA-local heap.
+  const auto [samples, exporting_compressibility, exporting_numa] =
       MergeProfileSamplesAndMaybeGetResidencyInfo(profile, pageflags, residency,
                                                   collecting_compressibility);
+  if (exporting_residency && exporting_numa) {
+    perftools::profiles::ValueType* sample_type = converted.add_sample_type();
+    sample_type->set_type(remote_numa_space_id);
+    sample_type->set_unit(bytes_id);
+  }
   if (exporting_compressibility) {
     perftools::profiles::ValueType* sample_type = nullptr;
 
     sample_type = converted.add_sample_type();
     sample_type->set_type(zero_space_id);
+    sample_type->set_unit(bytes_id);
+
+    sample_type = converted.add_sample_type();
+    sample_type->set_type(analyzed_compressibility_space_id);
     sample_type->set_unit(bytes_id);
   }
 
@@ -1013,9 +1230,13 @@ absl::StatusOr<std::unique_ptr<perftools::profiles::Profile>> MakeProfileProto(
       sample.add_value(data.stale_size.value_or(0));
       sample.add_value(data.locked_size.value_or(0));
       sample.add_value(data.incompressible_size.value_or(0));
+      if (exporting_numa) {
+        sample.add_value(data.remote_numa_size);
+      }
     }
     if (exporting_compressibility) {
       sample.add_value(data.zero_size);
+      sample.add_value(data.analyzed_backed);
     }
 
     // add fields that are common to all memory profiles

@@ -82,8 +82,16 @@ int main() {
     absl::PrintF("sampled_0_tag:%s\n", sampled_0_tag);
     absl::PrintF("sampled_1_tag:%s\n", sampled_1_tag);
 
-    free(sampled_0);
-    free(sampled_1);
+    // realloc() keeps the security partition of the old pointer.
+    void* realloc_0 = realloc(sampled_0, 64);
+    void* realloc_1 = realloc(sampled_1, 64);
+    absl::PrintF("realloc_sampled_0_tag:%s\n",
+                 MemoryTagToLabel(GetMemoryTag(realloc_0)));
+    absl::PrintF("realloc_sampled_1_tag:%s\n",
+                 MemoryTagToLabel(GetMemoryTag(realloc_1)));
+
+    free(realloc_0);
+    free(realloc_1);
   }
 
   return 0;

@@ -15,11 +15,6 @@
 #ifndef TCMALLOC_MOCK_CPU_CACHE_H_
 #define TCMALLOC_MOCK_CPU_CACHE_H_
 
-#if defined(__linux__)
-#include <linux/param.h>
-#else
-#include <sys/param.h>
-#endif
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -38,16 +33,20 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/numeric/bits.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/cpu_cache.h"
 #include "tcmalloc/internal/allocation_guard.h"
+#include "tcmalloc/internal/clock.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/numa.h"
+#include "tcmalloc/internal/page_size.h"
 #include "tcmalloc/internal/percpu_tcmalloc.h"
 #include "tcmalloc/internal/sysinfo.h"
 #include "tcmalloc/mock_central_freelist.h"
 #include "tcmalloc/mock_transfer_cache.h"
+#include "tcmalloc/pages.h"
 #include "tcmalloc/parameters.h"
 #include "tcmalloc/sizemap.h"
 #include "tcmalloc/transfer_cache.h"
@@ -169,9 +168,8 @@ class CpuCachePeer {
     return bytes;
   }
 
-  // Releases the slab metadata of every drained CPU, as TryDrainingCaches does
-  // when release_drained_slab_metadata() is set, without requiring two idle
-  // drain intervals first.
+  // Releases the slab metadata of every drained CPU, as TryDrainingCaches does,
+  // without requiring two idle drain intervals first.
   template <typename CpuCache>
   static void ReleaseDrainedSlabMetadata(CpuCache& cpu_cache)
       ABSL_NO_THREAD_SAFETY_ANALYSIS {
@@ -201,6 +199,20 @@ class CpuCachePeer {
       cpu_cache.resize_[cpu].lock.unlock();
     }
   }
+
+  template <typename CpuCache>
+  static void ResizeCpuSizeClassesPI(
+      CpuCache& cpu_cache, int cpu,
+      std::array<float, kNumClasses>& max_uncapped_desire) {
+    cpu_cache.ResizeCpuSizeClassesPI(cpu, max_uncapped_desire);
+  }
+
+  template <typename CpuCache>
+  [[nodiscard]] static size_t UpdateCapacityPI(CpuCache& cpu_cache, int cpu,
+                                               size_t size_class,
+                                               bool overflow) {
+    return cpu_cache.UpdateCapacityPI(cpu, size_class, overflow);
+  }
 };
 
 enum class DynamicSlab { kGrow, kShrink, kNoop };
@@ -222,12 +234,15 @@ class TestStaticForwarder : private Parameters {
     const size_t align = static_cast<size_t>(alignment);
     TC_ASSERT(absl::has_single_bit(align));
 
+    // mmap only aligns to the kernel's page size, which can be smaller than
+    // EXEC_PAGESIZE (64 KiB on aarch64, which commonly runs 4 KiB pages).
+    const size_t page_size = GetPageSize();
     size_t alloc_size = size;
-    if (align > EXEC_PAGESIZE) {
+    if (align > page_size) {
       // Allocate enough memory that we know for sure
       // we will be able to satisfy the request.
       // We will free the part we don't use, below.
-      alloc_size += align - EXEC_PAGESIZE;
+      alloc_size += align - page_size;
     }
     void* ptr = mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -361,6 +376,15 @@ class TestStaticForwarder : private Parameters {
     }
   }
 
+  Length class_to_pages(int size_class) const {
+    if (size_map_.has_value()) {
+      return size_map_->class_to_pages(size_class);
+    } else {
+      // Fallback: Anything that is large enough.
+      return BytesToLengthCeil(class_to_size(size_class));
+    }
+  }
+
   size_t num_objects_to_move(int size_class) const {
     if (size_map_.has_value()) {
       if (!IsColdSizeClass(size_class) &&
@@ -376,8 +400,6 @@ class TestStaticForwarder : private Parameters {
   const NumaTopology<kNumaPartitions, kNumBaseClasses>& numa_topology() const {
     return numa_topology_;
   }
-
-  bool UseWiderSlabs() const { return true; }
 
   using ShardedManager =
       ShardedTransferCacheManagerBase<FakeShardedTransferCacheForwarder,
@@ -415,8 +437,20 @@ class TestStaticForwarder : private Parameters {
     return false;
   }
 
-  bool release_drained_slab_metadata() const {
-    return release_drained_slab_metadata_;
+  bool fix_max_capacity_bug() const { return fix_max_capacity_bug_; }
+
+  [[nodiscard]] CapacityControlMode capacity_pi() const { return capacity_pi_; }
+  [[nodiscard]] float capacity_multi_span_lambda() const {
+    return capacity_multi_span_lambda_;
+  }
+  [[nodiscard]] float capacity_single_span_lambda() const {
+    return capacity_single_span_lambda_;
+  }
+
+  [[nodiscard]] Clock clock() const { return clock_; }
+
+  [[nodiscard]] absl::Duration background_process_sleep_interval() const {
+    return background_process_sleep_interval_;
   }
 
   size_t arena_reported_nonresident_bytes_ = 0;
@@ -427,8 +461,13 @@ class TestStaticForwarder : private Parameters {
   double dynamic_slab_shrink_threshold_ = -1;
   DynamicSlab dynamic_slab_ = DynamicSlab::kNoop;
   std::optional<SizeMap> size_map_;
-  bool release_drained_slab_metadata_ = false;
   size_t active_partitions_ = 1u;
+  bool fix_max_capacity_bug_ = true;
+  CapacityControlMode capacity_pi_ = CapacityControlMode::kClassic;
+  float capacity_multi_span_lambda_ = 0.17f;
+  float capacity_single_span_lambda_ = 1.0f;
+  Clock clock_{};
+  absl::Duration background_process_sleep_interval_ = absl::Seconds(1);
 
  private:
   NumaTopology<kNumaPartitions, kNumBaseClasses> numa_topology_;

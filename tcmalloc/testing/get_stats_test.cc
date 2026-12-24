@@ -24,13 +24,17 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/base/config.h"
-#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "tcmalloc/central_freelist_options.h"
+#include "tcmalloc/experiment.h"
+#include "tcmalloc/experiment_config.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/malloc_extension.h"
 #include "tcmalloc/parameters.h"
@@ -40,8 +44,10 @@
 namespace tcmalloc {
 namespace {
 
+using tcmalloc_internal::EnableUnfilteredCollapse;
 using tcmalloc_internal::MadviseSampledAllocations;
 using tcmalloc_internal::Parameters;
+using tcmalloc_internal::ReobserveHugepageBacked;
 using ::testing::AnyOf;
 using ::testing::ContainsRegex;
 using ::testing::HasSubstr;
@@ -88,11 +94,21 @@ TEST_F(GetStatsTest, Pbtxt) {
   EXPECT_THAT(buf, HasSubstr("memory_release_failures: 0"));
 
   if (MallocExtension::PerCpuCachesActive()) {
-    EXPECT_THAT(buf, ContainsRegex(R"(per_cpu_cache_freelist: [1-9][0-9]*)"));
+    if (Parameters::capacity_pi() ==
+        tcmalloc_internal::CapacityControlMode::kPI) {
+      // Normally 0, but we could have out-of-schedule growth if we are unlucky
+      // with the timing.
+      EXPECT_THAT(buf, ContainsRegex(R"(per_cpu_cache_freelist: [0-9]+)"));
+    } else {
+      EXPECT_THAT(buf, ContainsRegex(R"(per_cpu_cache_freelist: [1-9][0-9]*)"));
+    }
+  } else {
+    EXPECT_THAT(buf, HasSubstr("per_cpu_cache_freelist: 0"));
+  }
+  if (MallocExtension::PerCpuCachesActive()) {
     EXPECT_THAT(buf, ContainsRegex(R"(percpu_slab_size: [1-9][0-9]*)"));
     EXPECT_THAT(buf, ContainsRegex(R"(percpu_slab_residence: [1-9][0-9]*)"));
   } else {
-    EXPECT_THAT(buf, HasSubstr("per_cpu_cache_freelist: 0"));
     EXPECT_THAT(buf, HasSubstr("percpu_slab_size: 0"));
     EXPECT_THAT(buf, HasSubstr("percpu_slab_residence: 0"));
   }
@@ -125,9 +141,6 @@ TEST_F(GetStatsTest, Pbtxt) {
                    Parameters::filler_skip_subrelease_cold_long_interval()))));
 
   EXPECT_THAT(buf, HasSubstr("tcmalloc_release_partial_alloc_pages: true"));
-  EXPECT_THAT(
-      buf,
-      HasSubstr("tcmalloc_dense_trackers_sorted_on_spans_allocated: true"));
 
 #ifdef NDEBUG
   EXPECT_THAT(buf, HasSubstr("usermode_hugepage_collapse: true"));
@@ -140,7 +153,12 @@ TEST_F(GetStatsTest, Pbtxt) {
 
   EXPECT_THAT(buf, HasSubstr("tcmalloc_release_pages_from_huge_region: true"));
   EXPECT_THAT(buf, HasSubstr("tcmalloc_huge_region_adaptive_release: true"));
-  EXPECT_THAT(buf, HasSubstr("subrelease_unbacked_hugepages: true"));
+  if (IsExperimentActive(
+          Experiment::TCMALLOC_SONIC_SUBRELEASE_UNBACKED_PAGES_HOLDBACK)) {
+    EXPECT_THAT(buf, HasSubstr("subrelease_unbacked_hugepages: false"));
+  } else {
+    EXPECT_THAT(buf, HasSubstr("subrelease_unbacked_hugepages: true"));
+  }
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
                        "min_hot_access_hint: ",
                        static_cast<int>(Parameters::min_hot_access_hint()))));
@@ -168,30 +186,43 @@ TEST_F(GetStatsTest, Pbtxt) {
                           tcmalloc_internal::PreserveDonatedOnCollapse::kEnabled
                       ? "true"
                       : "false")));
+  EXPECT_THAT(
+      buf, HasSubstr(absl::StrCat("tcmalloc_prefer_backed_filler_pages: ",
+                                  Parameters::prefer_backed_filler_pages())));
+  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
+                       "tcmalloc_filler_prefer_released_over_donated: ",
+                       Parameters::filler_prefer_released_over_donated())));
+  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
+                       "tcmalloc_round_enormous_allocs_to_hugepage: ",
+                       Parameters::round_enormous_allocs_to_hugepage())));
+  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
+                       "tcmalloc_min_free_bytes_to_break_dense_hugepage: ",
+                       Parameters::min_free_bytes_to_break_dense_hugepage())));
+  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
+                       "tcmalloc_min_free_bytes_to_break_sparse_hugepage: ",
+                       Parameters::min_free_bytes_to_break_sparse_hugepage())));
 
-  EXPECT_THAT(buf, HasSubstr("tcmalloc_enable_unfiltered_collapse: false"));
+  EXPECT_THAT(buf,
+              HasSubstr(absl::StrCat("tcmalloc_enable_unfiltered_collapse: ",
+                                     Parameters::enable_unfiltered_collapse() ==
+                                             EnableUnfilteredCollapse::kEnabled
+                                         ? "true"
+                                         : "false")));
   if (MallocExtension::PerCpuCachesActive()) {
     EXPECT_THAT(buf, ContainsRegex("cpu_caches_touched: [0-9]+"));
     EXPECT_THAT(buf, ContainsRegex("max_cpu_cache_touched: [0-9]+"));
   }
 
-  EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                       "tcmalloc_release_stale_pages: ",
-                       Parameters::release_stale_pages() ==
-                               tcmalloc_internal::ReleaseStalePages::kEnabled
-                           ? "true"
-                           : "false")));
+  EXPECT_THAT(buf, HasSubstr("tcmalloc_reobserve_hugepage_backed: false"));
 
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                       "tcmalloc_release_drained_slab_metadata: ",
-                       Parameters::release_drained_slab_metadata() ? "true"
-                                                                   : "false")));
-
+                       "tcmalloc_fix_max_capacity_bug: ",
+                       Parameters::fix_max_capacity_bug() ? "true" : "false")));
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                       "tcmalloc_cfl_subbucket_prioritization: ",
-                       Parameters::cfl_subbucket_prioritization() ==
+                       "tcmalloc_cfl_hugepage_occupancy_prioritization: ",
+                       Parameters::cfl_hugepage_occupancy_prioritization() ==
                                tcmalloc_internal::central_freelist_internal::
-                                   CflSubbucketPrioritization::kEnabled
+                                   CflHugepageOccupancyPrioritization::kEnabled
                            ? "true"
                            : "false")));
 
@@ -215,9 +246,7 @@ TEST_F(GetStatsTest, ArenaTypeStats) {
 TEST_F(GetStatsTest, Parameters) {
   const bool old_hpaa_subrelease = Parameters::hpaa_subrelease();
   Parameters::set_hpaa_subrelease(false);
-  const bool old_guarded_sampling_interval =
-      Parameters::guarded_sampling_interval();
-  Parameters::set_guarded_sampling_interval(-1);
+  ScopedGuardedSamplingInterval guarded_sampling_interval(-1);
   const bool old_per_cpu_caches = Parameters::per_cpu_caches();
 #ifdef TCMALLOC_DEPRECATED_PERTHREAD
   Parameters::set_per_cpu_caches(false);
@@ -228,12 +257,8 @@ TEST_F(GetStatsTest, Parameters) {
   const int64_t old_max_total_thread_cache_bytes =
       Parameters::max_total_thread_cache_bytes();
   Parameters::set_max_total_thread_cache_bytes(-1);
-  const absl::Duration old_skip_subrelease_short =
-      Parameters::filler_skip_subrelease_short_interval();
-  Parameters::set_filler_skip_subrelease_short_interval(absl::Seconds(2));
-  const absl::Duration old_skip_subrelease_long =
-      Parameters::filler_skip_subrelease_long_interval();
-  Parameters::set_filler_skip_subrelease_long_interval(absl::Seconds(3));
+  ScopedSkipSubreleaseShortInterval skip_subrelease_short(absl::Seconds(2));
+  ScopedSkipSubreleaseLongInterval skip_subrelease_long(absl::Seconds(3));
   const absl::Duration old_skip_subrelease_cold_short =
       Parameters::filler_skip_subrelease_cold_short_interval();
   Parameters::set_filler_skip_subrelease_cold_short_interval(absl::Seconds(4));
@@ -252,30 +277,47 @@ TEST_F(GetStatsTest, Parameters) {
       Parameters::collapse_released_hugepages() ==
       tcmalloc_internal::CollapseReleasedHugePages::kEnabled;
   Parameters::set_collapse_released_hugepages(false);
+  const bool old_prefer_backed_filler_pages =
+      Parameters::prefer_backed_filler_pages() ==
+      tcmalloc_internal::PreferBackedPages::kEnabled;
+  Parameters::set_prefer_backed_filler_pages(false);
+  ScopedFillerPreferReleasedOverDonated filler_prefer_released_over_donated(
+      false);
+  const bool old_subrelease_order_by_allocation_time =
+      Parameters::subrelease_order_by_allocation_time() ==
+      tcmalloc_internal::SubreleaseOrderByAllocationTime::kEnabled;
+  Parameters::set_subrelease_order_by_allocation_time(false);
+  ScopedRoundEnormousAllocsToHugepage round_enormous_allocs_to_hugepage(false);
+  ScopedEnableUnfilteredCollapse enable_unfiltered_collapse(false);
+  const size_t old_min_free_bytes_to_break_dense_hugepage =
+      Parameters::min_free_bytes_to_break_dense_hugepage();
+  Parameters::set_min_free_bytes_to_break_dense_hugepage(0);
+  const size_t old_min_free_bytes_to_break_sparse_hugepage =
+      Parameters::min_free_bytes_to_break_sparse_hugepage();
+  Parameters::set_min_free_bytes_to_break_sparse_hugepage(0);
+  ScopedReobserveHugepageBacked reobserve_hugepage_backed(false);
+  const hot_cold_t old_min_hot_access_hint = Parameters::min_hot_access_hint();
   ScopedMadviseSampledAllocations s(MadviseSampledAllocations::kDisabled);
   ASSERT_NE(&TCMalloc_Internal_GetBackSmallAllocations, nullptr);
   const bool old_back_small_allocations =
       TCMalloc_Internal_GetBackSmallAllocations();
   TCMalloc_Internal_SetBackSmallAllocations(false);
 
-  auto using_hpaa = [](absl::string_view sv) {
-    return absl::StrContains(sv, "HugePageAwareAllocator");
-  };
-
   std::string buf = MallocExtension::GetStats();
   std::string pbtxt = GetStatsInPbTxt();
 
   if (!tcmalloc_internal::kSanitizerPresent) {
-    if (using_hpaa(buf)) {
-      EXPECT_THAT(buf, HasSubstr(R"(PARAMETER hpaa_subrelease 1)"));
-    }
+    EXPECT_THAT(buf, HasSubstr(R"(PARAMETER hpaa_subrelease 0)"));
     EXPECT_THAT(buf,
                 HasSubstr(R"(PARAMETER tcmalloc_guarded_sample_parameter -1)"));
 #ifdef TCMALLOC_DEPRECATED_PERTHREAD
     EXPECT_THAT(buf, HasSubstr(R"(PARAMETER tcmalloc_per_cpu_caches 0)"));
 #endif  // TCMALLOC_DEPRECATED_PERTHREAD
-    EXPECT_THAT(buf,
-                HasSubstr(R"(PARAMETER tcmalloc_max_per_cpu_cache_size 0)"));
+    if (Parameters::capacity_pi() ==
+        tcmalloc_internal::CapacityControlMode::kClassic) {
+      EXPECT_THAT(buf,
+                  HasSubstr(R"(PARAMETER tcmalloc_max_per_cpu_cache_size 0)"));
+    }
     EXPECT_THAT(
         buf,
         HasSubstr(R"(PARAMETER tcmalloc_max_total_thread_cache_bytes -1)"));
@@ -296,10 +338,6 @@ TEST_F(GetStatsTest, Parameters) {
 
     EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_release_partial_alloc_pages 1)"));
-    EXPECT_THAT(
-        buf,
-        HasSubstr(
-            R"(PARAMETER tcmalloc_dense_trackers_sorted_on_spans_allocated 1)"));
 
 #ifdef NDEBUG
     EXPECT_THAT(
@@ -322,10 +360,18 @@ TEST_F(GetStatsTest, Parameters) {
         HasSubstr(R"(PARAMETER tcmalloc_release_pages_from_huge_region 1)"));
     EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_huge_region_adaptive_release 1)"));
-    EXPECT_THAT(
-        buf,
-        HasSubstr(R"(PARAMETER tcmalloc_subrelease_unbacked_hugepages 1)"));
-    EXPECT_THAT(pbtxt, HasSubstr(R"(subrelease_unbacked_hugepages: true)"));
+    if (IsExperimentActive(
+            Experiment::TCMALLOC_SONIC_SUBRELEASE_UNBACKED_PAGES_HOLDBACK)) {
+      EXPECT_THAT(
+          buf,
+          HasSubstr(R"(PARAMETER tcmalloc_subrelease_unbacked_hugepages 0)"));
+      EXPECT_THAT(pbtxt, HasSubstr(R"(subrelease_unbacked_hugepages: false)"));
+    } else {
+      EXPECT_THAT(
+          buf,
+          HasSubstr(R"(PARAMETER tcmalloc_subrelease_unbacked_hugepages 1)"));
+      EXPECT_THAT(pbtxt, HasSubstr(R"(subrelease_unbacked_hugepages: true)"));
+    }
     EXPECT_THAT(
         buf, HasSubstr(absl::StrCat(
                  "PARAMETER madvise_cold_regions_nohugepage ",
@@ -343,11 +389,30 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_collapse_released_hugepages 0)"));
     EXPECT_THAT(
+        buf, HasSubstr(R"(PARAMETER tcmalloc_prefer_backed_filler_pages 0)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_filler_prefer_released_over_donated 0)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_subrelease_order_by_allocation_time 0)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(R"(PARAMETER tcmalloc_round_enormous_allocs_to_hugepage 0)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_min_free_bytes_to_break_dense_hugepage 0)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_min_free_bytes_to_break_sparse_hugepage 0)"));
+    EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_madvise_sampled_allocations 0)"));
-    if (using_hpaa(buf)) {
-      EXPECT_THAT(buf, HasSubstr(R"(using_hpaa_subrelease: false)"));
-    }
 
+    EXPECT_THAT(pbtxt, HasSubstr(R"(using_hpaa_subrelease: false)"));
     EXPECT_THAT(pbtxt, HasSubstr(R"(guarded_sample_parameter: -1)"));
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_madvise_sampled_allocations: false)"));
@@ -361,10 +426,32 @@ TEST_F(GetStatsTest, Parameters) {
                 HasSubstr(R"(tcmalloc_preserve_donated_on_collapse: false)"));
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_collapse_released_hugepages: false)"));
+    EXPECT_THAT(pbtxt,
+                HasSubstr(R"(tcmalloc_prefer_backed_filler_pages: false)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_filler_prefer_released_over_donated: false)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_subrelease_order_by_allocation_time: false)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_round_enormous_allocs_to_hugepage: false)"));
+    EXPECT_THAT(pbtxt,
+                HasSubstr(R"(tcmalloc_enable_unfiltered_collapse: false)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_min_free_bytes_to_break_dense_hugepage: 0)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_min_free_bytes_to_break_sparse_hugepage: 0)"));
 #ifdef TCMALLOC_DEPRECATED_PERTHREAD
     EXPECT_THAT(pbtxt, HasSubstr(R"(tcmalloc_per_cpu_caches: false)"));
 #endif  // TCMALLOC_DEPRECATED_PERTHREAD
-    EXPECT_THAT(pbtxt, HasSubstr(R"(tcmalloc_max_per_cpu_cache_size: 0)"));
+    if (Parameters::capacity_pi() ==
+        tcmalloc_internal::CapacityControlMode::kClassic) {
+      EXPECT_THAT(pbtxt, HasSubstr(R"(tcmalloc_max_per_cpu_cache_size: 0)"));
+    }
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_max_total_thread_cache_bytes: -1)"));
     EXPECT_THAT(
@@ -386,24 +473,20 @@ TEST_F(GetStatsTest, Parameters) {
                     "min_hot_access_hint: ",
                     static_cast<int>(Parameters::min_hot_access_hint()))));
 
-    EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                         "PARAMETER tcmalloc_release_stale_pages ",
-                         Parameters::release_stale_pages() ==
-                                 tcmalloc_internal::ReleaseStalePages::kEnabled
-                             ? 1
-                             : 0)));
+    EXPECT_THAT(buf,
+                HasSubstr(R"(PARAMETER tcmalloc_reobserve_hugepage_backed 0)"));
 
     EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                         "PARAMETER tcmalloc_release_drained_slab_metadata ",
-                         Parameters::release_drained_slab_metadata() ? 1 : 0)));
-
-    EXPECT_THAT(buf, HasSubstr(absl::StrCat(
-                         "PARAMETER tcmalloc_cfl_subbucket_prioritization ",
-                         Parameters::cfl_subbucket_prioritization() ==
-                                 tcmalloc_internal::central_freelist_internal::
-                                     CflSubbucketPrioritization::kEnabled
-                             ? 1
-                             : 0)));
+                         "PARAMETER tcmalloc_fix_max_capacity_bug ",
+                         Parameters::fix_max_capacity_bug() ? 1 : 0)));
+    EXPECT_THAT(buf,
+                HasSubstr(absl::StrCat(
+                    "PARAMETER tcmalloc_cfl_hugepage_occupancy_prioritization ",
+                    Parameters::cfl_hugepage_occupancy_prioritization() ==
+                            tcmalloc_internal::central_freelist_internal::
+                                CflHugepageOccupancyPrioritization::kEnabled
+                        ? 1
+                        : 0)));
   }
 
   Parameters::set_hpaa_subrelease(true);
@@ -423,6 +506,15 @@ TEST_F(GetStatsTest, Parameters) {
   Parameters::set_track_broken_hugepages(true);
   Parameters::set_preserve_donated_on_collapse(true);
   Parameters::set_collapse_released_hugepages(true);
+  Parameters::set_prefer_backed_filler_pages(true);
+  Parameters::set_filler_prefer_released_over_donated(true);
+  Parameters::set_subrelease_order_by_allocation_time(true);
+  Parameters::set_round_enormous_allocs_to_hugepage(true);
+  Parameters::set_enable_unfiltered_collapse(
+      EnableUnfilteredCollapse::kEnabled);
+  Parameters::set_min_free_bytes_to_break_dense_hugepage(131072);
+  Parameters::set_min_free_bytes_to_break_sparse_hugepage(65536);
+  Parameters::set_reobserve_hugepage_backed(ReobserveHugepageBacked::kEnabled);
   Parameters::set_min_hot_access_hint(hot_cold_t{3});
   Parameters::set_madvise_sampled_allocations(
       MadviseSampledAllocations::kEnabled);
@@ -433,9 +525,8 @@ TEST_F(GetStatsTest, Parameters) {
   pbtxt = GetStatsInPbTxt();
 
   if (!tcmalloc_internal::kSanitizerPresent) {
-    if (using_hpaa(buf)) {
-      EXPECT_THAT(buf, HasSubstr(R"(PARAMETER hpaa_subrelease 1)"));
-    }
+    // Sampled and cold allocators always report 1; check that none report 0.
+    EXPECT_THAT(buf, Not(HasSubstr(R"(PARAMETER hpaa_subrelease 0)")));
     EXPECT_THAT(buf,
                 HasSubstr(R"(PARAMETER tcmalloc_guarded_sample_parameter 50)"));
     EXPECT_THAT(
@@ -443,8 +534,12 @@ TEST_F(GetStatsTest, Parameters) {
         HasSubstr(
             R"(PARAMETER desired_usage_limit_bytes 18446744073709551615)"));
     EXPECT_THAT(buf, HasSubstr(R"(PARAMETER tcmalloc_per_cpu_caches 1)"));
-    EXPECT_THAT(
-        buf, HasSubstr(R"(PARAMETER tcmalloc_max_per_cpu_cache_size 3145728)"));
+    if (Parameters::capacity_pi() ==
+        tcmalloc_internal::CapacityControlMode::kClassic) {
+      EXPECT_THAT(
+          buf,
+          HasSubstr(R"(PARAMETER tcmalloc_max_per_cpu_cache_size 3145728)"));
+    }
     EXPECT_THAT(
         buf, HasSubstr(
                  R"(PARAMETER tcmalloc_max_total_thread_cache_bytes 4194304)"));
@@ -471,19 +566,45 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_collapse_released_hugepages 1)"));
     EXPECT_THAT(
+        buf, HasSubstr(R"(PARAMETER tcmalloc_prefer_backed_filler_pages 1)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_filler_prefer_released_over_donated 1)"));
+    EXPECT_THAT(buf,
+                HasSubstr(R"(PARAMETER tcmalloc_reobserve_hugepage_backed 1)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_subrelease_order_by_allocation_time 1)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(R"(PARAMETER tcmalloc_round_enormous_allocs_to_hugepage 1)"));
+    EXPECT_THAT(
+        buf, HasSubstr(R"(PARAMETER tcmalloc_enable_unfiltered_collapse 1)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_min_free_bytes_to_break_dense_hugepage 131072)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_min_free_bytes_to_break_sparse_hugepage 65536)"));
+    EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_madvise_sampled_allocations 1)"));
     EXPECT_THAT(buf,
                 HasSubstr(R"(PARAMETER tcmalloc_back_small_allocations 1)"));
 
-    if (using_hpaa(buf)) {
-      EXPECT_THAT(pbtxt, HasSubstr(R"(using_hpaa_subrelease: true)"));
-    }
+    EXPECT_THAT(pbtxt, Not(HasSubstr(R"(using_hpaa_subrelease: false)")));
     EXPECT_THAT(pbtxt, HasSubstr(R"(guarded_sample_parameter: 50)"));
     EXPECT_THAT(pbtxt, HasSubstr(R"(desired_usage_limit_bytes: -1)"));
     EXPECT_THAT(pbtxt, HasSubstr(R"(hard_usage_limit_bytes: -1)"));
     EXPECT_THAT(pbtxt, HasSubstr(R"(tcmalloc_per_cpu_caches: true)"));
-    EXPECT_THAT(pbtxt,
-                HasSubstr(R"(tcmalloc_max_per_cpu_cache_size: 3145728)"));
+    if (Parameters::capacity_pi() ==
+        tcmalloc_internal::CapacityControlMode::kClassic) {
+      EXPECT_THAT(pbtxt,
+                  HasSubstr(R"(tcmalloc_max_per_cpu_cache_size: 3145728)"));
+    }
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_max_total_thread_cache_bytes: 4194304)"));
     EXPECT_THAT(
@@ -507,6 +628,29 @@ TEST_F(GetStatsTest, Parameters) {
                 HasSubstr(R"(tcmalloc_preserve_donated_on_collapse: true)"));
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_collapse_released_hugepages: true)"));
+    EXPECT_THAT(pbtxt,
+                HasSubstr(R"(tcmalloc_prefer_backed_filler_pages: true)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_filler_prefer_released_over_donated: true)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_subrelease_order_by_allocation_time: true)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_round_enormous_allocs_to_hugepage: true)"));
+    EXPECT_THAT(pbtxt,
+                HasSubstr(R"(tcmalloc_enable_unfiltered_collapse: true)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(
+            R"(tcmalloc_min_free_bytes_to_break_dense_hugepage: 131072)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(
+            R"(tcmalloc_min_free_bytes_to_break_sparse_hugepage: 65536)"));
+    EXPECT_THAT(pbtxt,
+                HasSubstr(R"(tcmalloc_reobserve_hugepage_backed: true)"));
     EXPECT_THAT(pbtxt, HasSubstr(R"(min_hot_access_hint: 3)"));
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_madvise_sampled_allocations: true)"));
@@ -514,15 +658,10 @@ TEST_F(GetStatsTest, Parameters) {
   }
 
   Parameters::set_hpaa_subrelease(old_hpaa_subrelease);
-  Parameters::set_guarded_sampling_interval(old_guarded_sampling_interval);
   Parameters::set_per_cpu_caches(old_per_cpu_caches);
   Parameters::set_max_per_cpu_cache_size(old_max_per_cpu_cache_size);
   Parameters::set_max_total_thread_cache_bytes(
       old_max_total_thread_cache_bytes);
-  Parameters::set_filler_skip_subrelease_short_interval(
-      old_skip_subrelease_short);
-  Parameters::set_filler_skip_subrelease_long_interval(
-      old_skip_subrelease_long);
   Parameters::set_filler_skip_subrelease_cold_short_interval(
       old_skip_subrelease_cold_short);
   Parameters::set_filler_skip_subrelease_cold_long_interval(
@@ -531,6 +670,14 @@ TEST_F(GetStatsTest, Parameters) {
   Parameters::set_preserve_donated_on_collapse(
       old_preserve_donated_on_collapse);
   Parameters::set_collapse_released_hugepages(old_collapse_released_hugepages);
+  Parameters::set_prefer_backed_filler_pages(old_prefer_backed_filler_pages);
+  Parameters::set_subrelease_order_by_allocation_time(
+      old_subrelease_order_by_allocation_time);
+  Parameters::set_min_free_bytes_to_break_dense_hugepage(
+      old_min_free_bytes_to_break_dense_hugepage);
+  Parameters::set_min_free_bytes_to_break_sparse_hugepage(
+      old_min_free_bytes_to_break_sparse_hugepage);
+  Parameters::set_min_hot_access_hint(old_min_hot_access_hint);
   TCMalloc_Internal_SetBackSmallAllocations(old_back_small_allocations);
 }
 
@@ -600,7 +747,6 @@ TEST_F(GetStatsTest, RequiredBufferSizes) {
     GTEST_SKIP() << "Not linked against malloc";
   }
 
-  std::string stats;
   const int kLargeBufferSize = 3 << 20;
   const int kSmallBufferSize = 16 << 10;
   std::string buf;
@@ -623,6 +769,69 @@ TEST_F(GetStatsTest, RequiredBufferSizes) {
 
   // The required bytes should be similar.
   EXPECT_LE(std::abs(actual_large - actual_small), 8192);
+}
+
+TEST_F(GetStatsTest, Latency) {
+  const absl::Time start_stats = absl::Now();
+  const std::string stats = MallocExtension::GetStats();
+  const absl::Duration stats_elapsed = absl::Now() - start_stats;
+
+  const absl::Time start_pbtxt = absl::Now();
+  const std::string pbtxt = GetStatsInPbTxt();
+  const absl::Duration pbtxt_elapsed = absl::Now() - start_pbtxt;
+
+  if (!tcmalloc_internal::kSanitizerPresent) {
+    EXPECT_FALSE(stats.empty());
+    EXPECT_FALSE(pbtxt.empty());
+  }
+  EXPECT_LT(stats_elapsed, absl::Seconds(1));
+  EXPECT_LT(pbtxt_elapsed, absl::Seconds(1));
+}
+
+TEST_F(GetStatsTest, HugeRegionTimeseries) {
+  if (tcmalloc_internal::kSanitizerPresent) {
+    return;
+  }
+
+  const std::string initial = MallocExtension::GetStats();
+  if (!absl::StrContains(initial, "HugePageAwareAllocator")) {
+    return;
+  }
+
+  // Allocate enough >1-hugepage buffers (each ~2.1 MiB, donating ~1.9 MiB of
+  // slack) to cross HugePageAwareAllocator's 64 MiB donated-slack threshold so
+  // at least one HugeRegion is contributed and used.
+  constexpr size_t kAllocSize = 2100 * 1024;
+  constexpr int kNumAllocs = 40;
+  std::vector<void*> ptrs;
+  ptrs.reserve(kNumAllocs);
+  for (int i = 0; i < kNumAllocs; ++i) {
+    void* p = ::operator new(kAllocSize);
+    ASSERT_NE(p, nullptr);
+    ptrs.push_back(p);
+  }
+  for (int i = 0; i < kNumAllocs / 2; ++i) {
+    sized_delete(ptrs[i], kAllocSize);
+    ptrs[i] = nullptr;
+  }
+
+  const std::string text = MallocExtension::GetStats();
+  EXPECT_THAT(text, HasSubstr("HugeRegionSet: recent usage range:"));
+  EXPECT_THAT(text, HasSubstr("HugeRegionSet: recent free backed range:"));
+  EXPECT_THAT(text, HasSubstr("HugeRegionSet: Usage timeseries "));
+
+  const std::string pbtxt = GetStatsInPbTxt();
+  EXPECT_THAT(pbtxt, HasSubstr("huge_region_usage_stats {"));
+  EXPECT_THAT(pbtxt, HasSubstr("huge_region_free_backed_stats {"));
+  EXPECT_THAT(pbtxt, HasSubstr("huge_region_usage_history {"));
+  EXPECT_THAT(pbtxt, HasSubstr("huge_region_free_backed_history {"));
+  EXPECT_THAT(pbtxt, HasSubstr("huge_region_activity_history {"));
+
+  for (void* p : ptrs) {
+    if (p != nullptr) {
+      sized_delete(p, kAllocSize);
+    }
+  }
 }
 
 }  // namespace

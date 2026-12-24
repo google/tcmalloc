@@ -40,6 +40,7 @@
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/clock.h"
 #include "tcmalloc/internal/config.h"
+#include "tcmalloc/internal/fake_residency.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/memory_tag.h"
 #include "tcmalloc/internal/pageflags.h"
@@ -64,19 +65,6 @@ class BackedPageFlags final : public PageFlagsBase {
   }
   std::optional<bool> IsHugepageBacked(const void* addr) override {
     return true;
-  }
-};
-
-class EmptyResidency final : public Residency {
- public:
-  std::optional<Info> Get(const void* addr, size_t size) override {
-    return std::nullopt;
-  }
-  SinglePageBitmaps GetUnbackedAndSwappedBitmaps(const void* addr) override {
-    return {};
-  }
-  size_t GetHardwarePagesInHugePage() const override {
-    return kHugePageSize / kPageSize;
   }
 };
 
@@ -122,7 +110,7 @@ class FillerHeap {
                                               BenchClock::now());
       {
         PageHeapSpinLockHolder l;
-        (void)pt->Get(Length(1), kInfo);
+        (void)pt->Get(Length(1), kInfo, PreferBackedPages::kDisabled);
       }
       filler_.Contribute(pt.get(), /*donated=*/false, kInfo);
       trackers_.push_back(std::move(pt));
@@ -164,12 +152,13 @@ class FillerHeap {
     }
   }
 
-  void Treat() ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  void Treat(ReobserveHugepageBacked reobserve) ABSL_NO_THREAD_SAFETY_ANALYSIS {
     pageheap_lock.lock();
-    filler_.TreatHugepageTrackers(
-        EnableCollapse::kDisabled, EnableUnfilteredCollapse::kDisabled,
-        ReleaseStalePages::kDisabled, PreserveDonatedOnCollapse::kDisabled,
-        CollapseReleasedHugePages::kDisabled, &pageflags_, &residency_);
+    filler_.TreatHugepageTrackers(EnableCollapse::kDisabled,
+                                  EnableUnfilteredCollapse::kDisabled,
+                                  PreserveDonatedOnCollapse::kDisabled,
+                                  CollapseReleasedHugePages::kDisabled,
+                                  reobserve, &pageflags_, &residency_);
     pageheap_lock.unlock();
   }
 
@@ -181,7 +170,7 @@ class FillerHeap {
   NoopModify collapse_;
   NoopTag set_anon_vma_name_;
   BackedPageFlags pageflags_;
-  EmptyResidency residency_;
+  NoopResidency residency_;
   HugePageFiller<PageTracker> filler_;
   std::vector<std::unique_ptr<PageTracker>> trackers_;
 };
@@ -192,7 +181,7 @@ void BM_TreatAllFresh(benchmark::State& state) {
   FillerHeap heap(state.range(0));
   heap.RecordBacked([](size_t) { return absl::Seconds(1); });
   for (auto _ : state) {
-    heap.Treat();
+    heap.Treat(ReobserveHugepageBacked::kEnabled);
   }
   state.SetItemsProcessed(state.iterations() * heap.size());
 }
@@ -209,11 +198,24 @@ void BM_TreatAllCandidates(benchmark::State& state) {
     state.PauseTiming();
     heap.ClearRecords();
     state.ResumeTiming();
-    heap.Treat();
+    heap.Treat(ReobserveHugepageBacked::kEnabled);
   }
   state.SetItemsProcessed(state.iterations() * heap.size());
 }
 BENCHMARK(BM_TreatAllCandidates)->Range(1 << 10, 1 << 16);
+
+// Every tracker is stale with re-observation disabled: the pass walks the
+// lists and selects nothing.
+void BM_TreatAllStaleSkipped(benchmark::State& state) {
+  FillerHeap heap(state.range(0));
+  heap.RecordBacked(
+      [](size_t i) { return kRecordInterval + absl::Seconds(i + 1); });
+  for (auto _ : state) {
+    heap.Treat(ReobserveHugepageBacked::kDisabled);
+  }
+  state.SetItemsProcessed(state.iterations() * heap.size());
+}
+BENCHMARK(BM_TreatAllStaleSkipped)->Range(1 << 10, 1 << 16);
 
 }  // namespace
 }  // namespace tcmalloc_internal

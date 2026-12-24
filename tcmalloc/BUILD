@@ -334,10 +334,12 @@ create_tcmalloc_libraries(
         "//tcmalloc/internal:memory_stats",
         "//tcmalloc/internal:memory_tag",
         "//tcmalloc/internal:metadata_allocator",
+        "//tcmalloc/internal:min_max_tracker",
         "//tcmalloc/internal:mincore",
         "//tcmalloc/internal:numa",
         "//tcmalloc/internal:optimization",
         "//tcmalloc/internal:packed_ptr",
+        "//tcmalloc/internal:page_allocation_status",
         "//tcmalloc/internal:page_allocator_hooks",
         "//tcmalloc/internal:page_size",
         "//tcmalloc/internal:pageflags",
@@ -355,6 +357,7 @@ create_tcmalloc_libraries(
         "//tcmalloc/internal:sysinfo",
         "//tcmalloc/internal:system_allocator",
         "//tcmalloc/internal:timeseries_tracker",
+        "//tcmalloc/internal:top_k_buffer",
         "//tcmalloc/internal:util",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
@@ -362,6 +365,7 @@ create_tcmalloc_libraries(
         "@com_google_absl//absl/base:dynamic_annotations",
         "@com_google_absl//absl/base:malloc_internal",
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:fixed_array",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/debugging:stacktrace",
@@ -412,15 +416,6 @@ cc_library(
     visibility = [
         "//tcmalloc/testing:__pkg__",
     ],
-    deps = ["@com_google_absl//absl/base:core_headers"],
-    alwayslink = 1,
-)
-
-cc_library(
-    name = "want_disable_cfl_subbucket_prioritization",
-    srcs = ["want_disable_cfl_subbucket_prioritization.cc"],
-    copts = ["-g0"] + TCMALLOC_DEFAULT_COPTS,
-    visibility = ["//visibility:public"],
     deps = ["@com_google_absl//absl/base:core_headers"],
     alwayslink = 1,
 )
@@ -646,6 +641,33 @@ cc_library(
     alwayslink = 1,
 )
 
+cc_library(
+    name = "tcmalloc_no_write_prefetch",
+    srcs = [
+        "libc_override.h",
+        "tcmalloc.cc",
+        "tcmalloc.h",
+    ],
+    copts = [
+        "-DTCMALLOC_INTERNAL_8K_PAGES",
+        "-DTCMALLOC_INTERNAL_WRITE_PREFETCH=0",
+    ] + TCMALLOC_DEFAULT_COPTS,
+    linkstatic = 1,
+    visibility = [":tcmalloc_tests"],
+    deps = tcmalloc_deps + [
+        ":alloc_at_least",
+        ":common_no_write_prefetch",
+        ":malloc_hook",
+        "//tcmalloc/internal:allocation_guard",
+        "//tcmalloc/internal:is_aligned_to",
+        "//tcmalloc/internal:overflow",
+        "//tcmalloc/internal:page_size",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+    ],
+    alwayslink = 1,
+)
+
 # Export some header files to //tcmalloc/testing/...
 package_group(
     name = "tcmalloc_tests",
@@ -753,15 +775,18 @@ cc_library(
         ":mock_central_freelist",
         ":mock_transfer_cache",
         "//tcmalloc/internal:allocation_guard",
+        "//tcmalloc/internal:clock",
         "//tcmalloc/internal:config",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:numa",
+        "//tcmalloc/internal:page_size",
         "//tcmalloc/internal:percpu_tcmalloc",
         "//tcmalloc/internal:sysinfo",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/numeric:bits",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -799,6 +824,7 @@ cc_test(
         ":common_8k_pages",
         ":mock_huge_page_static_forwarder",
         "//tcmalloc/internal:clock",
+        "//tcmalloc/internal:fake_residency",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:memory_tag",
         "//tcmalloc/internal:pageflags",
@@ -883,6 +909,7 @@ cc_test(
         "//tcmalloc/internal:allocation_guard",
         "//tcmalloc/internal:clock",
         "//tcmalloc/internal:config",
+        "//tcmalloc/internal:fake_residency",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:memory_tag",
         "//tcmalloc/internal:pageflags",
@@ -915,6 +942,7 @@ cc_test(
         "//tcmalloc/internal:memory_tag",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_fuzztest//fuzztest",
         "@com_google_fuzztest//fuzztest:fuzztest_gtest_main",
@@ -1123,9 +1151,7 @@ cc_test(
         "//tcmalloc/internal:config",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:memory_tag",
-        "//tcmalloc/internal:pageflags",
         "//tcmalloc/internal:range_tracker",
-        "//tcmalloc/internal:residency",
         "//tcmalloc/internal:system_allocator",
         "//tcmalloc/testing:testutil",
         "@com_google_absl//absl/algorithm:container",
@@ -1152,6 +1178,7 @@ create_tcmalloc_benchmark(
         ":common_8k_pages",
         "//tcmalloc/internal:clock",
         "//tcmalloc/internal:config",
+        "//tcmalloc/internal:fake_residency",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:memory_tag",
         "//tcmalloc/internal:pageflags",
@@ -1175,6 +1202,8 @@ cc_test(
         ":common_8k_pages",
         "//tcmalloc/internal:clock",
         "//tcmalloc/internal:config",
+        "//tcmalloc/internal:fake_clock",
+        "//tcmalloc/internal:fake_residency",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:memory_tag",
         "//tcmalloc/internal:pageflags",
@@ -1256,8 +1285,10 @@ cc_test(
         ":mock_huge_page_static_forwarder",
         ":page_allocator_test_util",
         "//tcmalloc/internal:config",
+        "//tcmalloc/internal:fake_residency",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:memory_tag",
+        "//tcmalloc/internal:page_allocation_status",
         "//tcmalloc/internal:page_size",
         "//tcmalloc/internal:pageflags",
         "//tcmalloc/internal:system_allocator",
@@ -1286,6 +1317,7 @@ cc_test(
     copts = TCMALLOC_DEFAULT_COPTS,
     deps = [
         ":common_8k_pages",
+        "//tcmalloc/internal:clock",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:memory_tag",
         "//tcmalloc/internal:system_allocator",
@@ -1560,6 +1592,27 @@ cc_test(
 )
 
 cc_test(
+    name = "global_stats_test",
+    srcs = ["global_stats_test.cc"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    linkstatic = 1,
+    malloc = "//tcmalloc:tcmalloc_deprecated_perthread",
+    tags = [
+        "noasan",
+        "nomsan",
+        "notsan",
+        "noubsan",
+    ],
+    deps = [
+        ":malloc_extension",
+        "//tcmalloc/internal:parameter_accessors",
+        "//tcmalloc/internal:percpu",
+        "//tcmalloc/testing:testutil",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "huge_address_map_test",
     srcs = ["huge_address_map_test.cc"],
     copts = TCMALLOC_DEFAULT_COPTS,
@@ -1684,7 +1737,9 @@ create_percpu_tcmalloc_testsuite(
         ":mock_cpu_cache",
         ":mock_transfer_cache",
         "//tcmalloc/internal:affinity",
+        "//tcmalloc/internal:bytes",
         "//tcmalloc/internal:config",
+        "//tcmalloc/internal:fake_clock",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:optimization",
         "//tcmalloc/internal:percpu",
@@ -1698,6 +1753,7 @@ create_percpu_tcmalloc_testsuite(
         "@com_google_absl//absl/base:dynamic_annotations",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/random",
         "@com_google_absl//absl/random:bit_gen_ref",
         "@com_google_absl//absl/strings",
@@ -1725,6 +1781,7 @@ cc_test(
         ":mock_cpu_cache",
         ":mock_transfer_cache",
         "//tcmalloc/internal:config",
+        "//tcmalloc/internal:fake_clock",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:percpu",
         "//tcmalloc/internal:percpu_tcmalloc",
@@ -1734,6 +1791,7 @@ cc_test(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/numeric:bits",
         "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_fuzztest//fuzztest",
         "@com_google_fuzztest//fuzztest:fuzztest_gtest_main",
@@ -1906,18 +1964,48 @@ create_tcmalloc_testsuite(
 )
 
 cc_library(
-    name = "malloc_hook",
+    name = "malloc_hook_internal",
     srcs = ["malloc_hook.cc"],
     hdrs = ["malloc_hook.h"],
     textual_hdrs = ["malloc_hook_invoke.h"],
-    visibility = [
-        ":__subpackages__",
-        "@do_not_use_for_gloop_visibility_only//gloop/base:__pkg__",
-    ],
     deps = [
         "//tcmalloc/internal:config",
         "//tcmalloc/internal:hook_list",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_library(
+    name = "malloc_hook_sanitizer",
+    srcs = ["malloc_hook_sanitizer.cc"],
+    linkstatic = 1,
+    deps = [
+        ":malloc_hook_internal",
+        "//tcmalloc/internal:config",
+        "//tcmalloc/internal:hook_list",
+        "@com_google_absl//absl/base:config",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+    ],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "malloc_hook",
+    hdrs = ["malloc_hook.h"],
+    textual_hdrs = ["malloc_hook_invoke.h"],
+    visibility = [
+        "//visibility:public",
+    ],
+    deps = [
+        ":malloc_hook_internal",
+        ":malloc_hook_sanitizer",
+        "//tcmalloc/internal:config",
+        "//tcmalloc/internal:hook_list",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
@@ -1944,6 +2032,7 @@ cc_binary(
         ":common_8k_pages",
         ":mock_central_freelist",
         ":mock_transfer_cache",
+        "//tcmalloc/internal:clock",
         "//tcmalloc/internal:numa",
         "//tcmalloc/internal:percpu_tcmalloc",
         "@com_google_absl//absl/strings:string_view",

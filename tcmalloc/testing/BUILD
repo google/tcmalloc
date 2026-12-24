@@ -136,6 +136,7 @@ cc_test(
     ],
     visibility = ["//visibility:private"],
     deps = [
+        ":testutil",
         "//tcmalloc:common_8k_pages",
         "//tcmalloc:tcmalloc_internal_methods_only",  # buildcleaner: keep
         "//tcmalloc/internal:config",
@@ -313,6 +314,37 @@ cc_library(
         "//tcmalloc/internal:environment",
         "//tcmalloc/internal:percpu",
         "@com_google_googletest//:gtest_for_library",
+    ],
+    alwayslink = 1,
+)
+
+# Links a gtest TEST(Benchmarks, RunAll) into gunit_main-based *_test targets
+# (which use testing/base/public/benchmark.h) so their embedded BENCHMARKs run
+# in dry mode (10 iterations) during unit testing and do not bitrot.
+cc_library(
+    name = "run_benchmarks",
+    testonly = 1,
+    srcs = ["run_benchmarks.cc"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    visibility = ["//tcmalloc:tcmalloc_tests"],
+    deps = [
+        "@com_github_google_benchmark//:benchmark",
+        "@com_google_googletest//:gtest_for_library",
+    ],
+    alwayslink = 1,
+)
+
+# Provides main() for standalone *_benchmark targets (which use
+# third_party/benchmark without gunit_main), defaulting --benchmark_min_time=10x
+# when running under blaze/bazel test or ctest (TEST_TMPDIR is set).
+cc_library(
+    name = "benchmark_main",
+    testonly = 1,
+    srcs = ["benchmark_main.cc"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    visibility = ["//tcmalloc:tcmalloc_tests"],
+    deps = [
+        "@com_github_google_benchmark//:benchmark",
     ],
     alwayslink = 1,
 )
@@ -513,6 +545,7 @@ create_tcmalloc_testsuite(
     deps = [
         ":rseq_util",
         "//tcmalloc:malloc_extension",
+        "//tcmalloc/internal:environment",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
@@ -525,8 +558,11 @@ create_tcmalloc_testsuite(
     copts = TCMALLOC_DEFAULT_COPTS,
     linkstatic = 1,
     deps = [
+        ":rseq_util",
         "//tcmalloc:malloc_extension",
         "//tcmalloc/internal:config",
+        "//tcmalloc/internal:environment",
+        "//tcmalloc/internal:parameter_accessors",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_googletest//:gtest_main",
     ],
@@ -538,8 +574,11 @@ create_tcmalloc_testsuite(
     copts = TCMALLOC_DEFAULT_COPTS + ["-DFIRST_ALLOCATION_LARGE"],
     linkstatic = 1,
     deps = [
+        ":rseq_util",
         "//tcmalloc:malloc_extension",
         "//tcmalloc/internal:config",
+        "//tcmalloc/internal:environment",
+        "//tcmalloc/internal:parameter_accessors",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_googletest//:gtest_main",
     ],
@@ -553,6 +592,7 @@ create_tcmalloc_testsuite(
     deps = [
         ":rseq_util",
         "//tcmalloc:malloc_extension",
+        "//tcmalloc/internal:environment",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
@@ -633,6 +673,8 @@ create_tcmalloc_testsuite(
     timeout = "long",
     srcs = ["memory_errors_test.cc"],
     copts = TCMALLOC_DEFAULT_COPTS,
+    # Some experiments change size classes, which interferes with death tests.
+    env = {"BORG_EXPERIMENTS": ""},
     shard_count = 20,
     tags = [
         "nohwasan",
@@ -728,6 +770,7 @@ create_tcmalloc_testsuite(
     deps = [
         ":rseq_util",
         ":testutil",
+        "//tcmalloc:experiment",
         "//tcmalloc:malloc_extension",
         "//tcmalloc/internal:config",
         "//tcmalloc/internal:logging",
@@ -991,12 +1034,11 @@ cc_test(
     deps = [
         "//tcmalloc:common_8k_pages",
         "//tcmalloc:malloc_extension",
-        "//tcmalloc/internal:config",
         "//tcmalloc/internal:logging",
         "//tcmalloc/internal:numa",
         "//tcmalloc/internal:proc_maps",
         "@com_github_google_benchmark//:benchmark",
-        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
@@ -1172,6 +1214,27 @@ create_tcmalloc_testsuite(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+create_tcmalloc_testsuite(
+    name = "cpu_cache_size_test",
+    srcs = ["cpu_cache_size_test.cc"],
+    copts = TCMALLOC_DEFAULT_COPTS,
+    tags = [
+        "noasan",
+        "nomsan",
+        "notsan",
+    ],
+    deps = [
+        ":test_allocator_harness",
+        ":testutil",
+        ":thread_manager",
+        "//tcmalloc:malloc_extension",
+        "//tcmalloc/internal:sysinfo",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -1357,6 +1420,19 @@ create_tcmalloc_testsuite(
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+create_tcmalloc_testsuite(
+    name = "reentrancy_test",
+    srcs = ["reentrancy_test.cc"],
+    deps = [
+        "//tcmalloc:malloc_extension",
+        "//tcmalloc:malloc_hook",
+        "//tcmalloc/internal:config",
+        "//tcmalloc/internal:logging",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_googletest//:gtest_main",
     ],
 )

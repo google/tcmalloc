@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <limits>
@@ -71,7 +72,6 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
   absl::Time last_shuffle = prev_time;
   absl::Time last_size_class_resize = prev_time;
   absl::Time last_size_class_max_capacity_resize = prev_time;
-  absl::Time last_slab_resize_check = prev_time;
   absl::Time last_hpaa_hugepage_check = prev_time;
 
 #ifndef TCMALLOC_INTERNAL_SMALL_BUT_SLOW
@@ -108,14 +108,14 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
     // Shuffle per-cpu caches once per cpu_cache_shuffle_period.
     const absl::Duration cpu_cache_shuffle_period = 5 * sleep_time;
 
-    const absl::Duration size_class_resize_period = 2 * sleep_time;
+    const absl::Duration size_class_resize_period =
+        tc_globals.cpu_cache().size_class_resize_period();
+
+    // See if we should resize max capacities and/or the entire slab
+    // once per size_class_max_capacity_resize_period. This period is
+    // coprime to cpu_cache_shuffle_period and cpu_cache_shuffle_period.
     const absl::Duration size_class_max_capacity_resize_period =
         29 * sleep_time;
-
-    // See if we should resize the slab once per cpu_cache_slab_resize_period.
-    // This period is coprime to cpu_cache_shuffle_period and
-    // cpu_cache_shuffle_period.
-    const absl::Duration cpu_cache_slab_resize_period = 29 * sleep_time;
 
 #ifndef TCMALLOC_INTERNAL_SMALL_BUT_SLOW
     // We drain unused objects from the transfer caches once per
@@ -150,29 +150,51 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
         last_drain = now;
       }
 
-      if (now - last_shuffle >= cpu_cache_shuffle_period) {
-        tc_globals.cpu_cache().ShuffleCpuCaches();
-        last_shuffle = now;
-      }
+      if (tc_globals.cpu_cache().capacity_pi() ==
+          tcmalloc::tcmalloc_internal::CapacityControlMode::kPI) {
+        if (now - last_size_class_resize >= size_class_resize_period) {
+          std::array<float, tcmalloc::tcmalloc_internal::kNumClasses>
+              max_uncapped_desire;
+          tc_globals.cpu_cache().ResizeSizeClassesPI(max_uncapped_desire);
+          last_size_class_resize = now;
 
-      if (now - last_size_class_resize >= size_class_resize_period) {
-        tc_globals.cpu_cache().ResizeSizeClasses();
-        last_size_class_resize = now;
-      }
+          // NOTE: If resize_size_class_max_capacity() is false, we will also
+          // not attempt to resize the slab in PI mode, as there is nothing to
+          // drive the increased demand.
+          if (Parameters::resize_size_class_max_capacity() &&
+              now - last_size_class_max_capacity_resize >=
+                  size_class_max_capacity_resize_period) {
+            tc_globals.cpu_cache().ResizeSizeClassMaxCapacitiesPI(
+                max_uncapped_desire,
+                Parameters::per_cpu_caches_dynamic_slab_enabled());
+            last_size_class_max_capacity_resize = now;
+          }
+        }
+      } else {
+        TC_ASSERT_EQ(
+            tc_globals.cpu_cache().capacity_pi(),
+            tcmalloc::tcmalloc_internal::CapacityControlMode::kClassic);
+        if (now - last_shuffle >= cpu_cache_shuffle_period) {
+          tc_globals.cpu_cache().ShuffleCpuCaches();
+          last_shuffle = now;
+        }
 
-      if (Parameters::resize_size_class_max_capacity() &&
-          now - last_size_class_max_capacity_resize >=
-              size_class_max_capacity_resize_period) {
-        tc_globals.cpu_cache().ResizeSizeClassMaxCapacities();
-        last_size_class_max_capacity_resize = now;
-      }
+        if (now - last_size_class_resize >= size_class_resize_period) {
+          tc_globals.cpu_cache().ResizeSizeClassesClassic();
+          last_size_class_resize = now;
+        }
 
-      // See if we need to grow the slab once every kCpuCacheSlabResizePeriod
-      // when enabled.
-      if (Parameters::per_cpu_caches_dynamic_slab_enabled() &&
-          now - last_slab_resize_check >= cpu_cache_slab_resize_period) {
-        tc_globals.cpu_cache().ResizeSlabIfNeeded();
-        last_slab_resize_check = now;
+        // See if we want to grow the slab and/or resize max capacities.
+        if (now - last_size_class_max_capacity_resize >=
+            size_class_max_capacity_resize_period) {
+          if (Parameters::resize_size_class_max_capacity()) {
+            tc_globals.cpu_cache().ResizeSizeClassMaxCapacitiesClassic();
+          }
+          if (Parameters::per_cpu_caches_dynamic_slab_enabled()) {
+            tc_globals.cpu_cache().ResizeSlabIfNeeded();
+          }
+          last_size_class_max_capacity_resize = now;
+        }
       }
 
       tc_globals.cpu_cache().ClearTouchedCpus();
@@ -212,10 +234,13 @@ void MallocExtension_Internal_ProcessBackgroundActions() {
       constexpr double kMaxSsize =
           static_cast<double>(std::numeric_limits<ssize_t>::max());
 
-      ssize_t bytes_to_release = calculated_bytes >= kMaxSsize
-                                     ? std::numeric_limits<ssize_t>::max()
-                                     : calculated_bytes;
-      bytes_to_release = std::max<ssize_t>(bytes_to_release, 0);
+      // Clamp in floating point before converting.
+      ssize_t bytes_to_release = 0;
+      if (calculated_bytes >= kMaxSsize) {
+        bytes_to_release = std::numeric_limits<ssize_t>::max();
+      } else if (calculated_bytes > 0) {
+        bytes_to_release = static_cast<ssize_t>(calculated_bytes);
+      }
 
       // If release rate is set to 0, do not release memory to system. However,
       // if we want to release free and backed hugepages from HugeRegion,

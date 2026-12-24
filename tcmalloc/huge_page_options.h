@@ -54,11 +54,6 @@ enum class CollapseReleasedHugePages : bool {
   kEnabled = true,
 };
 
-enum class ReleaseStalePages : bool {
-  kDisabled = false,
-  kEnabled = true,
-};
-
 enum class MadviseRegionsNoHugepage : bool {
   kDisabled = false,
   kEnabled = true,
@@ -73,6 +68,87 @@ enum class PreserveDonatedOnCollapse : bool {
   kDisabled = false,
   kEnabled = true,
 };
+
+enum class PreferBackedPages : bool {
+  kDisabled = false,
+  kEnabled = true,
+};
+
+template <typename Sink>
+inline void AbslStringify(Sink& sink, PreferBackedPages v) {
+  switch (v) {
+    case PreferBackedPages::kDisabled:
+      sink.Append("false");
+      return;
+    case PreferBackedPages::kEnabled:
+      sink.Append("true");
+      return;
+  }
+}
+
+// Controls whether HugePageFiller::TryGet checks subreleased regular hugepages
+// (regular_alloc_partial_released_ and regular_alloc_released_) ahead of
+// donated_alloc_.  When disabled, TryGet searches donated_alloc_ before the
+// subreleased regular lists.  When enabled, TryGet falls back to donated_alloc_
+// only after both subreleased regular lists fail to satisfy the request,
+// avoiding pinning donated tail hugepages from large allocations when
+// regular_alloc_ has been subreleased.
+enum class PreferReleasedOverDonated : bool {
+  kDisabled = false,
+  kEnabled = true,
+};
+
+template <typename Sink>
+inline void AbslStringify(Sink& sink, PreferReleasedOverDonated v) {
+  switch (v) {
+    case PreferReleasedOverDonated::kDisabled:
+      sink.Append("false");
+      return;
+    case PreferReleasedOverDonated::kEnabled:
+      sink.Append("true");
+      return;
+  }
+}
+
+// Controls whether HugePageFiller::ReleasePages quantizes used-page counts into
+// 16-page (1/16th of a hugepage) occupancy bands and orders candidates within
+// each band and density class by oldest last-allocation time first.
+enum class SubreleaseOrderByAllocationTime : bool {
+  kDisabled = false,
+  kEnabled = true,
+};
+
+template <typename Sink>
+inline void AbslStringify(Sink& sink, SubreleaseOrderByAllocationTime v) {
+  switch (v) {
+    case SubreleaseOrderByAllocationTime::kDisabled:
+      sink.Append("false");
+      return;
+    case SubreleaseOrderByAllocationTime::kEnabled:
+      sink.Append("true");
+      return;
+  }
+}
+
+// Controls whether allocations larger than HugeRegion::size() (1 GiB) are
+// rounded up to a hugepage boundary so they never donate a tail hugepage to
+// HugePageFiller.
+enum class RoundEnormousAllocsToHugepage : bool {
+  kDisabled = false,
+  kEnabled = true,
+};
+
+template <typename Sink>
+inline void AbslStringify(Sink& sink, RoundEnormousAllocsToHugepage v) {
+  switch (v) {
+    case RoundEnormousAllocsToHugepage::kDisabled:
+      sink.Append("false");
+      return;
+    case RoundEnormousAllocsToHugepage::kEnabled:
+      sink.Append("true");
+      return;
+  }
+}
 
 enum class HugeRegionUsageOption : bool {
   // This is a default behavior. We use slack to determine when to use
@@ -98,6 +174,11 @@ enum class ReleasePartialAllocPages : bool {
 };
 
 enum class HugeRegionAdaptiveRelease : bool {
+  kDisabled = false,
+  kEnabled = true,
+};
+
+enum class ReobserveHugepageBacked : bool {
   kDisabled = false,
   kEnabled = true,
 };

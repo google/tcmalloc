@@ -19,6 +19,7 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/types.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -35,6 +36,7 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "tcmalloc/internal/allocation_guard.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/malloc_extension.h"
@@ -80,11 +82,14 @@ struct StackTrace {
   absl::Time allocation_time;
 
   TokenId token_id;
+  int16_t cpu_id;
 
   Profile::Sample::GuardedStatus guarded_status;
 
   // How the memory was allocated (new/malloc/etc.)
   AllocationType allocation_type;
+  int16_t vcpu_id;
+  pid_t thread_id;
 
   // If not nullptr, this is the start address of the span corresponding to this
   // sampled allocation. This may be nullptr for cases where it is not useful
@@ -102,7 +107,8 @@ struct StackTrace {
   tcmalloc::tcmalloc_internal::LogImpl("%d %s:%d] " msg "\n", __FILE__, \
                                        __LINE__, ##__VA_ARGS__)
 
-void RecordCrash(absl::string_view detector, absl::string_view error);
+void RecordCrash(absl::string_view detector, absl::string_view error,
+                 absl::Span<void* const> stack);
 [[noreturn]] void CrashWithOOM(size_t alloc_size);
 [[noreturn]] void CheckFailed(const char* file, int line, const char* msg,
                               int msglen);
@@ -249,16 +255,19 @@ const T& FormatConvert(const T& v) {
 // Print into buffer
 class Printer {
  private:
-  char* buf_;        // Where should we write next
-  size_t left_;      // Space left in buffer (including space for \0)
+  const char* const start_;  // Start of buffer
+  char* buf_;                // Where should we write next
+  size_t left_;              // Space left in buffer (including space for \0)
   size_t required_;  // Space we needed to complete all printf calls up to this
                      // point
 
  public:
-  // REQUIRES: "length > 0"
-  Printer(char* buf, size_t length) : buf_(buf), left_(length), required_(0) {
-    TC_ASSERT_GT(length, 0u);
-    buf[0] = '\0';
+  Printer(char* buf, size_t length)
+      : start_(buf), buf_(buf), left_(length), required_(0) {
+    if (length > 0) {
+      TC_ASSERT_NE(buf, nullptr);
+      buf[0] = '\0';
+    }
   }
 
   Printer(const Printer&) = delete;
@@ -267,7 +276,9 @@ class Printer {
   template <typename... Args>
   void printf(const absl::FormatSpec<Args...>& format, const Args&... args) {
     AllocationGuard enforce_no_alloc;
-    const int r = absl::SNPrintF(buf_, left_, format, args...);
+    char dummy;
+    const int r =
+        absl::SNPrintF(left_ > 0 ? buf_ : &dummy, left_, format, args...);
     if (r < 0) {
       left_ = 0;
       return;
@@ -275,7 +286,10 @@ class Printer {
     required_ += r;
 
     if (static_cast<size_t>(r) >= left_) {
-      left_ = 0;
+      if (left_ > 0) {
+        buf_ += left_ - 1;
+        left_ = 0;
+      }
     } else {
       left_ -= r;
       buf_ += r;
@@ -289,6 +303,10 @@ class Printer {
   }
 
   [[nodiscard]] size_t SpaceRequired() const { return required_; }
+
+  [[nodiscard]] absl::string_view view() const {
+    return absl::string_view(start_, buf_ - start_);
+  }
 
  private:
   void AppendPieces(std::initializer_list<absl::string_view> pieces) {
@@ -349,7 +367,26 @@ class PbtxtRegion {
   PbtxtRegionType type_;
 };
 
+#if !defined(NDEBUG)
+ABSL_CONST_INIT extern thread_local int tcmalloc_reentrancy_count;
+#endif
 
+#if 0 && !defined(NDEBUG)
+class [[maybe_unused]] ReentrancyGuard {
+ public:
+  ReentrancyGuard() {
+    TC_CHECK_EQ(tcmalloc_reentrancy_count, 0);
+    ++tcmalloc_reentrancy_count;
+  }
+  ~ReentrancyGuard() { --tcmalloc_reentrancy_count; }
+};
+#else
+class [[maybe_unused]] ReentrancyGuard {
+ public:
+  constexpr ReentrancyGuard() = default;
+  ~ReentrancyGuard() = default;
+};
+#endif
 
 }  // namespace tcmalloc_internal
 }  // namespace tcmalloc

@@ -21,8 +21,11 @@
 
 #include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
+#include "absl/base/optimization.h"
 #include "tcmalloc/common.h"
+#include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/config.h"
+#include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/percpu.h"
 #include "tcmalloc/malloc_extension.h"
 #include "tcmalloc/pagemap.h"
@@ -84,6 +87,21 @@ ABSL_CONST_INIT ABSL_ATTRIBUTE_WEAK thread_local Sampler tcmalloc_sampler
                                               size_t requested_size,
                                               size_t weight, size_t size_class,
                                               Range r, bool donated);
+
+// Returns the minimum requested byte size that could have produced an
+// unsampled large allocation of `span_pages` pages.  Allocations larger than
+// HugeRegion::size() may be rounded up to a hugepage boundary, so any
+// hugepage-aligned span above that threshold accepts requested sizes within
+// one hugepage of its capacity regardless of runtime flag flips.
+[[nodiscard]] inline size_t MinLargeAllocationSize(Length span_pages) {
+  TC_ASSERT_GE(span_pages, Length(1));
+  const size_t maximum_size = span_pages.in_bytes();
+  if (ABSL_PREDICT_FALSE(span_pages > HugeRegion::size().in_pages() &&
+                         span_pages % kPagesPerHugePage == Length(0))) {
+    return maximum_size - (kHugePageSize - 1u);
+  }
+  return maximum_size - (kPageSize - 1u);
+}
 
 void MaybeUnsampleAllocation(Static& state, DynamicPolicy policy,
                              void* absl_nonnull ptr, std::optional<size_t> size,

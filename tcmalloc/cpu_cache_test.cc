@@ -18,7 +18,10 @@
 #include <sys/prctl.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cfenv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -40,6 +43,7 @@
 #include "absl/base/optimization.h"
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/random/bit_gen_ref.h"
 #include "absl/random/random.h"
 #include "absl/strings/match.h"
@@ -52,7 +56,9 @@
 #include "absl/types/span.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/internal/affinity.h"
+#include "tcmalloc/internal/bytes.h"
 #include "tcmalloc/internal/config.h"
+#include "tcmalloc/internal/fake_clock.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/optimization.h"
 #include "tcmalloc/internal/percpu.h"
@@ -194,7 +200,6 @@ TEST(CpuCacheTest, UsesShardedAsBackingCache) {
   EXPECT_EQ(tc_stats.insert_hits, 0);
   EXPECT_EQ(tc_stats.insert_misses, 0);
   forwarder.SetGenericShardedCache(false);
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, DrainShardedFromUnregisteredThread) {
@@ -231,7 +236,6 @@ TEST(CpuCacheTest, DrainShardedFromUnregisteredThread) {
   TransferCacheStats tc_stats = forwarder.transfer_cache().GetStats(kSizeClass);
   EXPECT_EQ(tc_stats.insert_hits, 1);
   forwarder.SetGenericShardedCache(false);
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, ResizeInfoNoFalseSharing) {
@@ -340,6 +344,7 @@ TEST(CpuCacheTest, Metadata) {
     case 13:
       EXPECT_GE(r.resident_size, 4096);
       break;
+    case 18:
     case 19:
       EXPECT_GE(r.resident_size, 8192);
       break;
@@ -387,7 +392,6 @@ TEST(CpuCacheTest, Metadata) {
 
   // Tear down.
   cache.Deallocate(ptr, kSizeClass);
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, CacheMissStats) {
@@ -454,7 +458,6 @@ TEST(CpuCacheTest, CacheMissStats) {
 
   // Tear down.
   cache.Deallocate(ptr, kSizeClass);
-  cache.Deactivate();
 }
 
 static void ResizeSizeClasses(CpuCache& cache, const std::atomic<bool>& stop) {
@@ -465,7 +468,13 @@ static void ResizeSizeClasses(CpuCache& cache, const std::atomic<bool>& stop) {
   // Wake up every 10ms to resize size classes. Let miss stats acummulate over
   // those 10ms.
   while (!stop.load(std::memory_order_acquire)) {
-    cache.ResizeSizeClasses();
+    if (cache.forwarder().capacity_pi() ==
+        tcmalloc_internal::CapacityControlMode::kPI) {
+      std::array<float, kNumClasses> max_uncapped_desire{0.0f};
+      cache.ResizeSizeClassesPI(max_uncapped_desire);
+    } else {
+      cache.ResizeSizeClassesClassic();
+    }
     absl::SleepFor(absl::Milliseconds(10));
   }
 }
@@ -602,8 +611,20 @@ TEST(CpuCacheTest, ResizeMaxCapacityTest) {
 
     {
       ScopedFakeCpuId fake_cpu_id_1(kCpuId1);
-      cache.ResizeSizeClassMaxCapacities();
+      if (Parameters::capacity_pi() ==
+          tcmalloc_internal::CapacityControlMode::kPI) {
+        std::array<float, kNumClasses> max_uncapped_desire{0.0f};
+        cache.ResizeSizeClassesPI(max_uncapped_desire);
+        cache.ResizeSizeClassMaxCapacitiesPI(max_uncapped_desire,
+                                             /*can_resize_slab=*/false);
+      } else {
+        cache.ResizeSizeClassMaxCapacitiesClassic();
+      }
     }
+
+    // The capacity should still be the same as before.
+    EXPECT_EQ(cache.GetCapacityOfSizeClass(kCpuId, kLargeClass),
+              base_max_capacity);
 
     const int resized_max_capacity = cache.GetMaxCapacity(kLargeClass);
     EXPECT_EQ(resized_max_capacity,
@@ -622,7 +643,8 @@ TEST(CpuCacheTest, ResizeMaxCapacityTest) {
       ops += batch_size_large;
       AllocateThenDeallocate(cache, kCpuId, kLargeClass, ops);
       if (cache.GetCapacityOfSizeClass(kCpuId, kLargeClass) >=
-          base_max_capacity) {
+              base_max_capacity &&
+          ops >= base_max_capacity) {
         break;
       }
     }
@@ -633,8 +655,313 @@ TEST(CpuCacheTest, ResizeMaxCapacityTest) {
     EXPECT_EQ(cache.GetCapacityOfSizeClass(kCpuId, kLargeClass),
               resized_max_capacity);
   }
-  // Drain caches.
-  cache.Deactivate();
+}
+
+// Temporarily disable FE_INEXACT while we are running operations that are
+// actually allowed to use floats (test-only code, or things that would normally
+// be run from the background thread, where we control the floating-point
+// environment).
+class ScopedDisableFPExceptions {
+ public:
+  ScopedDisableFPExceptions() {
+    std::fegetenv(&saved_fenv_);
+    fedisableexcept(FE_INEXACT);
+  }
+  ~ScopedDisableFPExceptions() { std::fesetenv(&saved_fenv_); }
+
+ private:
+  std::fenv_t saved_fenv_;
+};
+
+static void InduceOverflowsPI(
+    int cpu, size_t size_class, bool overflow, CpuCache& cache,
+    absl::FunctionRef<double(int)> overflows_for_capacity) {
+  int overflows_int;
+  {
+    ScopedDisableFPExceptions fpe;
+    int capacity = cache.GetCapacityOfSizeClass(cpu, size_class);
+    double overflows = overflows_for_capacity(capacity);
+    if (std::isnan(overflows) || overflows < 0.0) overflows = 0.0;
+    overflows_int = std::lrint(overflows * 2.0);
+  }
+  for (int j = 0; j < overflows_int; ++j) {
+    (void)CpuCachePeer::UpdateCapacityPI(cache, cpu, size_class, overflow);
+  }
+}
+
+// Verify that the PI controller manages to find about the right
+// set-point given a couple of different (time-invariant) function responses,
+// and then that it manages to adapt to differing conditions.
+//
+// This is mostly qualitative and not quantitative; we do not attempt
+// to rigorously verify properties such as bandwidth, stability etc..
+static void RunPICapacityTest(bool overflow, bool run_explicit_resize) {
+  CpuCache cache;
+  {
+    ScopedDisableFPExceptions fpe;
+    FakeClock::ResetClock();
+    FakeClock::Advance(absl::Milliseconds(10));
+    cache.Init();
+    cache.forwarder().capacity_pi_ =
+        tcmalloc_internal::CapacityControlMode::kPI;
+  }
+
+  // We set up two size classes with very different behavior:
+  //
+  // kSmallClass is 8 bytes (should have ~0.83 misses/sec) and has 300
+  // misses/sec at capacity 0 and drops off as sqrt(1-c²) at c=100.
+  // This should end up somewhere around 100.
+  //
+  // kLargeClass is 4096 bytes (should have ~64 misses/sec), and will make
+  // 200 misses/sec until we have capacity 50, then nothing. This should
+  // end up somewhere around 50.
+  //
+  // kVeryLargeClass is 65536 bytes and single-span (should have ~256
+  // misses/sec), and follows the same curve as kSmallClass. This should end up
+  // somewhere around 52 (by solving the equation).
+  SizeMap size_map;
+  SizeClassInfo classes[] = {
+      {0, 0, 0},          {8, kPageSize, 2},       {4096, 65536, 2},
+      {65536, 65536, 16}, {kMaxSize, kMaxSize, 2},
+  };
+  constexpr size_t kSmallClass = 1;
+  constexpr size_t kLargeClass = 2;
+  constexpr size_t kVeryLargeClass = 3;
+  ASSERT_TRUE(size_map.Init(classes));
+  cache.forwarder().size_map_ = size_map;
+  cache.forwarder().clock_ = FakeClock::GetClock();
+  {
+    ScopedDisableFPExceptions fpe;
+    cache.Activate();
+  }
+
+  // Temporarily fake being on the given CPU.
+  constexpr int kCpuId = 0;
+  ScopedFakeCpuId fake_cpu_id(kCpuId);
+
+  // Allocate a little bit to get the core populated.
+  void* ptr = cache.Allocate(kSmallClass);
+  cache.Deallocate(ptr, kSmallClass);
+
+  std::array<float, kNumClasses> max_uncapped_desire{0.0f};
+  {
+    ScopedDisableFPExceptions fpe;
+    CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
+  }
+
+  for (int i = 0; i < 100; ++i) {
+    // We should not have much over- and undershoot in this case; only the step
+    // function in kLargeClass is pretty bad. The small and large classes will
+    // overshoot a bit and then leak down to right below the limit, before it
+    // shoots up again (this is pretty much the expected behavior at high gain
+    // and an area with zero misses).
+    EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 121);
+    EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kLargeClass), 70);
+    EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kVeryLargeClass), 54);
+
+    // Also test undershoot after a certain point; we don't want standing
+    // oscillations around the equilibrium point.
+    if (i > 5) {
+      EXPECT_GT(cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 95);
+      EXPECT_GT(cache.GetCapacityOfSizeClass(kCpuId, kLargeClass), 45);
+    }
+
+    InduceOverflowsPI(kCpuId, kSmallClass, overflow, cache, [](int capacity) {
+      return 300.0 * std::sqrt(1 - (capacity * 0.01) * (capacity * 0.01));
+    });
+    InduceOverflowsPI(kCpuId, kLargeClass, overflow, cache, [](int capacity) {
+      return (capacity >= 50) ? 0.0 : 200.0;
+    });
+    InduceOverflowsPI(
+        kCpuId, kVeryLargeClass, overflow, cache, [](int capacity) {
+          return 300.0 * std::sqrt(1 - (capacity * 0.01) * (capacity * 0.01));
+        });
+
+    {
+      ScopedDisableFPExceptions fpe;
+      FakeClock::Advance(absl::Seconds(2));
+      if (run_explicit_resize) {
+        CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId,
+                                             max_uncapped_desire);
+      }
+    }
+  }
+
+  {
+    ScopedDisableFPExceptions fpe;
+    if (overflow && !run_explicit_resize) {
+      // This overshoots a bit to begin with, and since we never shrink
+      // with overflows only, it will get stuck there.
+      EXPECT_NEAR(120, cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 3.0);
+    } else {
+      EXPECT_NEAR(100, cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 3.0);
+    }
+    EXPECT_NEAR(50, cache.GetCapacityOfSizeClass(kCpuId, kLargeClass), 5.0);
+    EXPECT_NEAR(52, cache.GetCapacityOfSizeClass(kCpuId, kVeryLargeClass), 3.0);
+
+    // Now stop activity in all size classes; the capacity should go down to
+    // the minimum batch size, although very slowly for some.
+    for (int i = 0; i < 200; ++i) {
+      FakeClock::Advance(absl::Seconds(2));
+      CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
+    }
+  }
+
+  // This should go down, but the zero rate is so close to the target
+  // that we don't drop very much with the current code.
+  EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kSmallClass), 95);
+
+  EXPECT_NEAR(2, cache.GetCapacityOfSizeClass(kCpuId, kLargeClass), 3.0);
+  EXPECT_NEAR(16, cache.GetCapacityOfSizeClass(kCpuId, kVeryLargeClass), 3.0);
+}
+
+TEST(CpuCacheTest, ResizeCapacityPITest) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+  RunPICapacityTest(/*overflow=*/false, /*run_explicit_resize=*/true);
+}
+
+TEST(CpuCacheTest, MaxCapacityGrowsEvenWithoutResizePITest) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+  RunPICapacityTest(/*overflow=*/true, /*run_explicit_resize=*/false);
+}
+
+TEST(CpuCacheTest, ResizeCapacityUnderUnusualFloatingPointModes) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+  std::fenv_t saved_fenv;
+  std::fegetenv(&saved_fenv);
+  feenableexcept(FE_INEXACT);
+  RunPICapacityTest(/*overflow=*/true, /*run_explicit_resize=*/true);
+  std::fesetenv(&saved_fenv);
+}
+
+TEST(CpuCacheTest, ResizeMaxCapacityAndResizeSlabPI) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+
+  FakeClock::ResetClock();
+  FakeClock::Advance(absl::Milliseconds(10));
+
+  CpuCache cache;
+  cache.Init();
+  cache.forwarder().capacity_pi_ = tcmalloc_internal::CapacityControlMode::kPI;
+  cache.forwarder().dynamic_slab_enabled_ = true;
+  cache.forwarder().clock_ = FakeClock::GetClock();
+
+  // We set up two types of size classes with very different behavior:
+  //
+  // The first five classes are small(ish) and have 300 misses/sec at capacity 0
+  // and drop off as sqrt(1-c²) at c=100. They should end up somewhere around
+  // 100, depending a bit on the size of the class.
+  //
+  // kBusySizeClass is 1024 bytes and drops off much slower; only at c=100000.
+  // This hits the max size.
+  SizeMap size_map;
+  constexpr size_t kNumSmallClasses = 2;
+  constexpr size_t kBusySizeClass = kNumSmallClasses + 1;
+  std::vector<SizeClassInfo> classes;
+  for (unsigned i = 0; i < kBusySizeClass + 2; ++i) {
+    classes.emplace_back(0, 0, 0);
+  }
+
+  classes[0].size = 0;
+  classes[0].bytes = Bytes{0};
+  classes[0].num_to_move = 0;
+
+  for (unsigned sc = 1; sc <= kNumSmallClasses; ++sc) {
+    classes[sc].size = sc * 8;
+    classes[sc].bytes = Bytes{kPageSize};
+    classes[sc].num_to_move = 2;
+  }
+
+  classes[kBusySizeClass].size = 1024;
+  classes[kBusySizeClass].bytes = Bytes{kPageSize};
+  classes[kBusySizeClass].num_to_move = 2;
+
+  classes[kBusySizeClass + 1].size = kMaxSize;
+  classes[kBusySizeClass + 1].bytes = Bytes{kMaxSize};
+  classes[kBusySizeClass + 1].num_to_move = 2;
+
+  ASSERT_TRUE(size_map.Init(classes));
+  cache.forwarder().size_map_ = size_map;
+  cache.Activate();
+
+  // Temporarily fake being on the given CPU.
+  constexpr int kCpuId = 0;
+  ScopedFakeCpuId fake_cpu_id(kCpuId);
+
+  // Allocate a little bit to get the core populated.
+  void* ptr = cache.Allocate(1);
+  cache.Deallocate(ptr, 1);
+
+  std::array<float, kNumClasses> max_uncapped_desire{0.0f};
+  CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
+
+  // Run through a bit to let the desire converge.
+  auto do_converge = [&] {
+    for (int i = 0; i < 100; ++i) {
+      for (unsigned sc = 1; sc <= kNumSmallClasses; ++sc) {
+        InduceOverflowsPI(
+            kCpuId, sc, /*overflow=*/true, cache, [](int capacity) {
+              return 300.0 *
+                     std::sqrt(1 - (capacity * 0.01) * (capacity * 0.01));
+            });
+      }
+      InduceOverflowsPI(
+          kCpuId, kBusySizeClass, /*overflow=*/true, cache, [](int capacity) {
+            return 30000.0 *
+                   std::sqrt(1 - (capacity * 0.00001) * (capacity * 0.00001));
+          });
+      FakeClock::Advance(absl::Seconds(2));
+    }
+  };
+  do_converge();
+
+  // Now the first class should have converged, and the busy one
+  // should be pegged at the max (which is far below where it would want).
+  EXPECT_NEAR(120, cache.GetCapacityOfSizeClass(kCpuId, /*size_class=*/1), 3.0);
+  EXPECT_GT(cache.GetCapacityOfSizeClass(kCpuId, kBusySizeClass), 100);
+  EXPECT_LT(cache.GetCapacityOfSizeClass(kCpuId, kBusySizeClass), 1000);
+  EXPECT_EQ(cache.GetCapacityOfSizeClass(kCpuId, kBusySizeClass),
+            cache.GetMaxCapacity(kBusySizeClass));
+
+  // Resizing now should give much more to the busy class, without starving
+  // the smaller ones too badly. (We first call ResizeCpuSizeClassesPI()
+  // explicitly, to fill max_uncapped_desire.)
+  std::fill(max_uncapped_desire.begin(), max_uncapped_desire.end(), 0.0f);
+  CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
+  EXPECT_EQ(14, CpuCachePeer::GetSlabShift(cache));
+  cache.ResizeSizeClassMaxCapacitiesPI(max_uncapped_desire,
+                                       /*can_resize_slab=*/false);
+  EXPECT_EQ(14, CpuCachePeer::GetSlabShift(cache));  // No resize.
+
+  EXPECT_NEAR(90, cache.GetMaxCapacity(/*size_class=*/1), 5.0);
+  EXPECT_NEAR(90, cache.GetMaxCapacity(/*size_class=*/2), 5.0);
+  EXPECT_GT(cache.GetMaxCapacity(kBusySizeClass), 1000);
+  EXPECT_LT(cache.GetMaxCapacity(kBusySizeClass), 2000);
+
+  // Let things converge again, with the new max.
+  do_converge();
+
+  std::fill(max_uncapped_desire.begin(), max_uncapped_desire.end(), 0.0f);
+  CpuCachePeer::ResizeCpuSizeClassesPI(cache, kCpuId, max_uncapped_desire);
+  cache.ResizeSizeClassMaxCapacitiesPI(max_uncapped_desire,
+                                       /*can_resize_slab=*/true);
+  EXPECT_EQ(15, CpuCachePeer::GetSlabShift(cache));  // Should be resized.
+
+  // Now the smaller classes should get what they want (possibly more).
+  // The busy class may still be starved (since we're not really able to
+  // accurately distinguish _how_ much higher the desire is in each class;
+  // this is an area for future improvement).
+  EXPECT_GT(cache.GetMaxCapacity(/*size_class=*/1), 90);
+  EXPECT_GT(cache.GetMaxCapacity(/*size_class=*/2), 90);
+  EXPECT_GT(cache.GetMaxCapacity(kBusySizeClass), 1500);
 }
 
 static void ResizeMaxCapacities(CpuCache& cache,
@@ -646,7 +973,15 @@ static void ResizeMaxCapacities(CpuCache& cache,
   // Wake up every 10ms to resize size classes. Let miss stats acummulate over
   // those 10ms.
   while (!stop.load(std::memory_order_acquire)) {
-    cache.ResizeSizeClassMaxCapacities();
+    if (cache.forwarder().capacity_pi() ==
+        tcmalloc_internal::CapacityControlMode::kPI) {
+      std::array<float, kNumClasses> max_uncapped_desire{0.0f};
+      cache.ResizeSizeClassesPI(max_uncapped_desire);
+      cache.ResizeSizeClassMaxCapacitiesPI(max_uncapped_desire,
+                                           /*can_resize_slab=*/false);
+    } else {
+      cache.ResizeSizeClassMaxCapacitiesClassic();
+    }
     absl::SleepFor(absl::Milliseconds(10));
   }
 }
@@ -700,7 +1035,6 @@ TEST(CpuCacheTest, StressMaxCapacityResize) {
   EXPECT_EQ(new_max_capacity, old_max_capacity);
 
   EXPECT_EQ(capacity, kTotalCapacity);
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, StressSizeClassResize) {
@@ -741,8 +1075,6 @@ TEST(CpuCacheTest, StressSizeClassResize) {
     capacity += cache.Capacity(cpu);
   }
   EXPECT_EQ(capacity, kTotalCapacity);
-
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, StealCpuCache) {
@@ -782,8 +1114,6 @@ TEST(CpuCacheTest, StealCpuCache) {
     capacity += cache.Capacity(cpu);
   }
   EXPECT_EQ(capacity, kTotalCapacity);
-
-  cache.Deactivate();
 }
 
 // Test that when dynamic slab is enabled, nothing goes horribly wrong and that
@@ -884,8 +1214,6 @@ TEST(CpuCacheTest, DynamicSlab) {
   for (auto& t : threads) {
     t.join();
   }
-
-  cache.Deactivate();
 }
 
 // In this test, we check if we can resize size classes based on the number of
@@ -918,6 +1246,7 @@ TEST(CpuCacheTest, ResizeSizeClassesTest) {
   constexpr int kLargeClass = 2;
   constexpr int kMaxCapacity = 2048;
 
+  const size_t small_class_size = cache.forwarder().class_to_size(kSmallClass);
   const size_t large_class_size = cache.forwarder().class_to_size(kLargeClass);
   ASSERT_GT(large_class_size * kMaxCapacity, max_cpu_cache_size);
 
@@ -963,7 +1292,7 @@ TEST(CpuCacheTest, ResizeSizeClassesTest) {
   {
     ScopedFakeCpuId fake_cpu_id_1(kCpuId1);
     for (int i = 0; i < num_resizes; ++i) {
-      cache.ResizeSizeClasses();
+      cache.ResizeSizeClassesClassic();
     }
   }
 
@@ -974,23 +1303,22 @@ TEST(CpuCacheTest, ResizeSizeClassesTest) {
       PerClassMissType::kCapacityResize);
   EXPECT_EQ(interval_misses, 0);
 
-  EXPECT_EQ(cache.Unallocated(kCpuId), 0);
-  EXPECT_EQ(cache.Allocated(kCpuId), max_cpu_cache_size);
+  // Shrinking one kLargeClass object frees large_class_size bytes, and
+  // kSmallClass grows up to its max capacity.
+  const size_t unallocated_bytes =
+      large_class_size - cache.GetMaxCapacity(kSmallClass) * small_class_size;
+  EXPECT_EQ(cache.Unallocated(kCpuId), unallocated_bytes);
+  EXPECT_EQ(cache.Allocated(kCpuId), max_cpu_cache_size - unallocated_bytes);
 
   AllocateThenDeallocate(cache, kCpuId, kSmallClass, batch_size_small);
   interval_misses = cache.GetIntervalSizeClassMisses(
       kCpuId, kSmallClass, PerClassMissType::kCapacityTotal,
       PerClassMissType::kCapacityResize);
-  // Given all objects are allocated, cpu cache will still try to grow the
-  // capacity on an underflow and record one miss.
-  EXPECT_EQ(interval_misses, 1);
+  EXPECT_EQ(interval_misses, 0);
 
-  EXPECT_EQ(cache.Unallocated(kCpuId), 0);
-  EXPECT_EQ(cache.Allocated(kCpuId), max_cpu_cache_size);
+  EXPECT_EQ(cache.Unallocated(kCpuId), unallocated_bytes);
+  EXPECT_EQ(cache.Allocated(kCpuId), max_cpu_cache_size - unallocated_bytes);
   EXPECT_EQ(cache.TotalObjectsOfClass(kSmallClass), batch_size_small);
-
-  // Drain caches.
-  cache.Deactivate();
 }
 
 // Runs a single allocate and deallocate operation to warm up the cache. Once a
@@ -1092,11 +1420,21 @@ TEST_F(DynamicWideSlabTest, DynamicSlabThreshold) {
   EXPECT_EQ(CpuCachePeer::GetSlabShift(cache), shift);
   cache.ResizeSlabIfNeeded();
 
-  // If wider slabs is enabled, we must use overflows and underflows of
-  // individual cpu caches to decide whether to grow the slab. Hence, the
-  // slab should have grown. If wider slabs is disabled, slab shift should
-  // stay the same as total miss ratio is lower than
+  // Slab shift should stay the same as total miss ratio is lower than
   // kDynamicSlabGrowThreshold.
+  EXPECT_EQ(CpuCachePeer::GetSlabShift(cache), shift);
+
+  // Now accumulate overflows and underflows on kCpuId0 without extra
+  // underflows on kCpuId1 so that the total miss ratio exceeds
+  // kDynamicSlabGrowThreshold.
+  HotCacheOperations(cache, kCpuId0, /*drain=*/true);
+  total_misses =
+      cache.GetIntervalCacheMissStats(kCpuId0, MissCount::kSlabResize);
+  total_misses +=
+      cache.GetIntervalCacheMissStats(kCpuId1, MissCount::kSlabResize);
+  ASSERT_GT(total_misses.overflows,
+            total_misses.underflows * kDynamicSlabGrowThreshold);
+  cache.ResizeSlabIfNeeded();
   EXPECT_EQ(CpuCachePeer::GetSlabShift(cache), shift + 1);
 }
 
@@ -1142,8 +1480,6 @@ TEST_F(DynamicWideSlabTest, DynamicSlabParamsChange) {
       for (auto& t : threads) {
         t.join();
       }
-
-      cache.Deactivate();
     }
   }
 }
@@ -1184,7 +1520,7 @@ TEST(CpuCacheTest, MaxCapacityResizeFailedBytesMlocked) {
 
   for (int i = 0; i < 10; ++i) {
     absl::SleepFor(absl::Milliseconds(100));
-    cache.ResizeSizeClassMaxCapacities();
+    cache.ResizeSizeClassMaxCapacitiesClassic();
   }
   stop = true;
   for (auto& t : threads) {
@@ -1195,8 +1531,6 @@ TEST(CpuCacheTest, MaxCapacityResizeFailedBytesMlocked) {
 
   ret = munlockall();
   ASSERT_EQ(ret, 0);
-
-  cache.Deactivate();
 }
 
 // Test that old slabs are madvised-away during slab resize even when memory is
@@ -1248,8 +1582,6 @@ TEST(CpuCacheTest, SlabResizeFailedBytesMlocked) {
 
   ret = munlockall();
   ASSERT_EQ(ret, 0);
-
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, SlabUsage) {
@@ -1337,9 +1669,6 @@ TEST(CpuCacheTest, ColdHotCacheShuffleTest) {
   // Make sure that the total capacity is preserved.
   EXPECT_EQ(cache.Capacity(cold_cpu_id) + cache.Capacity(hot_cpu_id),
             2 * max_cpu_cache_size);
-
-  // Drain caches.
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, ResizeCpuSizeClassesHoldsLockForAvailable) {
@@ -1361,7 +1690,13 @@ TEST(CpuCacheTest, ResizeCpuSizeClassesHoldsLockForAvailable) {
   std::atomic<bool> stop{false};
   std::thread resizer([&]() {
     while (!stop.load(std::memory_order_relaxed)) {
-      cache.ResizeSizeClasses();
+      if (cache.forwarder().capacity_pi() ==
+          tcmalloc_internal::CapacityControlMode::kPI) {
+        std::array<float, kNumClasses> max_uncapped_desire;
+        cache.ResizeSizeClassesPI(max_uncapped_desire);
+      } else {
+        cache.ResizeSizeClassesClassic();
+      }
     }
   });
 
@@ -1371,7 +1706,105 @@ TEST(CpuCacheTest, ResizeCpuSizeClassesHoldsLockForAvailable) {
 
   stop.store(true, std::memory_order_relaxed);
   resizer.join();
-  cache.Deactivate();
+}
+
+TEST(CpuCacheTest, ResizeCpuSizeClassesSkipsUnpopulatedCpu) {
+  if (!subtle::percpu::IsFast()) {
+    return;
+  }
+
+  CpuCache cache;
+  cache.Init();
+  constexpr size_t kLimit = 64;
+  cache.SetCacheLimit(kLimit);
+  cache.Activate();
+
+  const int num_cpus = NumCPUs();
+  const auto shift =
+      subtle::percpu::ToShiftType(cache.GetPerCpuSlabShiftBounds().max_shift);
+  if (subtle::percpu::GetSlabsAllocSize(shift, num_cpus) < 3 * kHugePageSize) {
+    GTEST_SKIP() << "Not enough CPUs to run test";
+  }
+
+  const int target_cpu = num_cpus / 2;
+  const int blocker_cpu = num_cpus - 1;
+
+  // Position ResizeSizeClasses's round-robin cursor at target_cpu, then leave
+  // blocker_cpu populated with zero used bytes so ResizeSizeClasses visits
+  // blocker_cpu first and target_cpu second while TryDrainingCaches locks
+  // target_cpu before blocker_cpu.
+  for (int cpu : {1, target_cpu}) {
+    ScopedFakeCpuId fake_cpu_id(cpu);
+    void* ptr = cache.Allocate(/*size_class=*/1);
+    cache.Deallocate(ptr, /*size_class=*/1);
+  }
+  if (cache.forwarder().capacity_pi() ==
+      tcmalloc_internal::CapacityControlMode::kPI) {
+    std::array<float, kNumClasses> max_uncapped_desire{0.0f};
+    cache.ResizeSizeClassesPI(max_uncapped_desire);
+    cache.ResizeSizeClassMaxCapacitiesPI(max_uncapped_desire,
+                                         /*can_resize_slab=*/false);
+  } else {
+    cache.ResizeSizeClassesClassic();
+  }
+  cache.TryDrainingCaches();
+  cache.TryDrainingCaches();
+
+  void* blocker_ptrs[5];
+  {
+    ScopedFakeCpuId fake_cpu_id(blocker_cpu);
+    for (void*& ptr : blocker_ptrs) {
+      ptr = cache.Allocate(/*size_class=*/1);
+    }
+  }
+
+  std::atomic<bool> ready{false};
+  std::atomic<bool> stop{false};
+  std::atomic<int> resizes_completed{0};
+  std::thread resizer([&]() {
+    uint64_t last_drain = cache.GetNumDrains(target_cpu);
+    ready.store(true, std::memory_order_release);
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (cache.GetNumDrains(target_cpu) > last_drain) {
+        cache.ResizeSizeClassesClassic();
+        last_drain = cache.GetNumDrains(target_cpu);
+        resizes_completed.fetch_add(1, std::memory_order_release);
+      }
+    }
+  });
+  while (!ready.load(std::memory_order_acquire)) {
+  }
+
+  {
+    ScopedFakeCpuId fake_cpu_id(target_cpu);
+    for (int i = 0; i < 100; ++i) {
+      void* ptr = cache.Allocate(/*size_class=*/1);
+      cache.Deallocate(ptr, /*size_class=*/1);
+      cache.TryDrainingCaches();
+      cache.TryDrainingCaches();
+      while (resizes_completed.load(std::memory_order_acquire) <= i) {
+      }
+      if (cache.Allocated(target_cpu) + cache.Unallocated(target_cpu) !=
+          kLimit) {
+        break;
+      }
+    }
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  resizer.join();
+
+  {
+    ScopedFakeCpuId fake_blocker(blocker_cpu);
+    for (void* ptr : blocker_ptrs) {
+      cache.Deallocate(ptr, /*size_class=*/1);
+    }
+  }
+
+  EXPECT_GT(cache.GetNumUnpopulates(target_cpu), 0);
+  EXPECT_EQ(cache.Capacity(target_cpu), kLimit);
+  EXPECT_EQ(cache.Allocated(target_cpu) + cache.Unallocated(target_cpu),
+            kLimit);
 }
 
 TEST(CpuCacheTest, DrainCpuCache) {
@@ -1490,8 +1923,6 @@ TEST(CpuCacheTest, DrainCpuCache) {
     EXPECT_EQ(cache.UsedBytes(cpu), 0);
     EXPECT_EQ(cache.GetNumDrains(cpu), 1);
   }
-
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, DrainCpuCacheAndUnpopulate) {
@@ -1501,12 +1932,8 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulate) {
 
   absl::BitGen rng;
 
-  for (bool enabled : {false, true}) {
-    SCOPED_TRACE(absl::StrFormat("Feature enabled: %d", enabled));
-
     CpuCache cache;
     cache.Init();
-    cache.forwarder().release_drained_slab_metadata_ = enabled;
     cache.Activate();
 
     const size_t size_class = absl::Uniform(rng, 1, 3);
@@ -1522,7 +1949,6 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulate) {
     const size_t slabs_size =
         subtle::percpu::GetSlabsAllocSize(shift, num_cpus);
     if (slabs_size < 3 * kHugePageSize) {
-      cache.Deactivate();
       GTEST_SKIP() << "Not enough CPUs to run test";
     }
 
@@ -1566,7 +1992,6 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulate) {
     // would actually get unpopulated if untouched.
     int arbitrary_cpu = (num_cpus / 2) & ~1;  // Must already be touched.
     if (arbitrary_cpu == 0 || arbitrary_cpu + 1 >= num_cpus) {
-      cache.Deactivate();
       GTEST_SKIP() << "Not enough CPUs to run test";
     }
     HotCacheOperations(cache, arbitrary_cpu, /*drain=*/false);
@@ -1575,7 +2000,6 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulate) {
     EXPECT_EQ(cache.GetNumDrains(arbitrary_cpu), 0);
     EXPECT_EQ(cache.GetNumDrains(), num_cpus - 1);
 
-    if (enabled) {
       // The touched CPU cannot be unpopulated, and since it shares hugepage
       // with at least one of its neighbors, at least one of those (probably
       // both) must remain, too.
@@ -1586,17 +2010,6 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulate) {
 
       EXPECT_GT(cache.GetNumUnpopulates(), 0);
       EXPECT_LT(cache.GetNumUnpopulates(), num_cpus);
-    } else {
-      EXPECT_EQ(cache.GetNumUnpopulates(), 0);
-    }
-
-    // Flip the flag and run a new drain, to test the transition.
-    cache.forwarder().release_drained_slab_metadata_ = !enabled;
-    cache.TryDrainingCaches();
-    EXPECT_EQ(cache.GetNumDrains(), num_cpus);
-
-    cache.Deactivate();
-  }
 }
 
 // Every unpopulate names the released slab region while CpuCache holds all
@@ -1609,14 +2022,12 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulateRepeated) {
 
   CpuCache cache;
   cache.Init();
-  cache.forwarder().release_drained_slab_metadata_ = true;
   cache.Activate();
 
   const int num_cpus = NumCPUs();
   const auto shift =
       subtle::percpu::ToShiftType(CpuCachePeer::GetSlabShift(cache));
   if (subtle::percpu::GetSlabsAllocSize(shift, num_cpus) < 3 * kHugePageSize) {
-    cache.Deactivate();
     GTEST_SKIP() << "Not enough CPUs to run test";
   }
 
@@ -1644,8 +2055,6 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulateRepeated) {
     }
   }
   EXPECT_GE(drained_names, kIterations);
-
-  cache.Deactivate();
 }
 
 // Checks the available <= capacity invariant of the unpopulate pass while
@@ -1657,7 +2066,6 @@ TEST(CpuCacheTest, StressUnpopulateWithSetCacheLimit) {
 
   CpuCache cache;
   cache.Init();
-  cache.forwarder().release_drained_slab_metadata_ = true;
   // Step the limit down 4 KiB at a time, which a drained CPU covers from
   // available without draining, then jump back up.
   constexpr size_t kSteps = 16;
@@ -1669,7 +2077,6 @@ TEST(CpuCacheTest, StressUnpopulateWithSetCacheLimit) {
   const auto shift =
       subtle::percpu::ToShiftType(CpuCachePeer::GetSlabShift(cache));
   if (subtle::percpu::GetSlabsAllocSize(shift, num_cpus) < 3 * kHugePageSize) {
-    cache.Deactivate();
     GTEST_SKIP() << "Not enough CPUs to run test";
   }
 
@@ -1700,8 +2107,6 @@ TEST(CpuCacheTest, StressUnpopulateWithSetCacheLimit) {
     EXPECT_EQ(cache.Capacity(cpu), limit);
     EXPECT_EQ(cache.Allocated(cpu) + cache.Unallocated(cpu), limit);
   }
-
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, DrainCpuCacheAndUnpopulateConcurrent) {
@@ -1719,13 +2124,11 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulateConcurrent) {
 
   CpuCache cache;
   cache.Init();
-  cache.forwarder().release_drained_slab_metadata_ = true;
   cache.Activate();
 
   const size_t cpus_per_hugepage =
       kHugePageSize >> CpuCachePeer::GetSlabShift(cache);
   if (num_cpus < 3 * cpus_per_hugepage) {
-    cache.Deactivate();
     GTEST_SKIP() << "Not enough CPUs to run test";
   }
 
@@ -1774,8 +2177,6 @@ TEST(CpuCacheTest, DrainCpuCacheAndUnpopulateConcurrent) {
   stop.store(true, std::memory_order_relaxed);
   thread1.join();
   thread2.join();
-
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, SizeClassCapacityTest) {
@@ -1851,14 +2252,11 @@ TEST(CpuCacheTest, SizeClassCapacityTest) {
   EXPECT_EQ(capacity_stats.min_capacity, 0);
   EXPECT_DOUBLE_EQ(capacity_stats.avg_capacity, 0);
   EXPECT_EQ(capacity_stats.max_capacity, 0);
-
-  cache.Deactivate();
 }
 
 class CpuCacheEnvironment {
  public:
   CpuCacheEnvironment() : num_cpus_(NumCPUs()) { cache_.Init(); }
-  ~CpuCacheEnvironment() { cache_.Deactivate(); }
 
   void Activate() {
     cache_.Activate();
@@ -1938,12 +2336,26 @@ class CpuCacheEnvironment {
       }
       case 13: {
         absl::MutexLock lock(background_mutex_);
-        cache_.ResizeSizeClasses();
+        if (cache_.forwarder().capacity_pi() ==
+            tcmalloc_internal::CapacityControlMode::kPI) {
+          std::array<float, kNumClasses> max_uncapped_desire{0.0f};
+          cache_.ResizeSizeClassesPI(max_uncapped_desire);
+        } else {
+          cache_.ResizeSizeClassesClassic();
+        }
         break;
       }
       case 14: {
         absl::MutexLock lock(background_mutex_);
-        cache_.ResizeSizeClassMaxCapacities();
+        if (cache_.forwarder().capacity_pi() ==
+            tcmalloc_internal::CapacityControlMode::kPI) {
+          std::array<float, kNumClasses> max_uncapped_desire{0.0f};
+          cache_.ResizeSizeClassesPI(max_uncapped_desire);
+          cache_.ResizeSizeClassMaxCapacitiesPI(max_uncapped_desire,
+                                                /*can_resize_slab=*/false);
+        } else {
+          cache_.ResizeSizeClassMaxCapacitiesClassic();
+        }
         break;
       }
       case 15: {
@@ -2060,7 +2472,7 @@ TEST(CpuCacheTest, Fuzz) {
   mallocz.resize(128 << 10);
   Printer p(mallocz.data(), mallocz.size());
   env.cache().Print(p);
-  std::cout << mallocz;
+  std::cout << p.view();
 }
 
 TEST(CpuCacheTest, ChangingSizes) {
@@ -2156,7 +2568,6 @@ TEST(CpuCacheTest, SetCacheLimitBeforeActivate) {
     EXPECT_EQ(cache.Capacity(cpu), kCustomLimit);
     EXPECT_EQ(cache.Unallocated(cpu), kCustomLimit);
   }
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, SetCacheLimitDuringActivate) {
@@ -2189,7 +2600,6 @@ TEST(CpuCacheTest, SetCacheLimitDuringActivate) {
     EXPECT_EQ(cache.Capacity(cpu), limit);
     EXPECT_EQ(cache.Unallocated(cpu), limit);
   }
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, SetCacheLimitToZeroAndBack) {
@@ -2247,8 +2657,6 @@ TEST(CpuCacheTest, SetCacheLimitToZeroAndBack) {
     EXPECT_GT(cache.Allocated(0), 0);
     EXPECT_GT(cache.UsedBytes(0), 0);
   }
-
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, SetCacheLimitAfterShuffle) {
@@ -2289,8 +2697,6 @@ TEST(CpuCacheTest, SetCacheLimitAfterShuffle) {
       EXPECT_EQ(cache.Allocated(cpu) + cache.Unallocated(cpu), new_limit);
     }
   }
-
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, SetCacheLimitWithInFlightGrow) {
@@ -2334,8 +2740,6 @@ TEST(CpuCacheTest, SetCacheLimitWithInFlightGrow) {
   EXPECT_EQ(cache.Capacity(0), kNewLimit);
   EXPECT_EQ(CpuCachePeer::Available(cache, 0), kNewLimit);
   EXPECT_EQ(cache.Unallocated(0), kNewLimit);
-
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, TakeAvailableLeavesDebtInPlace) {
@@ -2374,8 +2778,6 @@ TEST(CpuCacheTest, TakeAvailableLeavesDebtInPlace) {
   EXPECT_EQ(CpuCachePeer::TakeAvailable(cache, 0), kNewLimit);
   EXPECT_EQ(CpuCachePeer::Available(cache, 0), 0);
   CpuCachePeer::AddToAvailable(cache, 0, kNewLimit);
-
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, SetCacheLimitRetriesAvailableUnderResizeLock) {
@@ -2414,8 +2816,6 @@ TEST(CpuCacheTest, SetCacheLimitRetriesAvailableUnderResizeLock) {
   EXPECT_EQ(cache.Allocated(0), allocated);
   EXPECT_EQ(cache.Unallocated(0), kNewLimit - allocated);
   EXPECT_EQ(cache.GetNumDrains(0), 0);
-
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, StressSetCacheLimit) {
@@ -2429,6 +2829,11 @@ TEST(CpuCacheTest, StressSetCacheLimit) {
   cache.SetCacheLimit(kLimits[2]);
   cache.Activate();
 
+  if (cache.forwarder().capacity_pi() ==
+      tcmalloc_internal::CapacityControlMode::kPI) {
+    GTEST_SKIP() << "Cache limits are not used under the PI controller";
+  }
+
   std::atomic<bool> stop(false);
   std::vector<std::thread> workers;
   const int n_threads = NumStressThreads();
@@ -2440,7 +2845,7 @@ TEST(CpuCacheTest, StressSetCacheLimit) {
   std::thread background([&]() {
     while (!stop.load(std::memory_order_acquire)) {
       cache.ShuffleCpuCaches();
-      cache.ResizeSizeClasses();
+      cache.ResizeSizeClassesClassic();
       cache.TryDrainingCaches();
     }
   });
@@ -2477,8 +2882,6 @@ TEST(CpuCacheTest, StressSetCacheLimit) {
     EXPECT_EQ(cache.Allocated(cpu), 0);
     EXPECT_EQ(CpuCachePeer::Available(cache, cpu), 0);
   }
-
-  cache.Deactivate();
 }
 
 TEST(TouchedCpus, SingleThreaded) {
@@ -2494,7 +2897,6 @@ TEST(TouchedCpus, SingleThreaded) {
   {
     const std::vector<int> allowed = tcmalloc_internal::AllowedCpus();
     if (allowed.empty()) {
-      cache.Deactivate();
       return;
     }
     const int kCpuId = allowed[0];
@@ -2551,11 +2953,10 @@ TEST(TouchedCpus, SingleThreaded) {
       EXPECT_THAT(unique_vcpus, testing::SizeIs(after_allocate_deallocate));
     }
   }
-
-  cache.Deactivate();
 }
 
-TEST(TouchedCpus, Multithreaded) {
+// Faked CPU ids: a real id can change between being read and the allocation.
+TEST(TouchedCpus, MultipleCpus) {
   if (!subtle::percpu::IsFast()) {
     return;
   }
@@ -2564,54 +2965,20 @@ TEST(TouchedCpus, Multithreaded) {
   cache.Init();
   cache.Activate();
 
-  ThreadManager threads;
-  constexpr int kThreads = 10;
-  std::vector<absl::flat_hash_set<int>> seen;
-  seen.resize(kThreads);
-  for (auto& t : seen) {
-    t.reserve(NumCPUs());
-  }
-
-  threads.Start(10, [&](int thread_id) {
-    ASSERT_TRUE(subtle::percpu::IsFast());
-
+  const int kCpus = std::min(NumCPUs(), 10);
+  ScopedFakeCpuId fake_cpu_id(0);
+  for (int cpu = 0; cpu < kCpus; ++cpu) {
+    fake_cpu_id.SwitchTo(cpu);
 #if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ
-    const int cpu_id_start =
-        subtle::percpu::TcmallocTest::VirtualCpuSynchronize();
-#else
-    const int cpu_id_start = subtle::percpu::GetRealCpu();
+    // A faked id switch does not invalidate the cached slab.
+    subtle::percpu::tcmalloc_slabs = 0;
 #endif
-
     void* ptr = cache.Allocate(1);
     cache.Deallocate(ptr, 1);
-
-#if TCMALLOC_INTERNAL_PERCPU_USE_RSEQ
-    const int cpu_id_end =
-        subtle::percpu::TcmallocTest::VirtualCpuSynchronize();
-#else
-    const int cpu_id_end = subtle::percpu::GetRealCpu();
-#endif
-    seen[thread_id].insert(cpu_id_start);
-    seen[thread_id].insert(cpu_id_end);
-  });
-
-  absl::SleepFor(absl::Milliseconds(100));
-
-  threads.Stop();
-
-  const int touched = cache.CountTouchedCpus();
-  const int max_id = cache.MaxTouchedCpu();
-
-  absl::btree_set<int> all;
-  for (const auto& t : seen) {
-    all.insert(t.begin(), t.end());
   }
 
-  ASSERT_FALSE(all.empty());
-  EXPECT_THAT(all, testing::SizeIs(testing::Eq(touched)));
-  EXPECT_EQ(*all.rbegin() + 1, max_id);
-
-  cache.Deactivate();
+  EXPECT_EQ(cache.CountTouchedCpus(), kCpus);
+  EXPECT_EQ(cache.MaxTouchedCpu(), kCpus);
 }
 
 TEST(CpuCacheTest, TargetOverflowRefillCount) {
@@ -2656,7 +3023,6 @@ TEST(CpuCacheTest, NamedVma) {
   const auto shift =
       subtle::percpu::ToShiftType(CpuCachePeer::GetSlabShift(cache));
   if (subtle::percpu::GetSlabsAllocSize(shift, NumCPUs()) < 2 * kHugePageSize) {
-    cache.Deactivate();
     GTEST_SKIP() << "Not enough CPUs to run test";
   }
 
@@ -2675,7 +3041,6 @@ TEST(CpuCacheTest, NamedVma) {
     }
   }
   EXPECT_TRUE(found_active);
-  cache.Deactivate();
 }
 
 TEST(CpuCacheTest, PartitionShift) {

@@ -36,165 +36,168 @@
 
 extern "C" {
 
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalMalloc(
-    size_t size) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalFree(void* ptr) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalFreeSized(void* ptr, size_t size) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalFreeAlignedSized(void* ptr, size_t align,
-                                                       size_t size) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalSdallocx(void* ptr, size_t size,
-                                               int flags) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalRealloc(
-    void* ptr, size_t size) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalReallocArray(
-    void* ptr, size_t n, size_t size) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalCalloc(
-    size_t n, size_t size) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalCfree(void* ptr) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalMalloc(size_t size) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalFree(void* ptr) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalFreeSized(void* ptr, size_t size) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalFreeAlignedSized(void* ptr, size_t align,
+                                          size_t size) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalSdallocx(void* ptr, size_t size, int flags) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalRealloc(void* ptr, size_t size) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalReallocArray(void* ptr, size_t n,
+                                       size_t size) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalCalloc(size_t n, size_t size) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalCfree(void* ptr) noexcept;
 
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalAlignedAlloc(
-    size_t align, size_t size) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalMemalign(
-    size_t align, size_t size) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] int TCMallocInternalPosixMemalign(
-    void** ptr, size_t align, size_t size) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalValloc(
-    size_t size) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalPvalloc(
-    size_t size) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalAlignedAlloc(size_t align, size_t size) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalMemalign(size_t align, size_t size) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    int TCMallocInternalPosixMemalign(void** ptr, size_t align,
+                                      size_t size) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalValloc(size_t size) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalPvalloc(size_t size) noexcept;
 
-[[maybe_unused]] void TCMallocInternalMallocStats(void) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] int TCMallocInternalMallocTrim(size_t pad) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] int TCMallocInternalMallOpt(int cmd, int value) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalMallocStats(void) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    int TCMallocInternalMallocTrim(size_t pad) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    int TCMallocInternalMallOpt(int cmd, int value) noexcept;
 #if defined(TCMALLOC_HAVE_STRUCT_MALLINFO)
-[[maybe_unused]] [[nodiscard]] struct mallinfo TCMallocInternalMallInfo(
-    void) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    struct mallinfo TCMallocInternalMallInfo(void) noexcept;
 #endif
 #if defined(TCMALLOC_HAVE_STRUCT_MALLINFO2)
-[[maybe_unused]] [[nodiscard]] struct mallinfo2 TCMallocInternalMallInfo2(
-    void) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    struct mallinfo2 TCMallocInternalMallInfo2(void) noexcept;
 #endif
-[[maybe_unused]] int TCMallocInternalMallocInfo(int opts, FILE* fp) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    int TCMallocInternalMallocInfo(int opts, FILE* fp) noexcept;
 
-[[maybe_unused]] [[nodiscard]] alloc_result_t TCMallocInternalAllocAtLeast(
-    size_t min_size) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] alloc_result_t
-TCMallocInternalAlignedAllocAtLeast(size_t alignment, size_t min_size) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)
+    alloc_result_t TCMallocInternalAllocAtLeast(size_t min_size) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)
+    alloc_result_t
+    TCMallocInternalAlignedAllocAtLeast(size_t alignment,
+                                        size_t min_size) noexcept;
 
 // This is an alias for MallocExtension::GetAllocatedSize().
 // It is equivalent to
 //    OS X: malloc_size()
 //    glibc: malloc_usable_size()
 //    Windows: _msize()
-[[maybe_unused]] [[nodiscard]] size_t TCMallocInternalMallocSize(
-    void* ptr) noexcept ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc) size_t
+    TCMallocInternalMallocSize(void* ptr) noexcept;
 
 #ifdef __cplusplus
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNew(size_t size)
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewAligned(
-    size_t size, std::align_val_t alignment)
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewNothrow(
-    size_t size, const std::nothrow_t&) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewAlignedNothrow(
-    size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewHotCold(
-    size_t size, tcmalloc::hot_cold_t hot_cold)
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewAlignedHotCold(
-    size_t size, std::align_val_t alignment, tcmalloc::hot_cold_t hot_cold)
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewHotColdNothrow(
-    size_t size, const std::nothrow_t&, tcmalloc::hot_cold_t hot_cold) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewAlignedHotColdNothrow(
-    size_t size, std::align_val_t alignment, const std::nothrow_t&,
-    tcmalloc::hot_cold_t hot_cold) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDelete(void* p) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDeleteAligned(
-    void* p, std::align_val_t alignment) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDeleteSized(void* p, size_t size) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDeleteSizedAligned(
-    void* p, size_t t, std::align_val_t alignment) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDeleteNothrow(
-    void* p, const std::nothrow_t&) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDeleteAlignedNothrow(
-    void* p, std::align_val_t alignment, const std::nothrow_t&) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewArray(size_t size)
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewArrayAligned(
-    size_t size, std::align_val_t alignment)
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewArrayNothrow(
-    size_t size, const std::nothrow_t&) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewArrayAlignedNothrow(
-    size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNew(size_t size);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewAligned(size_t size, std::align_val_t alignment);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewNothrow(size_t size,
+                                     const std::nothrow_t&) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewAlignedNothrow(size_t size,
+                                            std::align_val_t alignment,
+                                            const std::nothrow_t&) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewHotCold(size_t size,
+                                     tcmalloc::hot_cold_t hot_cold);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewAlignedHotCold(size_t size,
+                                            std::align_val_t alignment,
+                                            tcmalloc::hot_cold_t hot_cold);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewHotColdNothrow(
+        size_t size, const std::nothrow_t&,
+        tcmalloc::hot_cold_t hot_cold) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewAlignedHotColdNothrow(
+        size_t size, std::align_val_t alignment, const std::nothrow_t&,
+        tcmalloc::hot_cold_t hot_cold) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDelete(void* p) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteAligned(void* p,
+                                       std::align_val_t alignment) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteSized(void* p, size_t size) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteSizedAligned(
+        void* p, size_t t, std::align_val_t alignment) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteNothrow(void* p, const std::nothrow_t&) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteAlignedNothrow(void* p,
+                                              std::align_val_t alignment,
+                                              const std::nothrow_t&) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewArray(size_t size);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewArrayAligned(size_t size,
+                                          std::align_val_t alignment);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewArrayNothrow(size_t size,
+                                          const std::nothrow_t&) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewArrayAlignedNothrow(
+        size_t size, std::align_val_t alignment,
+        const std::nothrow_t&) noexcept;
 
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewArrayHotCold(
-    size_t size, tcmalloc::hot_cold_t hot_cold)
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewArrayHotCold(size_t size,
+                                          tcmalloc::hot_cold_t hot_cold);
 
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewArrayAlignedHotCold(
-    size_t size, std::align_val_t alignment, tcmalloc::hot_cold_t hot_cold)
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewArrayAlignedHotCold(size_t size,
+                                                 std::align_val_t alignment,
+                                                 tcmalloc::hot_cold_t hot_cold);
 
-[[maybe_unused]] [[nodiscard]] void* TCMallocInternalNewArrayHotColdNothrow(
-    size_t size, const std::nothrow_t& nt,
-    tcmalloc::hot_cold_t hot_cold) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewArrayHotColdNothrow(
+        size_t size, const std::nothrow_t& nt,
+        tcmalloc::hot_cold_t hot_cold) noexcept;
 
-[[maybe_unused]] [[nodiscard]] void*
-TCMallocInternalNewArrayAlignedHotColdNothrow(
-    size_t size, std::align_val_t alignment, const std::nothrow_t& nt,
-    tcmalloc::hot_cold_t hot_cold) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void* TCMallocInternalNewArrayAlignedHotColdNothrow(
+        size_t size, std::align_val_t alignment, const std::nothrow_t& nt,
+        tcmalloc::hot_cold_t hot_cold) noexcept;
 
-[[maybe_unused]] void TCMallocInternalDeleteArray(void* p) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDeleteArrayAligned(
-    void* p, std::align_val_t alignment) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDeleteArraySized(void* p,
-                                                       size_t size) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDeleteArraySizedAligned(
-    void* p, size_t t, std::align_val_t alignment) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDeleteArrayNothrow(
-    void* p, const std::nothrow_t&) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] void TCMallocInternalDeleteArrayAlignedNothrow(
-    void* p, std::align_val_t alignment, const std::nothrow_t&) noexcept
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] __sized_ptr_t TCMallocInternalSizeReturningNew(
-    size_t size) ABSL_ATTRIBUTE_SECTION(google_malloc);
-[[maybe_unused]] [[nodiscard]] __sized_ptr_t
-TCMallocInternalSizeReturningNewAligned(size_t size, std::align_val_t alignment)
-    ABSL_ATTRIBUTE_SECTION(google_malloc);
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteArray(void* p) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteArrayAligned(
+        void* p, std::align_val_t alignment) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteArraySized(void* p, size_t size) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteArraySizedAligned(
+        void* p, size_t t, std::align_val_t alignment) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteArrayNothrow(void* p,
+                                            const std::nothrow_t&) noexcept;
+[[maybe_unused]] ABSL_ATTRIBUTE_SECTION(google_malloc)  //
+    void TCMallocInternalDeleteArrayAlignedNothrow(
+        void* p, std::align_val_t alignment, const std::nothrow_t&) noexcept;
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)
+    __sized_ptr_t TCMallocInternalSizeReturningNew(size_t size);
+[[maybe_unused]] [[nodiscard]] ABSL_ATTRIBUTE_SECTION(google_malloc)
+    __sized_ptr_t
+    TCMallocInternalSizeReturningNewAligned(size_t size,
+                                            std::align_val_t alignment);
 
 #endif
 
@@ -202,57 +205,70 @@ TCMallocInternalSizeReturningNewAligned(size_t size, std::align_val_t alignment)
 // Partitioned Variants for Clang's -fsanitize=alloc-token.
 //
 
-#define DECLARE_ALLOC_TOKEN_NEW(id)                                          \
-  void* __alloc_token_##id##__Znwm(size_t);                                  \
-  void* __alloc_token_##id##__Znam(size_t);                                  \
-  void* __alloc_token_##id##__ZnwmRKSt9nothrow_t(                            \
-      size_t size, const std::nothrow_t&) noexcept;                          \
-  void* __alloc_token_##id##__ZnamRKSt9nothrow_t(                            \
-      size_t size, const std::nothrow_t&) noexcept;                          \
-  void* __alloc_token_##id##__ZnwmSt11align_val_t(size_t, std::align_val_t); \
-  void* __alloc_token_##id##__ZnamSt11align_val_t(size_t, std::align_val_t); \
-  void* __alloc_token_##id##__ZnwmSt11align_val_tRKSt9nothrow_t(             \
-      size_t, std::align_val_t, const std::nothrow_t&) noexcept;             \
-  void* __alloc_token_##id##__ZnamSt11align_val_tRKSt9nothrow_t(             \
+#define DECLARE_ALLOC_TOKEN_NEW(id)                                       \
+  void* TCMallocInternal_alloc_token_##id##__Znwm(size_t);                \
+  void* TCMallocInternal_alloc_token_##id##__Znam(size_t);                \
+  void* TCMallocInternal_alloc_token_##id##__ZnwmRKSt9nothrow_t(          \
+      size_t size, const std::nothrow_t&) noexcept;                       \
+  void* TCMallocInternal_alloc_token_##id##__ZnamRKSt9nothrow_t(          \
+      size_t size, const std::nothrow_t&) noexcept;                       \
+  void* TCMallocInternal_alloc_token_##id##__ZnwmSt11align_val_t(         \
+      size_t, std::align_val_t);                                          \
+  void* TCMallocInternal_alloc_token_##id##__ZnamSt11align_val_t(         \
+      size_t, std::align_val_t);                                          \
+  void*                                                                   \
+  TCMallocInternal_alloc_token_##id##__ZnwmSt11align_val_tRKSt9nothrow_t( \
+      size_t, std::align_val_t, const std::nothrow_t&) noexcept;          \
+  void*                                                                   \
+  TCMallocInternal_alloc_token_##id##__ZnamSt11align_val_tRKSt9nothrow_t( \
       size_t, std::align_val_t, const std::nothrow_t&) noexcept;
 
-#ifndef TCMALLOC_INTERNAL_METHODS_ONLY
-#define DECLARE_ALLOC_TOKEN_NEW_EXTENSION(id)                                  \
-  void* __alloc_token_##id##__Znwm12__hot_cold_t(size_t, __hot_cold_t);        \
-  void* __alloc_token_##id##__ZnwmRKSt9nothrow_t12__hot_cold_t(                \
-      size_t, const std::nothrow_t&, __hot_cold_t) noexcept;                   \
-  void* __alloc_token_##id##__ZnwmSt11align_val_t12__hot_cold_t(               \
-      size_t, std::align_val_t, __hot_cold_t);                                 \
-  void* __alloc_token_##id##__ZnwmSt11align_val_tRKSt9nothrow_t12__hot_cold_t( \
-      size_t, std::align_val_t, const std::nothrow_t&, __hot_cold_t) noexcept; \
-  void* __alloc_token_##id##__Znam12__hot_cold_t(size_t, __hot_cold_t);        \
-  void* __alloc_token_##id##__ZnamRKSt9nothrow_t12__hot_cold_t(                \
-      size_t, const std::nothrow_t&, __hot_cold_t) noexcept;                   \
-  void* __alloc_token_##id##__ZnamSt11align_val_t12__hot_cold_t(               \
-      size_t, std::align_val_t, __hot_cold_t);                                 \
-  void* __alloc_token_##id##__ZnamSt11align_val_tRKSt9nothrow_t12__hot_cold_t( \
-      size_t, std::align_val_t, const std::nothrow_t&, __hot_cold_t) noexcept; \
-  __sized_ptr_t __alloc_token_##id##___size_returning_new(size_t);             \
-  __sized_ptr_t __alloc_token_##id##___size_returning_new_aligned(             \
-      size_t, std::align_val_t);                                               \
-  __sized_ptr_t __alloc_token_##id##___size_returning_new_hot_cold(            \
-      size_t, __hot_cold_t);                                                   \
-  __sized_ptr_t __alloc_token_##id##___size_returning_new_aligned_hot_cold(    \
+#define DECLARE_ALLOC_TOKEN_NEW_EXTENSION(id)                                           \
+  void* TCMallocInternal_alloc_token_##id##__Znwm12__hot_cold_t(size_t,                 \
+                                                                __hot_cold_t);          \
+  void* TCMallocInternal_alloc_token_##id##__ZnwmRKSt9nothrow_t12__hot_cold_t(          \
+      size_t, const std::nothrow_t&, __hot_cold_t) noexcept;                            \
+  void*                                                                                 \
+  TCMallocInternal_alloc_token_##id##__ZnwmSt11align_val_t12__hot_cold_t(               \
+      size_t, std::align_val_t, __hot_cold_t);                                          \
+  void*                                                                                 \
+  TCMallocInternal_alloc_token_##id##__ZnwmSt11align_val_tRKSt9nothrow_t12__hot_cold_t( \
+      size_t, std::align_val_t, const std::nothrow_t&, __hot_cold_t) noexcept;          \
+  void* TCMallocInternal_alloc_token_##id##__Znam12__hot_cold_t(size_t,                 \
+                                                                __hot_cold_t);          \
+  void* TCMallocInternal_alloc_token_##id##__ZnamRKSt9nothrow_t12__hot_cold_t(          \
+      size_t, const std::nothrow_t&, __hot_cold_t) noexcept;                            \
+  void*                                                                                 \
+  TCMallocInternal_alloc_token_##id##__ZnamSt11align_val_t12__hot_cold_t(               \
+      size_t, std::align_val_t, __hot_cold_t);                                          \
+  void*                                                                                 \
+  TCMallocInternal_alloc_token_##id##__ZnamSt11align_val_tRKSt9nothrow_t12__hot_cold_t( \
+      size_t, std::align_val_t, const std::nothrow_t&, __hot_cold_t) noexcept;          \
+  __sized_ptr_t TCMallocInternal_alloc_token_##id##___size_returning_new(               \
+      size_t);                                                                          \
+  __sized_ptr_t                                                                         \
+  TCMallocInternal_alloc_token_##id##___size_returning_new_aligned(                     \
+      size_t, std::align_val_t);                                                        \
+  __sized_ptr_t                                                                         \
+  TCMallocInternal_alloc_token_##id##___size_returning_new_hot_cold(                    \
+      size_t, __hot_cold_t);                                                            \
+  __sized_ptr_t                                                                         \
+  TCMallocInternal_alloc_token_##id##___size_returning_new_aligned_hot_cold(            \
       size_t, std::align_val_t, __hot_cold_t);
-#else
-#define DECLARE_ALLOC_TOKEN_NEW_EXTENSION(id)
-#endif  // TCMALLOC_INTERNAL_METHODS_ONLY
 
-#define DECLARE_ALLOC_TOKEN_STDLIB(id)                                     \
-  void* __alloc_token_##id##_malloc(size_t) noexcept;                      \
-  void* __alloc_token_##id##_realloc(void*, size_t) noexcept;              \
-  void* __alloc_token_##id##_reallocarray(void*, size_t, size_t) noexcept; \
-  void* __alloc_token_##id##_calloc(size_t, size_t) noexcept;              \
-  void* __alloc_token_##id##_memalign(size_t, size_t) noexcept;            \
-  void* __alloc_token_##id##_aligned_alloc(size_t, size_t) noexcept;       \
-  void* __alloc_token_##id##_valloc(size_t) noexcept;                      \
-  void* __alloc_token_##id##_pvalloc(size_t) noexcept;                     \
-  int __alloc_token_##id##_posix_memalign(void**, size_t, size_t) noexcept;
+#define DECLARE_ALLOC_TOKEN_STDLIB(id)                                         \
+  void* TCMallocInternal_alloc_token_##id##_malloc(size_t) noexcept;           \
+  void* TCMallocInternal_alloc_token_##id##_realloc(void*, size_t) noexcept;   \
+  void* TCMallocInternal_alloc_token_##id##_reallocarray(void*, size_t,        \
+                                                         size_t) noexcept;     \
+  void* TCMallocInternal_alloc_token_##id##_calloc(size_t, size_t) noexcept;   \
+  void* TCMallocInternal_alloc_token_##id##_memalign(size_t, size_t) noexcept; \
+  void* TCMallocInternal_alloc_token_##id##_aligned_alloc(size_t,              \
+                                                          size_t) noexcept;    \
+  void* TCMallocInternal_alloc_token_##id##_valloc(size_t) noexcept;           \
+  void* TCMallocInternal_alloc_token_##id##_pvalloc(size_t) noexcept;          \
+  int TCMallocInternal_alloc_token_##id##_posix_memalign(void**, size_t,       \
+                                                         size_t) noexcept;
 
 #define DECLARE_ALLOC_TOKEN_VARIANTS(id) \
   DECLARE_ALLOC_TOKEN_NEW(id)            \

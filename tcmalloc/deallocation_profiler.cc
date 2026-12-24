@@ -95,6 +95,7 @@ struct DeallocationSampleRecord {
   int l3_id = -1;
   int numa_id = -1;
   pid_t thread_id = 0;
+  bool is_dealloc = false;
 
   template <typename H>
   friend H AbslHashValue(H h, const DeallocationSampleRecord& c) {
@@ -521,11 +522,11 @@ class DeallocationProfiler {
 
     allocation.stack_trace = stack_trace;
     // TODO(mmaas): Do we need to worry about b/65384231 anymore?
-    allocation.cpu_id = tcmalloc_internal::subtle::percpu::GetRealCpu();
-    allocation.vcpu_id = tcmalloc_internal::subtle::percpu::VirtualCpu::get();
+    allocation.cpu_id = stack_trace.cpu_id;
+    allocation.vcpu_id = stack_trace.vcpu_id;
     allocation.l3_id = GetL3Id(allocation.cpu_id);
     allocation.numa_id = GetNumaId(allocation.cpu_id);
-    allocation.thread_id = absl::base_internal::GetTID();
+    allocation.thread_id = stack_trace.thread_id;
   }
 
   void ReportFree(tcmalloc_internal::AllocHandle handle,
@@ -568,7 +569,8 @@ class DeallocationProfiler {
   }
 };
 
-void DeallocationProfilerList::Add(DeallocationProfiler* profiler) {
+void DeallocationProfilerList::Add(
+    DeallocationProfiler* absl_nonnull profiler) {
   AllocationGuardSpinLockHolder h(profilers_lock_);
   profiler->next_ = first_.load(std::memory_order_relaxed);
   first_.store(profiler, std::memory_order_release);
@@ -582,7 +584,8 @@ void DeallocationProfilerList::Add(DeallocationProfiler* profiler) {
 }
 
 // This list is very short and we're nowhere near a hot path, just walk
-void DeallocationProfilerList::Remove(DeallocationProfiler* profiler) {
+void DeallocationProfilerList::Remove(
+    DeallocationProfiler* absl_nonnull profiler) {
   AllocationGuardSpinLockHolder h(profilers_lock_);
   DeallocationProfiler* cur = first_.load(std::memory_order_relaxed);
   if (cur == profiler) {
@@ -679,6 +682,7 @@ void DeallocationProfiler::DeallocationStackTraceTable::AddTrace(
         // - Left-censored events are only passed to ReportFree as
         //   alloc_handle-s, i.e. we can't know the allocated_size.
         events_.back().stack_trace.allocated_size = 0;
+        events_.back().is_dealloc = true;
       }
     }
     return;
@@ -748,9 +752,7 @@ void DeallocationProfiler::DeallocationStackTraceTable::Iterate(
   if (mode_ == Mode::kEventTrace) {
     for (const auto& r : events_) {
       tcmalloc::Profile::Sample s = ToSample(r.stack_trace);
-      // Allocations have allocated_size > 0;
-      // Deallocations (matched and left-censored) have allocated_size == 0.
-      s.count = r.stack_trace.allocated_size > 0 ? 1 : -1;
+      s.count = r.is_dealloc ? -1 : 1;
       s.sum = r.stack_trace.allocated_size;
       s.allocation_time = r.stack_trace.allocation_time;
       s.alloc_handle = r.stack_trace.sampled_alloc_handle;

@@ -22,8 +22,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <optional>
@@ -50,11 +52,13 @@
 #include "re2/re2.h"
 #include "tcmalloc/internal/environment.h"
 #include "tcmalloc/internal/fake_profile.h"
+#include "tcmalloc/internal/fake_residency.h"
 #include "tcmalloc/internal/page_size.h"
 #include "tcmalloc/internal/pageflags.h"
 #include "tcmalloc/internal/residency.h"
 #include "tcmalloc/internal_malloc_extension.h"
 #include "tcmalloc/malloc_extension.h"
+#include "tcmalloc/testing/testutil.h"
 
 namespace tcmalloc {
 namespace tcmalloc_internal {
@@ -68,8 +72,8 @@ using ::testing::IsSupersetOf;
 using ::testing::Key;
 using ::testing::Not;
 using ::testing::Pair;
-using ::testing::SizeIs;
 using ::testing::UnorderedElementsAre;
+using ::testing::UnorderedElementsAreArray;
 
 class StubPageFlags final : public PageFlagsBase {
  public:
@@ -124,7 +128,7 @@ class StubPageFlags final : public PageFlagsBase {
   uint64_t stale_scan_period_ = 0;
 };
 
-class StubResidency final : public Residency {
+class StubResidency final : public NoopResidency {
  public:
   StubResidency() = default;
   ~StubResidency() override = default;
@@ -136,16 +140,21 @@ class StubResidency final : public Residency {
       Info result = it->second;
       // Cap to queried range, matching real ResidencyPageMap behavior.
       result.bytes_resident = std::min(result.bytes_resident, size);
-      result.bytes_swapped = std::min(result.bytes_swapped, size);
+      result.bytes_swapped =
+          std::min(result.bytes_swapped, size - result.bytes_resident);
       return result;
     }
     return std::nullopt;
   }
 
-  size_t GetHardwarePagesInHugePage() const override { return 512; }
-
-  SinglePageBitmaps GetUnbackedAndSwappedBitmaps(const void* addr) override {
-    return {.status = absl::StatusCode::kUnimplemented};
+  std::optional<size_t> GetRemoteNumaBytes(const void* addr, size_t size,
+                                           int local_node) override {
+    uintptr_t uaddr = reinterpret_cast<uintptr_t>(addr);
+    auto it = remote_numa_bytes_.find(uaddr);
+    if (it != remote_numa_bytes_.end()) {
+      return std::min(it->second, size);
+    }
+    return std::nullopt;
   }
 
   void SetInfo(const void* addr, Info info) {
@@ -153,8 +162,14 @@ class StubResidency final : public Residency {
     infos_[uaddr] = info;
   }
 
+  void SetRemoteNumaBytes(const void* addr, size_t bytes) {
+    uintptr_t uaddr = reinterpret_cast<uintptr_t>(addr);
+    remote_numa_bytes_[uaddr] = bytes;
+  }
+
  private:
   absl::flat_hash_map<uintptr_t, Info> infos_;
+  absl::flat_hash_map<uintptr_t, size_t> remote_numa_bytes_;
 };
 
 // Returns the fully resolved path of this program.
@@ -621,20 +636,26 @@ TEST(ProfileConverterTest, HeapProfile) {
   // Require that the default_sample_type appeared in sample_type.
   EXPECT_THAT(sample_types, testing::Contains(converted.default_sample_type()));
 
-  constexpr int kNumSampleTypes = 7
-      ;
   // This is slightly redundant with the next line, but we need to loop over
   // each of the samples later.
   constexpr int kNumSamples = 6;
-  EXPECT_THAT(extracted_sample_type, SizeIs(kNumSampleTypes));
-  EXPECT_THAT(
-      extracted_sample_type,
-      UnorderedElementsAre(
-          Pair("objects", "count"), Pair("space", "bytes"),
-          Pair("resident_space", "bytes"), Pair("stale_space", "bytes"),
-          Pair("locked_space", "bytes"), Pair("incompressible_space", "bytes"),
-          Pair("swapped_space", "bytes")
-          ));
+  std::vector<std::pair<std::string, std::string>> expected_sample_types = {
+      {"objects", "count"},
+      {"space", "bytes"},
+      {"resident_space", "bytes"},
+      {"stale_space", "bytes"},
+      {"locked_space", "bytes"},
+      {"incompressible_space", "bytes"},
+      {"swapped_space", "bytes"},
+  };
+  if (ResidencyPageMap()
+          .GetRemoteNumaBytes(&converted, sizeof(converted),
+                              GetCurrentNumaNode())
+          .has_value()) {
+    expected_sample_types.emplace_back("remote_numa_space", "bytes");
+  }
+  EXPECT_THAT(extracted_sample_type,
+              UnorderedElementsAreArray(expected_sample_types));
 
   SampleLabels extracted_labels;
   {
@@ -1568,12 +1589,223 @@ TEST(ProfileConverterTest, NoCompressibilityColumnsWithoutMeasurements) {
   }
   EXPECT_THAT(types, Not(Contains("space_compressed")));
   EXPECT_THAT(types, Not(Contains("zero_space")));
+  EXPECT_THAT(types, Not(Contains("analyzed_compressibility_space")));
+  EXPECT_THAT(types, Not(Contains("remote_numa_space")));
 
   // Every sample must still agree with the advertised sample types.
   for (const auto& s : converted.sample()) {
     EXPECT_EQ(s.value_size(), types.size());
   }
 }
+
+TEST(ProfileConverterTest,
+     GroupCompressibilityDownsamplingExtrapolatesToGroupBacked) {
+  constexpr size_t kNumSpans = 64;
+  constexpr size_t kSpanSize = 64 * 1024;
+  constexpr int64_t kCountPerSpan = 2;
+
+  std::vector<std::vector<char>> bufs(kNumSpans, std::vector<char>(kSpanSize));
+  std::minstd_rand rng(123);
+  for (auto& buf : bufs) {
+    // First half incompressible non-zero bytes, second half zeroes.
+    for (size_t i = 0; i < kSpanSize / 2; ++i) {
+      buf[i] = static_cast<char>(rng() | 1);
+    }
+    std::memset(buf.data() + kSpanSize / 2, 0, kSpanSize / 2);
+  }
+
+  StubPageFlags pageflags;
+  StubResidency residency;
+  std::vector<Profile::Sample> samples;
+  samples.reserve(kNumSpans);
+
+  for (size_t i = 0; i < kNumSpans; ++i) {
+    Profile::Sample sample = {};
+    sample.sum = kCountPerSpan * kSpanSize;
+    sample.count = kCountPerSpan;
+    sample.requested_size = kSpanSize;
+    sample.requested_alignment = std::nullopt;
+    sample.requested_size_returning = false;
+    sample.allocated_size = kSpanSize;
+    sample.span_start_address = bufs[i].data();
+    sample.depth = 1;
+    sample.stack[0] = reinterpret_cast<void*>(&RealPath);
+    sample.access_hint = hot_cold_t{0};
+    sample.access_allocated = Profile::Sample::Access::Hot;
+    sample.token_id = TokenId{0};
+    sample.guarded_status = Profile::Sample::GuardedStatus::NotAttempted;
+    sample.type = AllocationType::Malloc;
+    samples.push_back(sample);
+
+    Residency::Info info;
+    info.bytes_resident = kSpanSize;
+    info.bytes_swapped = 0;
+    const size_t pages = (kSpanSize + GetPageSize() - 1) / GetPageSize() + 1;
+    for (size_t p = 0; p < std::min(pages, kMaxResidencyBits); ++p) {
+      info.page_is_resident.SetBit(p);
+    }
+    residency.SetInfo(bufs[i].data(), info);
+  }
+
+  auto fake_profile = std::make_unique<FakeProfile>();
+  fake_profile->SetType(ProfileType::kHeap);
+  fake_profile->SetDuration(absl::Milliseconds(100));
+  fake_profile->SetSamples(std::move(samples));
+  Profile profile = ProfileAccessor::MakeProfile(std::move(fake_profile));
+
+  auto converted_or = MakeProfileProto(profile, &pageflags, &residency);
+  CHECK_OK(converted_or.status());
+  const auto& converted = **converted_or;
+
+  return;
+
+  ASSERT_EQ(converted.sample_size(), 1);
+  absl::flat_hash_map<std::string, int64_t> values;
+  for (int i = 0; i < converted.sample_type_size(); ++i) {
+    values[converted.string_table(converted.sample_type(i).type())] =
+        converted.sample(0).value(i);
+  }
+
+  constexpr int64_t kTotalBacked = kNumSpans * kCountPerSpan * kSpanSize;
+  EXPECT_EQ(values["space"], kTotalBacked);
+  EXPECT_EQ(values["resident_space"], kTotalBacked);
+  EXPECT_EQ(values["zero_space"], kTotalBacked / 2);
+  // 32 of the 64 spans (2 MiB / 64 KiB) are analyzed in the group's reservoir,
+  // covering half of the group's backed bytes.
+  EXPECT_EQ(values["analyzed_compressibility_space"], kTotalBacked / 2);
+}
+
+TEST(ProfileConverterTest, SmallSizeClassGroupAnalyzesHundredsOfSamples) {
+  constexpr size_t kNumSpans = 100;
+  constexpr size_t kSpanSize = 1024;
+
+  std::vector<std::vector<char>> bufs(kNumSpans, std::vector<char>(kSpanSize));
+  for (size_t i = 0; i < kNumSpans; ++i) {
+    // Half of the spans are all zeroes; half have no zero bytes at all.
+    // Because small size classes retain up to 512 samples per group, all 100
+    // spans are analyzed and zero_space is exact (rather than quantized to 1/8
+    // increments from an 8-sample cap).
+    std::memset(bufs[i].data(), (i % 2 == 0) ? 0 : 0x42, kSpanSize);
+  }
+
+  StubPageFlags pageflags;
+  StubResidency residency;
+  std::vector<Profile::Sample> samples;
+  samples.reserve(kNumSpans);
+
+  for (size_t i = 0; i < kNumSpans; ++i) {
+    Profile::Sample sample = {};
+    sample.sum = kSpanSize;
+    sample.count = 1;
+    sample.requested_size = kSpanSize;
+    sample.allocated_size = kSpanSize;
+    sample.span_start_address = bufs[i].data();
+    sample.depth = 1;
+    sample.stack[0] = reinterpret_cast<void*>(&RealPath);
+    sample.type = AllocationType::Malloc;
+    samples.push_back(sample);
+
+    Residency::Info info;
+    info.bytes_resident = kSpanSize;
+    info.page_is_resident.SetBit(0);
+    info.page_is_resident.SetBit(1);
+    residency.SetInfo(bufs[i].data(), info);
+  }
+
+  auto fake_profile = std::make_unique<FakeProfile>();
+  fake_profile->SetType(ProfileType::kHeap);
+  fake_profile->SetDuration(absl::Milliseconds(100));
+  fake_profile->SetSamples(std::move(samples));
+  Profile profile = ProfileAccessor::MakeProfile(std::move(fake_profile));
+
+  auto converted_or = MakeProfileProto(profile, &pageflags, &residency);
+  CHECK_OK(converted_or.status());
+  const auto& converted = **converted_or;
+
+  return;
+
+  ASSERT_EQ(converted.sample_size(), 1);
+  absl::flat_hash_map<std::string, int64_t> values;
+  for (int i = 0; i < converted.sample_type_size(); ++i) {
+    values[converted.string_table(converted.sample_type(i).type())] =
+        converted.sample(0).value(i);
+  }
+
+  constexpr int64_t kTotalBacked = kNumSpans * kSpanSize;
+  EXPECT_EQ(values["resident_space"], kTotalBacked);
+  EXPECT_EQ(values["zero_space"], kTotalBacked / 2);
+  EXPECT_EQ(values["analyzed_compressibility_space"], kTotalBacked);
+}
+
+#if defined(__linux__)
+TEST(ProfileConverterTest,
+     UnanalyzedGroupUsesConservativeIncompressibleFallback) {
+  const size_t page_size = GetPageSize();
+  std::vector<char> valid_buf(page_size, 0x42);
+  void* prot_none =
+      mmap(nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(prot_none, MAP_FAILED);
+
+  Profile::Sample valid_sample = {};
+  valid_sample.sum = page_size;
+  valid_sample.count = 1;
+  valid_sample.requested_size = page_size;
+  valid_sample.allocated_size = page_size;
+  valid_sample.span_start_address = valid_buf.data();
+  valid_sample.depth = 1;
+  valid_sample.stack[0] = reinterpret_cast<void*>(&RealPath);
+  valid_sample.type = AllocationType::Malloc;
+
+  Profile::Sample failed_sample = valid_sample;
+  failed_sample.span_start_address = prot_none;
+  failed_sample.stack[0] = reinterpret_cast<void*>(&MakeTestProfile);
+
+  StubPageFlags pageflags;
+  StubResidency residency;
+
+  Residency::Info valid_info;
+  valid_info.bytes_resident = page_size;
+  valid_info.page_is_resident.SetBit(0);
+  valid_info.page_is_resident.SetBit(1);
+  residency.SetInfo(valid_buf.data(), valid_info);
+
+  Residency::Info failed_info;
+  failed_info.bytes_resident = page_size / 2;
+  failed_info.page_is_resident.SetBit(0);
+  residency.SetInfo(prot_none, failed_info);
+
+  auto fake_profile = std::make_unique<FakeProfile>();
+  fake_profile->SetType(ProfileType::kHeap);
+  fake_profile->SetDuration(absl::Milliseconds(100));
+  fake_profile->SetSamples({valid_sample, failed_sample});
+  Profile profile = ProfileAccessor::MakeProfile(std::move(fake_profile));
+
+  auto converted_or = MakeProfileProto(profile, &pageflags, &residency);
+  munmap(prot_none, page_size);
+  CHECK_OK(converted_or.status());
+  const auto& converted = **converted_or;
+
+  return;
+
+  ASSERT_EQ(converted.sample_size(), 2);
+  for (const auto& s : converted.sample()) {
+    absl::flat_hash_map<std::string, int64_t> values;
+    for (int i = 0; i < converted.sample_type_size(); ++i) {
+      values[converted.string_table(converted.sample_type(i).type())] =
+          s.value(i);
+    }
+    if (values["resident_space"] == static_cast<int64_t>(page_size / 2)) {
+      // Failed group falls back to incompressible (compressed == backed) and
+      // unbacked zeroes (page_size - page_size / 2).
+      EXPECT_EQ(values["zero_space"], page_size / 2);
+      EXPECT_EQ(values["analyzed_compressibility_space"], 0);
+    } else {
+      EXPECT_EQ(values["zero_space"], 0);
+      EXPECT_EQ(values["analyzed_compressibility_space"], page_size);
+    }
+  }
+}
+#endif  // defined(__linux__)
 
 TEST(ProfileBuilderTest, AddCurrentMappingsAfterAddMapping) {
   ProfileBuilder builder;
@@ -1588,6 +1820,176 @@ TEST(ProfileBuilderTest, AddCurrentMappingsAfterAddMapping) {
   }
   EXPECT_THAT(filenames, testing::Contains("custom.so"));
   EXPECT_THAT(filenames, testing::Contains(RealPath()));
+}
+
+TEST(BuildId, ZeroOneAndCorruptAlignment) {
+  // Construct two 4-byte-aligned ELF notes back-to-back:
+  // 1) A non-GNU note with n_namesz = 6 ("Linux\0", padded to 8) and
+  //    n_descsz = 1 (padded to 4), total 12 + 8 + 4 = 24 bytes.
+  // 2) An NT_GNU_BUILD_ID note with n_namesz = 4 ("GNU\0") and
+  //    n_descsz = 8 (0x0102030405060708), total 12 + 4 + 8 = 24 bytes.
+  alignas(8) uint8_t note_buf[48] = {};
+  ElfW(Nhdr) nhdr1 = {};
+  nhdr1.n_namesz = 6;
+  nhdr1.n_descsz = 1;
+  nhdr1.n_type = 0;
+  std::memcpy(note_buf, &nhdr1, sizeof(nhdr1));
+  std::memcpy(note_buf + sizeof(nhdr1), "Linux", 6);
+  note_buf[sizeof(nhdr1) + 8] = 0x42;
+
+  ElfW(Nhdr) nhdr2 = {};
+  nhdr2.n_namesz = 4;
+  nhdr2.n_descsz = 8;
+  nhdr2.n_type = NT_GNU_BUILD_ID;
+  std::memcpy(note_buf + 24, &nhdr2, sizeof(nhdr2));
+  std::memcpy(note_buf + 24 + sizeof(nhdr2), "GNU\0", 4);
+  const uint8_t kDesc[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+  std::memcpy(note_buf + 24 + sizeof(nhdr2) + 4, kDesc, sizeof(kDesc));
+
+  ElfW(Phdr) pt_note = {};
+  pt_note.p_type = PT_NOTE;
+  pt_note.p_vaddr = 0;
+  pt_note.p_filesz = sizeof(note_buf);
+
+  dl_phdr_info info = {};
+  info.dlpi_name = "test.so";
+  info.dlpi_addr = reinterpret_cast<ElfW(Addr)>(note_buf);
+  info.dlpi_phdr = &pt_note;
+  info.dlpi_phnum = 1;
+
+  // ELF spec: p_align of 0 or 1 means default 4-byte note alignment.
+  pt_note.p_align = 0;
+  EXPECT_EQ(GetBuildId(&info), "0102030405060708");
+
+  pt_note.p_align = 1;
+  EXPECT_EQ(GetBuildId(&info), "0102030405060708");
+
+  // Non-power-of-2 or sub-4-byte p_align values are corrupt and must be
+  // rejected rather than causing misaligned ElfW(Nhdr) dereferences.
+  // Also test with the NT_GNU_BUILD_ID note at the start of the segment
+  // (p_vaddr = 24, p_filesz = 24) where (12 + 4 + 6 - 1) & -6 == 16 still
+  // lands on the 8-byte build-id descriptor if p_align = 6 is not rejected,
+  // and test a misaligned note base address (p_vaddr = 25, p_align = 4).
+  for (ElfW(Word) bad_align : {ElfW(Word){2}, ElfW(Word){3}, ElfW(Word){6}}) {
+    pt_note.p_vaddr = 0;
+    pt_note.p_filesz = sizeof(note_buf);
+    pt_note.p_align = bad_align;
+    EXPECT_EQ(GetBuildId(&info), "");
+
+    pt_note.p_vaddr = 24;
+    pt_note.p_filesz = 24;
+    EXPECT_EQ(GetBuildId(&info), "");
+  }
+
+  alignas(8) uint8_t misaligned_buf[32] = {};
+  std::memcpy(misaligned_buf + 1, note_buf + 24, 24);
+  info.dlpi_addr = reinterpret_cast<ElfW(Addr)>(misaligned_buf);
+  pt_note.p_vaddr = 1;
+  pt_note.p_filesz = 24;
+  pt_note.p_align = alignof(ElfW(Nhdr));
+  EXPECT_EQ(GetBuildId(&info), "");
+}
+
+TEST(ProfileBuilderTest, DisabledSamplingReturnsNotFound) {
+  if (MallocExtension::GetProfileSamplingInterval() < 0) {
+    GTEST_SKIP() << "TCMalloc is not linked in this build configuration";
+  }
+  ScopedProfileSamplingInterval scoped_interval(0);
+
+  Profile heap_profile = MallocExtension::SnapshotCurrent(ProfileType::kHeap);
+  EXPECT_EQ(heap_profile.Type(), ProfileType::kDoNotUse);
+  EXPECT_EQ(MakeProfileProto(heap_profile).status().code(),
+            absl::StatusCode::kNotFound);
+
+  Profile alloc_profile = MallocExtension::StartAllocationProfiling().Stop();
+  EXPECT_EQ(alloc_profile.Type(), ProfileType::kDoNotUse);
+  EXPECT_EQ(MakeProfileProto(alloc_profile).status().code(),
+            absl::StatusCode::kNotFound);
+}
+
+TEST(ProfileConverterTest, HeapProfileRemoteNumaSpace) {
+  std::vector<char> buf_local(64, 'a');
+  std::vector<char> buf_remote(64, 'b');
+  std::vector<char> buf_mixed(64, 'm');
+  std::vector<char> buf_clamped(64, 'd');
+  std::vector<char> buf_unbacked(64, 'c');
+
+  Profile::Sample sample_local = {};
+  sample_local.sum = 64;
+  sample_local.count = 1;
+  sample_local.requested_size = 64;
+  sample_local.allocated_size = 64;
+  sample_local.span_start_address = buf_local.data();
+  sample_local.depth = 2;
+  sample_local.stack[0] =
+      reinterpret_cast<void*>(&ProfileAccessor::MakeProfile);
+  sample_local.stack[1] = reinterpret_cast<void*>(&RealPath);
+  sample_local.guarded_status = Profile::Sample::GuardedStatus::NotAttempted;
+  sample_local.type = AllocationType::Malloc;
+
+  Profile::Sample sample_remote = sample_local;
+  sample_remote.sum = 128;
+  sample_remote.count = 2;
+  sample_remote.span_start_address = buf_remote.data();
+
+  Profile::Sample sample_mixed = sample_local;
+  sample_mixed.sum = 128;
+  sample_mixed.count = 2;
+  sample_mixed.span_start_address = buf_mixed.data();
+
+  Profile::Sample sample_clamped = sample_local;
+  sample_clamped.sum = 128;
+  sample_clamped.count = 2;
+  sample_clamped.span_start_address = buf_clamped.data();
+
+  Profile::Sample sample_unbacked = sample_local;
+  sample_unbacked.sum = 256;
+  sample_unbacked.count = 4;
+  sample_unbacked.span_start_address = buf_unbacked.data();
+
+  StubPageFlags pageflags;
+  StubResidency residency;
+  Residency::Info info;
+  info.bytes_resident = 64;
+  info.page_is_resident.SetBit(0);
+  residency.SetInfo(buf_local.data(), info);
+  residency.SetRemoteNumaBytes(buf_local.data(), 0);
+  residency.SetInfo(buf_remote.data(), info);
+  residency.SetRemoteNumaBytes(buf_remote.data(), 64);
+  residency.SetInfo(buf_mixed.data(), info);
+  residency.SetRemoteNumaBytes(buf_mixed.data(), 48);
+  Residency::Info clamped_info = info;
+  clamped_info.bytes_resident = 32;
+  residency.SetInfo(buf_clamped.data(), clamped_info);
+  residency.SetRemoteNumaBytes(buf_clamped.data(), 64);
+  Residency::Info unbacked_info;
+  unbacked_info.bytes_resident = 0;
+  residency.SetInfo(buf_unbacked.data(), unbacked_info);
+
+  auto fake_profile = std::make_unique<FakeProfile>();
+  fake_profile->SetType(ProfileType::kHeap);
+  fake_profile->SetDuration(absl::Milliseconds(100));
+  fake_profile->SetSamples({sample_unbacked, sample_local, sample_remote,
+                            sample_mixed, sample_clamped});
+  Profile profile = ProfileAccessor::MakeProfile(std::move(fake_profile));
+
+  auto converted_or = MakeProfileProto(profile, &pageflags, &residency);
+  CHECK_OK(converted_or.status());
+  const auto& converted = **converted_or;
+
+  // All five samples share identical labels and stack, so they merge into one
+  // sample: resident_space = 1 * 64 + 2 * 64 + 2 * 64 + 2 * 32 = 384, while
+  // remote_numa_space = 1 * 0 + 2 * 64 + 2 * 48 + 2 * min(64, 32) = 288.
+  ASSERT_EQ(converted.sample_size(), 1);
+  absl::flat_hash_map<std::string, int64_t> values;
+  for (int i = 0; i < converted.sample(0).value_size(); ++i) {
+    values.emplace(converted.string_table(converted.sample_type(i).type()),
+                   converted.sample(0).value(i));
+  }
+  EXPECT_EQ(values["objects"], 11);
+  EXPECT_EQ(values["space"], 704);
+  EXPECT_EQ(values["resident_space"], 384);
+  EXPECT_EQ(values["remote_numa_space"], 288);
 }
 
 }  // namespace

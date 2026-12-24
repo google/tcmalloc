@@ -97,10 +97,18 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
         allocated_(0),
         cache_size_(0),
         nonempty_index_(0),
-        first_page_(first_page.index()),
+        first_page_(first_page),
         raw_bitmap_{} {
     TC_ASSERT_GT(first_page, PageId{0});
+#ifdef ABSL_HAVE_HWADDRESS_SANITIZER
+    // Under HWASan, the top byte of a pointer holds the allocation tag.
+    constexpr uint64_t kUntaggedPageIdMask =
+        (uint64_t{1} << (56 - kPageShift)) - 1;
+    TC_CHECK_LT(first_page.index() & kUntaggedPageIdMask,
+                static_cast<uint64_t>(1) << kMaxPageIdBits);
+#else
     TC_CHECK_LT(first_page.index(), static_cast<uint64_t>(1) << kMaxPageIdBits);
+#endif
   }
 
   Span(const Span&) = delete;
@@ -138,9 +146,20 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
 
   using ObjIdx = uint16_t;
 
+  enum class BitmapMode : uint8_t {
+    kDisabled,     // Legacy bitmap / linked-list
+    kInline64,     // <= 64 objects: 1-word L1 in raw_bitmap_[0], no L2
+                   // Theoretically we could use kInline256 mode here, but
+                   // kInline64 is faster since it does not use L2 bitmaps.
+    kInline256,    // 65..256 objects: L1 in raw_bitmap_, L2 in level2_bitmap_
+    kOutlineL2_1,  // > 256 objects: outline L1, 1-word L2 in raw_bitmap_
+    kOutlineL2_4,  // > 4096 objects: outline L1, 2..4-word L2 in raw_bitmap_
+    kOutlineL2_8,  // > 16384 objects: outline L1, 4-word L2 (1 bit = 2 words)
+  };
+
   struct BitmapInfo {
     uint32_t objects_per_span;
-    int32_t bitmap_offset;
+    BitmapMode mode;
   };
   [[nodiscard]] static BitmapInfo CalcBitmapInfo(bool use_bitmap_for_small,
                                                  Length pages_per_span,
@@ -153,13 +172,13 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
   //
   // If the freelist becomes full, we do not push the object onto the freelist.
   [[nodiscard]] bool FreelistPushBatch(absl::Span<ObjIdx> batch, size_t size,
-                                       int32_t bitmap_offset) __restrict__;
+                                       BitmapMode mode) __restrict__;
 
   // Pops up to N objects from the freelist and returns them in the batch array.
   // Returns number of objects actually popped.
   [[nodiscard]] size_t FreelistPopBatch(absl::Span<void* absl_nonnull> batch,
                                         size_t size, size_t objects_per_span,
-                                        int32_t bitmap_offset) __restrict__;
+                                        BitmapMode mode) __restrict__;
 
   // Initializes freelist to contain all objects in the span.
   //  - size: the size of each object in the span.
@@ -168,7 +187,7 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
   // Returns the number of objects actually placed in batch.
   [[nodiscard]] int BuildFreelist(size_t size, size_t count,
                                   absl::Span<void*> batch,
-                                  int32_t bitmap_offset) __restrict__;
+                                  BitmapMode mode) __restrict__;
 
   // Prefetch cacheline containing most important span information.
   void Prefetch();
@@ -183,17 +202,15 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
   }
 
   // Returns true if Span will use bitmap for objects of size <size>.
-  [[nodiscard]] static bool UseBitmapForSize(size_t size,
-                                             int32_t bitmap_offset);
+  [[nodiscard]] static bool UseBitmapForSize(size_t size, BitmapMode mode);
 
-  static void ObjectsToIdx(absl::Span<void* const> batch,
-                           const Span* const* spans, size_t size,
-                           uint32_t reciprocal, ObjIdx* idx,
-                           int32_t bitmap_offset);
-  // Test-only helper that converts objects to indexes for a single span.
-  static void ObjectsToIdx(absl::Span<void* const> batch, const Span* span,
+  static void ObjectsToIdx(absl::Span<void* const> batch, Span** spans,
                            size_t size, uint32_t reciprocal, ObjIdx* idx,
-                           int32_t bitmap_offset);
+                           BitmapMode mode);
+  // Test-only helper that converts objects to indexes for a single span.
+  static void ObjectsToIdx(absl::Span<void* const> batch, Span* span,
+                           size_t size, uint32_t reciprocal, ObjIdx* idx,
+                           BitmapMode mode);
 
   static constexpr size_t kNonemptyIndexBits = 8;
 
@@ -225,13 +242,25 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
     uint16_t freelist_;
   };
   uint16_t allocated_;  // Number of non-free objects
-  uint8_t cache_size_;
+  union {
+    // Used only in BitmapMode::kDisabled (linked-list freelist).
+    uint8_t cache_size_;
+    // L2 summary bitmap, used only in BitmapMode::kInline256.
+    uint8_t level2_bitmap_;
+  };
+  static_assert(kRawBitmapSize <= CHAR_BIT * sizeof(level2_bitmap_));
   uint8_t nonempty_index_;  // The nonempty_ list index for this span.
 
   // The number of bits of the cache space that may be used for bitmap.
   static constexpr size_t kBitmapSize = 8 * sizeof(ObjIdx) * kCacheSize;
 
-  uint64_t first_page_ : kMaxPageIdBits;  // Starting page number.
+  // Starting page number. Immutable after construction.
+  //
+  // first_page_ is read without CentralFreeList::lock_ (e.g. by
+  // CentralFreeList::InsertRange via ObjectsToIdx), so it must not share a
+  // memory location (e.g. a bitfield word) with any field that is mutated
+  // under the lock (b/582305627).
+  PageId first_page_;
 
   struct ListSpanState {
     // Embed cache of free objects.
@@ -270,15 +299,28 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
   [[nodiscard]] size_t BitmapPopBatch(absl::Span<void*> batch,
                                       size_t size) __restrict__;
 
-  [[nodiscard]] BitmapElem* DynamicBitmap(int32_t bitmap_offset);
-  void DynamicBitmapPush(absl::Span<ObjIdx> batch, size_t size,
-                         int32_t bitmap_offset) __restrict__;
+  [[nodiscard]] BitmapElem* DynamicBitmap(BitmapMode mode);
+  void DynamicBitmapPush(absl::Span<ObjIdx> batch,
+                         BitmapMode mode) __restrict__;
+  template <BitmapMode kMode, typename L2Elem = BitmapElem>
+  GOOGLE_MALLOC_SECTION static void DynamicBitmapPushImpl(
+      absl::Span<const ObjIdx> batch, BitmapElem* bm, L2Elem* bm2);
   [[nodiscard]] size_t DynamicBitmapPop(absl::Span<void* absl_nonnull> batch,
                                         size_t size, size_t objects_per_span,
-                                        int32_t bitmap_offset) __restrict__;
+                                        BitmapMode mode) __restrict__;
+  template <BitmapMode kMode, typename L2Elem = BitmapElem>
+  GOOGLE_MALLOC_SECTION void DynamicBitmapPopWord(char* span_start,
+                                                  void**& batch_pos,
+                                                  void** batch_end, size_t size,
+                                                  size_t objects_per_span,
+                                                  BitmapElem* bm, L2Elem* bm2);
+  template <BitmapMode kMode>
+  [[nodiscard]] GOOGLE_MALLOC_SECTION BitmapElem DynamicBitmapPopBitmap(
+      char* word_start, void**& batch_pos, void** batch_end, size_t size,
+      size_t objects_per_span, BitmapElem bitmap);
   [[nodiscard]] int DynamicBitmapBuild(size_t size, size_t count,
                                        absl::Span<void*> batch,
-                                       int32_t bitmap_offset) __restrict__;
+                                       BitmapMode mode) __restrict__;
 
   // Convert object pointer <-> freelist index.
   [[nodiscard]] ObjIdx PtrToIdx(void* ptr, size_t size) const;
@@ -293,17 +335,15 @@ class ABSL_CACHELINE_ALIGNED Span final : public SpanList::Elem {
                                      uintptr_t start) const;
 };
 
-inline void Span::ObjectsToIdx(absl::Span<void* const> batch,
-                               const Span* const* spans, size_t size,
-                               uint32_t reciprocal, ObjIdx* idx,
-                               int32_t bitmap_offset) {
-  if (ABSL_PREDICT_TRUE(bitmap_offset != 0) ||
-      Span::UseBitmapForSize(size, bitmap_offset)) {
+inline void Span::ObjectsToIdx(absl::Span<void* const> batch, Span** spans,
+                               size_t size, uint32_t reciprocal, ObjIdx* idx,
+                               BitmapMode mode) {
+  if (ABSL_PREDICT_TRUE(mode != BitmapMode::kDisabled) ||
+      Span::UseBitmapForSize(size, mode)) {
     for (int i = 0; i < batch.size(); ++i) {
       idx[i] = spans[i]->BitmapPtrToIdx(batch[i], size, reciprocal);
-      if (bitmap_offset > 0) {
-        PrefetchW(static_cast<char*>(spans[i]->start_address()) +
-                  bitmap_offset + idx[i] / 8);
+      if (mode >= BitmapMode::kOutlineL2_1) {
+        PrefetchW(spans[i]->DynamicBitmap(mode) - idx[i] / kBitsPerWord);
       }
     }
   } else {
@@ -313,13 +353,13 @@ inline void Span::ObjectsToIdx(absl::Span<void* const> batch,
   }
 }
 
-inline void Span::ObjectsToIdx(absl::Span<void* const> batch, const Span* span,
+inline void Span::ObjectsToIdx(absl::Span<void* const> batch, Span* span,
                                size_t size, uint32_t reciprocal, ObjIdx* idx,
-                               int32_t bitmap_offset) {
+                               BitmapMode mode) {
   TC_ASSERT_LE(batch.size(), kMaxObjectsToMove);
-  const Span* spans[kMaxObjectsToMove];
+  Span* spans[kMaxObjectsToMove];
   std::fill_n(spans, batch.size(), span);
-  ObjectsToIdx(batch, spans, size, reciprocal, idx, bitmap_offset);
+  ObjectsToIdx(batch, spans, size, reciprocal, idx, mode);
 }
 
 inline Span::ObjIdx* Span::IdxToPtr(ObjIdx idx, size_t size,
@@ -347,8 +387,8 @@ inline Span::ObjIdx Span::PtrToIdx(void* ptr, size_t size) const {
   return idx;
 }
 
-inline bool Span::FreelistPushBatch(absl::Span<ObjIdx> batch, size_t size,
-                                    int32_t bitmap_offset) __restrict__ {
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline bool Span::FreelistPushBatch(
+    absl::Span<ObjIdx> batch, size_t size, BitmapMode mode) __restrict__ {
   TC_ASSERT(!batch.empty());
   const uint16_t allocated = allocated_;
   TC_ASSERT_GE(allocated, batch.size());
@@ -356,13 +396,13 @@ inline bool Span::FreelistPushBatch(absl::Span<ObjIdx> batch, size_t size,
     return false;
   }
   allocated_ = allocated - batch.size();
-  if (ABSL_PREDICT_TRUE(bitmap_offset != 0)) {
-    DynamicBitmapPush(batch, size, bitmap_offset);
+  if (ABSL_PREDICT_TRUE(mode != BitmapMode::kDisabled)) {
+    DynamicBitmapPush(batch, mode);
     return true;
   }
   // Bitmaps are used to record object availability when there are no more than
   // kBitmapSize objects in a span.
-  if (ABSL_PREDICT_TRUE(UseBitmapForSize(size, bitmap_offset))) {
+  if (ABSL_PREDICT_TRUE(UseBitmapForSize(size, mode))) {
     BitmapPushBatch(batch, size);
     return true;
   }
@@ -460,7 +500,7 @@ inline void Span::BitmapPushBatch(absl::Span<ObjIdx> batch,
   TC_ASSERT_EQ(before + batch.size(), bitmap_.CountBits());
 }
 
-inline PageId Span::first_page() const { return PageId(first_page_); }
+inline PageId Span::first_page() const { return first_page_; }
 
 inline void* Span::start_address() const {
   TC_ASSERT_GT(first_page(), PageId{0});
@@ -476,7 +516,7 @@ inline void Span::Prefetch() { PrefetchW(this); }
 inline bool Span::IsValidSizeClass(size_t size, Length pages) {
   // Note: we don't have any specific requirements for the use_bitmap_for_small
   // mode.
-  if (Span::UseBitmapForSize(size, /*bitmap_offset=*/0)) {
+  if (Span::UseBitmapForSize(size, BitmapMode::kDisabled)) {
     size_t objects = pages.in_bytes() / size;
     return objects <= kBitmapSize;
   } else {
@@ -484,8 +524,8 @@ inline bool Span::IsValidSizeClass(size_t size, Length pages) {
   }
 }
 
-inline bool Span::UseBitmapForSize(size_t size, int32_t bitmap_offset) {
-  TC_ASSERT_EQ(bitmap_offset, 0);
+inline bool Span::UseBitmapForSize(size_t size, BitmapMode mode) {
+  TC_ASSERT_EQ(mode, BitmapMode::kDisabled);
   // Can fit kBitmapSize objects into a bitmap, so determine what the minimum
   // object size needs to be in order for that to work. This makes the
   // assumption that we don't increase the number of pages at a point where the
@@ -509,13 +549,13 @@ inline size_t Span::BitmapPopBatch(absl::Span<void*> batch,
 
 inline size_t Span::FreelistPopBatch(const absl::Span<void* absl_nonnull> batch,
                                      size_t size, size_t objects_per_span,
-                                     int32_t bitmap_offset) __restrict__ {
-  if (ABSL_PREDICT_TRUE(bitmap_offset != 0)) {
-    return DynamicBitmapPop(batch, size, objects_per_span, bitmap_offset);
+                                     BitmapMode mode) __restrict__ {
+  if (ABSL_PREDICT_TRUE(mode != BitmapMode::kDisabled)) {
+    return DynamicBitmapPop(batch, size, objects_per_span, mode);
   }
   // Handle spans with bitmap.size() or fewer objects using a bitmap. We expect
   // spans to frequently hold smaller objects.
-  if (ABSL_PREDICT_TRUE(UseBitmapForSize(size, bitmap_offset))) {
+  if (ABSL_PREDICT_TRUE(UseBitmapForSize(size, mode))) {
     return BitmapPopBatch(batch, size);
   }
   return ListPopBatch(batch.data(), batch.size(), size);
@@ -580,10 +620,13 @@ inline Span::BitmapInfo Span::CalcBitmapInfo(bool use_bitmap_for_small,
   const size_t span_bytes = pages_per_span.in_bytes();
   uint32_t objects_per_span = span_bytes / object_size;
   if (!use_bitmap_for_small) {
-    return {objects_per_span, 0};
+    return {objects_per_span, BitmapMode::kDisabled};
   }
-  if (objects_per_span <= sizeof(raw_bitmap_) * CHAR_BIT) {
-    return {objects_per_span, -1};
+  if (objects_per_span <= kBitsPerWord) {
+    return {objects_per_span, BitmapMode::kInline64};
+  }
+  if (objects_per_span <= kRawBitmapSize * kBitsPerWord) {
+    return {objects_per_span, BitmapMode::kInline256};
   }
   // TODO: currently we take a bunch of space from the end of the span
   // for the bitmap (up to 4K), in same cases we waste much more than we need
@@ -594,96 +637,287 @@ inline Span::BitmapInfo Span::CalcBitmapInfo(bool use_bitmap_for_small,
   // take any additional space.
   // Note: we only need/use the bitmap for spans that are tracked in CFL
   // (which is <40% of all spans).
-  TC_ASSERT_EQ(span_bytes, kPageSize);
   size_t bitmap_words;
   for (;; --objects_per_span) {
     bitmap_words = (objects_per_span + kBitsPerWord - 1) / kBitsPerWord;
+    if (bitmap_words > kRawBitmapSize * kBitsPerWord) {
+      // In kOutlineL2_8 mode, each bit in the 2nd-level bitmap represents
+      // 2 words in the 1st-level bitmap. Round up to an even number of words
+      // so we can always access word pairs without bounds checks.
+      bitmap_words = (bitmap_words + 1) & ~size_t{1};
+    }
     if (objects_per_span * object_size + bitmap_words * sizeof(BitmapElem) <=
         span_bytes) {
       break;
     }
   }
-  int32_t bitmap_offset = span_bytes - bitmap_words * sizeof(BitmapElem);
-  TC_ASSERT_GE(bitmap_offset, objects_per_span * object_size);
-  TC_ASSERT_EQ(bitmap_offset % alignof(BitmapElem), 0);
+  BitmapMode mode = BitmapMode::kOutlineL2_1;
+  if (bitmap_words > kRawBitmapSize * kBitsPerWord) {
+    mode = BitmapMode::kOutlineL2_8;
+  } else if (bitmap_words > kBitsPerWord) {
+    mode = BitmapMode::kOutlineL2_4;
+  }
   // TODO: consider placing the Span itself at the end of the span.
   // Since we take some memory out of the span for the metadata, we can then
   // place the Span there as well. This would allow to locate and prefetch
   // Span w/o touching 3-level page map.
-  return {objects_per_span, bitmap_offset};
+
+  // kOutline* modes indexe backwards from start_address() + kPageSize, which
+  // requires a 1-page span.
+  TC_CHECK_EQ(pages_per_span, Length(1));
+  return {objects_per_span, mode};
 }
 
-inline Span::BitmapElem* Span::DynamicBitmap(int32_t bitmap_offset) {
-  TC_ASSERT_NE(bitmap_offset, 0);
-  return bitmap_offset > 0
-             ? reinterpret_cast<BitmapElem*>(
-                   static_cast<char*>(start_address()) + bitmap_offset)
-             : raw_bitmap_;
+inline Span::BitmapElem* Span::DynamicBitmap(BitmapMode mode) {
+  TC_ASSERT_NE(mode, BitmapMode::kDisabled);
+  switch (mode) {
+    case BitmapMode::kInline64:
+    case BitmapMode::kInline256:
+      return &raw_bitmap_[kRawBitmapSize - 1];
+    case BitmapMode::kOutlineL2_1:
+    case BitmapMode::kOutlineL2_4:
+    case BitmapMode::kOutlineL2_8:
+      return reinterpret_cast<BitmapElem*>(static_cast<char*>(start_address()) +
+                                           kPageSize) -
+             1;
+    case BitmapMode::kDisabled:
+      ABSL_UNREACHABLE();
+  }
 }
 
-inline void Span::DynamicBitmapPush(absl::Span<ObjIdx> batch, size_t size,
-                                    int32_t bitmap_offset) __restrict__ {
-  TC_ASSERT(bitmap_offset);
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void Span::DynamicBitmapPush(
+    absl::Span<ObjIdx> batch, BitmapMode mode) __restrict__ {
+  TC_ASSERT_NE(mode, BitmapMode::kDisabled);
   TC_ASSERT(!batch.empty());
-  BitmapElem* bm = DynamicBitmap(bitmap_offset);
-  size_t cur_word = batch[0] / kBitsPerWord;
+  switch (mode) {
+    case BitmapMode::kInline64:
+      DynamicBitmapPushImpl<BitmapMode::kInline64, BitmapElem>(
+          batch, DynamicBitmap(mode), nullptr);
+      break;
+    case BitmapMode::kInline256:
+      DynamicBitmapPushImpl<BitmapMode::kOutlineL2_1>(
+          batch, DynamicBitmap(mode), &level2_bitmap_);
+      break;
+    case BitmapMode::kOutlineL2_1:
+      DynamicBitmapPushImpl<BitmapMode::kOutlineL2_1>(
+          batch, DynamicBitmap(mode), raw_bitmap_);
+      break;
+    case BitmapMode::kOutlineL2_4:
+      DynamicBitmapPushImpl<BitmapMode::kOutlineL2_4>(
+          batch, DynamicBitmap(mode), raw_bitmap_);
+      break;
+    case BitmapMode::kOutlineL2_8:
+      DynamicBitmapPushImpl<BitmapMode::kOutlineL2_8>(
+          batch, DynamicBitmap(mode), raw_bitmap_);
+      break;
+    case BitmapMode::kDisabled:
+      ABSL_UNREACHABLE();
+  }
+}
+
+template <Span::BitmapMode kMode, typename L2Elem>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void Span::DynamicBitmapPushImpl(
+    absl::Span<const ObjIdx> batch, BitmapElem* bm, L2Elem* bm2) {
+  // Prevent codegen for modes that are only reachable with 256K pages
+  // (with <= 32K pages and >= 8B objects, a 1-page span has <= 4096 objects,
+  // which fits in <= 64 L1 words and uses at most kOutlineL2_1).
+  if constexpr (kPageSize != (256 << 10) &&
+                (kMode == BitmapMode::kOutlineL2_4 ||
+                 kMode == BitmapMode::kOutlineL2_8)) {
+    ABSL_UNREACHABLE();
+  }
+
+  // In kOutlineL2_8 mode, each L2 bit covers 2 L1 words.
+  constexpr size_t kL2Shift = kMode == BitmapMode::kOutlineL2_8 ? 1 : 0;
+
+  // Accumulate bits belonging to the same L1 word in cur_mask before writing
+  // to bm. For kOutlineL2_1, also accumulate L2 bits in level2_mask to update
+  // the single L2 word once at the end.
+  TC_ASSERT(kMode != BitmapMode::kInline64 || batch[0] < kBitsPerWord);
+  size_t cur_word =
+      kMode == BitmapMode::kInline64 ? 0 : batch[0] / kBitsPerWord;
   BitmapElem cur_mask = BitmapElem{1} << (batch[0] % kBitsPerWord);
+  BitmapElem level2_mask;
+  if constexpr (kMode == BitmapMode::kOutlineL2_1) {
+    TC_ASSERT_LT(cur_word, kBitsPerWord);
+    level2_mask = BitmapElem{1} << cur_word;
+  } else if constexpr (kMode != BitmapMode::kInline64) {
+    const size_t l2_bit = cur_word >> kL2Shift;
+    TC_ASSERT_LT(l2_bit, kRawBitmapSize * kBitsPerWord);
+    bm2[l2_bit / kBitsPerWord] |= BitmapElem{1} << (l2_bit % kBitsPerWord);
+  }
+
   for (size_t k = 1; k < batch.size(); ++k) {
-    const size_t w = batch[k] / kBitsPerWord;
+    TC_ASSERT(kMode != BitmapMode::kInline64 || batch[k] < kBitsPerWord);
+    const size_t w =
+        kMode == BitmapMode::kInline64 ? 0 : batch[k] / kBitsPerWord;
     const BitmapElem bit = BitmapElem{1} << (batch[k] % kBitsPerWord);
-    if (w == cur_word) {
+    if (kMode == BitmapMode::kInline64 || w == cur_word) {
       TC_ASSERT_EQ(cur_mask & bit, 0);
       cur_mask |= bit;
-    } else {
-      TC_ASSERT_EQ(bm[cur_word] & cur_mask, 0);
-      bm[cur_word] |= cur_mask;
+    } else if constexpr (kMode != BitmapMode::kInline64) {
+      // Flush accumulated mask for the previous L1 word and start a new word.
+      TC_ASSERT_EQ(bm[-static_cast<ptrdiff_t>(cur_word)] & cur_mask, 0);
+      bm[-static_cast<ptrdiff_t>(cur_word)] |= cur_mask;
       cur_word = w;
       cur_mask = bit;
+
+      if constexpr (kMode == BitmapMode::kOutlineL2_1) {
+        TC_ASSERT_LT(w, kBitsPerWord);
+        level2_mask |= BitmapElem{1} << w;
+      } else {
+        const size_t l2_bit = w >> kL2Shift;
+        TC_ASSERT_LT(l2_bit, kRawBitmapSize * kBitsPerWord);
+        bm2[l2_bit / kBitsPerWord] |= BitmapElem{1} << (l2_bit % kBitsPerWord);
+      }
     }
   }
-  TC_ASSERT_EQ(bm[cur_word] & cur_mask, 0);
-  bm[cur_word] |= cur_mask;
+
+  // Flush the final L1 word (and L2 word for kOutlineL2_1).
+  TC_ASSERT_EQ(bm[-static_cast<ptrdiff_t>(cur_word)] & cur_mask, 0);
+  bm[-static_cast<ptrdiff_t>(cur_word)] |= cur_mask;
+  if constexpr (kMode == BitmapMode::kOutlineL2_1) {
+    TC_ASSERT_EQ(static_cast<L2Elem>(level2_mask), level2_mask);
+    bm2[0] |= static_cast<L2Elem>(level2_mask);
+  }
 }
 
 inline size_t Span::DynamicBitmapPop(absl::Span<void* absl_nonnull> batch,
                                      size_t size, size_t objects_per_span,
-                                     int32_t bitmap_offset) __restrict__ {
+                                     BitmapMode mode) __restrict__ {
   const size_t allocated = allocated_;
   TC_ASSERT_LE(allocated, objects_per_span);
   const size_t available = objects_per_span - allocated;
   const size_t want = std::min(batch.size(), available);
+  if (ABSL_PREDICT_FALSE(want == 0)) {
+    return 0;
+  }
   void** batch_pos = batch.data();
   void** const batch_end = batch_pos + want;
-  BitmapElem* bm = DynamicBitmap(bitmap_offset);
-  char* word_start = static_cast<char*>(start_address());
-  // TODO: consider using 2-level bitmap when number of objects per
-  // span is large. With 256K pages we can have up to 512 bitmap words,
-  // if there are few free objects, scanning the whole bitmap takes lots of
-  // time. We can place the 2-level bitmap in Span::raw_bitmap_, which is
-  // currently unused for these spans.
-  // Alternatively, we can store up to 16 indices of free objects in
-  // Span::raw_bitmap_, which significantly speeds up spans with few free
-  // objects.
-  // Alternatively, we may not allocate Span::raw_bitmap_ for these spans,
-  // and make Span 32 bytes.
-  for (; batch_pos < batch_end; ++bm, word_start += kBitsPerWord * size) {
-    BitmapElem bitmap = *bm;
-    if (bitmap == 0) {
-      continue;
+  char* const span_start = static_cast<char*>(start_address());
+  switch (mode) {
+    case BitmapMode::kInline64: {
+      BitmapElem& bm = *DynamicBitmap(mode);
+      bm = DynamicBitmapPopBitmap<BitmapMode::kInline64>(
+          span_start, batch_pos, batch_end, size, objects_per_span, bm);
+      break;
     }
-    do {
-      int bit = absl::countr_zero(bitmap);
-      bitmap &= bitmap - 1;
-      char* const ptr = word_start + bit * size;
-      TC_ASSERT_GE(ptr, start_address());
-      TC_ASSERT_LT(ptr, reinterpret_cast<char*>(start_address()) +
-                            size * objects_per_span);
-      *batch_pos++ = ptr;
-    } while (bitmap != 0 && batch_pos < batch_end);
-    *bm = bitmap;
+    case BitmapMode::kInline256:
+      DynamicBitmapPopWord<BitmapMode::kOutlineL2_1>(
+          span_start, batch_pos, batch_end, size, objects_per_span,
+          &raw_bitmap_[kRawBitmapSize - 1], &level2_bitmap_);
+      break;
+    case BitmapMode::kOutlineL2_1:
+      DynamicBitmapPopWord<BitmapMode::kOutlineL2_1>(
+          span_start, batch_pos, batch_end, size, objects_per_span,
+          DynamicBitmap(mode), raw_bitmap_);
+      break;
+    case BitmapMode::kOutlineL2_4:
+      DynamicBitmapPopWord<BitmapMode::kOutlineL2_4>(
+          span_start, batch_pos, batch_end, size, objects_per_span,
+          DynamicBitmap(mode), raw_bitmap_);
+      break;
+    case BitmapMode::kOutlineL2_8:
+      DynamicBitmapPopWord<BitmapMode::kOutlineL2_8>(
+          span_start, batch_pos, batch_end, size, objects_per_span,
+          DynamicBitmap(mode), raw_bitmap_);
+      break;
+    case BitmapMode::kDisabled:
+      ABSL_UNREACHABLE();
   }
+  TC_ASSERT_EQ(batch_pos, batch_end);
   allocated_ = allocated + want;
   return want;
+}
+
+template <Span::BitmapMode kMode, typename L2Elem>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void Span::DynamicBitmapPopWord(
+    char* span_start, void**& batch_pos, void** batch_end, size_t size,
+    size_t objects_per_span, BitmapElem* bm, L2Elem* bm2) {
+  // Prevent codegen for modes that are only reachable with 256K pages.
+  if constexpr (kPageSize != (256 << 10) &&
+                (kMode == BitmapMode::kOutlineL2_4 ||
+                 kMode == BitmapMode::kOutlineL2_8)) {
+    ABSL_UNREACHABLE();
+  }
+
+  // DynamicBitmapPop caps the requested batch at available objects and returns
+  // early if want == 0. Therefore, batch_pos == batch_end will always terminate
+  // the loops before we run out of set bits in the bitmap. In kOutlineL2_1
+  // mode (which has a single L2 word), we can elide the l2_word == 0 checks.
+  for (size_t l2_idx = 0;; ++l2_idx) {
+    TC_ASSERT_LT(l2_idx,
+                 kMode == BitmapMode::kOutlineL2_1 ? 1 : kRawBitmapSize);
+    BitmapElem l2_word = bm2[l2_idx];
+    if (kMode != BitmapMode::kOutlineL2_1 && l2_word == 0) {
+      continue;
+    }
+
+    do {
+      TC_ASSERT_NE(l2_word, 0);
+      const int l2_bit = absl::countr_zero(l2_word);
+      constexpr size_t kL2Shift = kMode == BitmapMode::kOutlineL2_8 ? 1 : 0;
+      const size_t w = (l2_idx * kBitsPerWord + l2_bit) << kL2Shift;
+      TC_ASSERT_LT(w, (objects_per_span + kBitsPerWord - 1) / kBitsPerWord);
+      const ptrdiff_t bm_idx = -static_cast<ptrdiff_t>(w);
+
+      BitmapElem bitmap = bm[bm_idx];
+      if (kMode != BitmapMode::kOutlineL2_8 || bitmap != 0) {
+        char* const word_start = span_start + (w * kBitsPerWord) * size;
+        bitmap = DynamicBitmapPopBitmap<kMode>(word_start, batch_pos, batch_end,
+                                               size, objects_per_span, bitmap);
+        bm[bm_idx] = bitmap;
+      }
+
+      if constexpr (kMode == BitmapMode::kOutlineL2_8) {
+        // Each L2 bit covers a pair of L1 words; check the second word if
+        // the first word is now empty.
+        if (bitmap == 0) {
+          bitmap = bm[bm_idx - 1];
+          if (bitmap != 0 && batch_pos < batch_end) {
+            char* const word_start =
+                span_start + ((w + 1) * kBitsPerWord) * size;
+            bitmap =
+                DynamicBitmapPopBitmap<kMode>(word_start, batch_pos, batch_end,
+                                              size, objects_per_span, bitmap);
+            bm[bm_idx - 1] = bitmap;
+          }
+        }
+      }
+
+      if (bitmap == 0) {
+        l2_word &= l2_word - 1;
+      }
+    } while ((kMode == BitmapMode::kOutlineL2_1 || l2_word != 0) &&
+             batch_pos < batch_end);
+
+    bm2[l2_idx] = static_cast<L2Elem>(l2_word);
+    if (kMode == BitmapMode::kOutlineL2_1 || batch_pos == batch_end) {
+      break;
+    }
+  }
+}
+
+template <Span::BitmapMode kMode>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline Span::BitmapElem
+Span::DynamicBitmapPopBitmap(char* word_start, void**& batch_pos,
+                             void** batch_end, size_t size,
+                             size_t objects_per_span, BitmapElem bitmap) {
+  TC_ASSERT_NE(bitmap, 0);
+  do {
+    const int bit = absl::countr_zero(bitmap);
+    bitmap &= bitmap - 1;
+    char* const ptr = word_start + bit * size;
+    TC_ASSERT_GE(ptr, start_address());
+    TC_ASSERT_LT(ptr, reinterpret_cast<char*>(start_address()) +
+                          size * objects_per_span);
+    *batch_pos++ = ptr;
+    // In kInline64 mode, the entire span fits in a single bitmap word and
+    // batch_end is capped at available objects, so batch_pos == batch_end
+    // always fires before or when bitmap becomes 0.
+  } while ((kMode == BitmapMode::kInline64 || bitmap != 0) &&
+           batch_pos < batch_end);
+  return bitmap;
 }
 
 }  // namespace tcmalloc_internal

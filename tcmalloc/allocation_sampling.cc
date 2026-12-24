@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "absl/base/attributes.h"
+#include "absl/base/internal/sysinfo.h"
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
 #include "absl/debugging/stacktrace.h"
@@ -39,6 +40,7 @@
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/exponential_biased.h"
 #include "tcmalloc/internal/logging.h"
+#include "tcmalloc/internal/memory_tag.h"
 #include "tcmalloc/internal/page_size.h"
 #include "tcmalloc/internal/sampled_allocation.h"
 #include "tcmalloc/malloc_extension.h"
@@ -160,8 +162,7 @@ SampleifyAllocation(Static& state, DynamicPolicy policy, size_t requested_size,
     // the current assumption is that only class sized allocs are sampled
     // for gwp-asan.
     stack_trace.allocated_size = r.in_bytes();
-    stack_trace.cold_allocated =
-        GetMemoryTag(r.start_addr()) == MemoryTag::kSampledOrCold;
+    stack_trace.cold_allocated = IsSampledOrColdMemory(r.start_addr());
     capacity = stack_trace.allocated_size;
   }
 
@@ -238,6 +239,10 @@ SampleifyAllocation(Static& state, DynamicPolicy policy, size_t requested_size,
   };
   MallocHook::InvokeSampledNewHook(sampled_alloc);
 
+  stack_trace.cpu_id = subtle::percpu::GetRealCpu();
+  stack_trace.vcpu_id = subtle::percpu::VirtualCpu::get();
+  stack_trace.thread_id = absl::base_internal::GetTID();
+
   state.allocation_samples.ReportMalloc(stack_trace);
 
   state.deallocation_samples.ReportMalloc(stack_trace);
@@ -288,7 +293,7 @@ void MaybeUnsampleAllocation(Static& state, DynamicPolicy policy,
   if (!meta.sampled()) {
     if (ABSL_PREDICT_TRUE(size.has_value())) {
       const size_t maximum_size = meta.size().in_bytes();
-      const size_t minimum_size = maximum_size - (kPageSize - 1u);
+      const size_t minimum_size = MinLargeAllocationSize(meta.size());
 
       // *size should fall in [minimum_size, maximum_size], but a size of 0
       // bytes is rounded up to 1 page if overaligned, we must allow 0 bytes if
@@ -410,7 +415,9 @@ void MaybeUnsampleAllocation(Static& state, DynamicPolicy policy,
                               ? MallocHook::Access::Cold
                               : MallocHook::Access::Hot,
   };
-  state.sampled_allocation_recorder().Unregister(sampled_allocation);
+  state.sampled_allocation_recorder().Unregister(
+      sampled_allocation, [&](SampledAllocation& sample) {
+      });
 
   // Adjust our estimate of internal fragmentation.
   TC_ASSERT_LE(requested_size, allocated_size);

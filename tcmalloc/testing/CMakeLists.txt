@@ -85,7 +85,7 @@ tcmalloc_cc_test_variants(
     900
 )
 
-tcmalloc_cc_binary_variants(
+tcmalloc_cc_test_variants(
   NAME
     tcmalloc_testing_tcmalloc_benchmark
   SRCS
@@ -97,9 +97,9 @@ tcmalloc_cc_binary_variants(
     "absl::synchronization"
     "absl::time"
     "benchmark::benchmark"
-    "benchmark::benchmark_main"
     "tcmalloc::malloc_extension"
     "tcmalloc::malloc_hook"
+    "tcmalloc::testing_benchmark_main"
 )
 
 tcmalloc_cc_test(
@@ -117,6 +117,7 @@ tcmalloc_cc_test(
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
     "tcmalloc::tcmalloc_internal_methods_only"
+    "tcmalloc::testing_testutil"
 )
 
 tcmalloc_cc_test(
@@ -279,6 +280,32 @@ tcmalloc_cc_library(
     "tcmalloc::internal_environment"
     "tcmalloc::internal_percpu"
     "tcmalloc::testing_testutil"
+)
+
+tcmalloc_cc_library(
+  NAME
+    tcmalloc_testing_run_benchmarks
+  ALIAS
+    tcmalloc::testing_run_benchmarks
+  ALWAYSLINK
+  SRCS
+    "run_benchmarks.cc"
+  DEPS
+    "GTest::gtest"
+    "GTest::gmock"
+    "benchmark::benchmark"
+)
+
+tcmalloc_cc_library(
+  NAME
+    tcmalloc_testing_benchmark_main
+  ALIAS
+    tcmalloc::testing_benchmark_main
+  ALWAYSLINK
+  SRCS
+    "benchmark_main.cc"
+  DEPS
+    "benchmark::benchmark"
 )
 
 tcmalloc_cc_library(
@@ -472,6 +499,7 @@ tcmalloc_cc_test_variants(
     "absl::core_headers"
     "absl::str_format"
     "absl::string_view"
+    "tcmalloc::internal_environment"
     "tcmalloc::malloc_extension"
     "tcmalloc::testing_rseq_util"
 )
@@ -487,7 +515,10 @@ tcmalloc_cc_test_variants(
     "GTest::gmock"
     "absl::core_headers"
     "tcmalloc::internal_config"
+    "tcmalloc::internal_environment"
+    "tcmalloc::internal_parameter_accessors"
     "tcmalloc::malloc_extension"
+    "tcmalloc::testing_rseq_util"
 )
 
 tcmalloc_cc_test_variants(
@@ -503,7 +534,10 @@ tcmalloc_cc_test_variants(
     "GTest::gmock"
     "absl::core_headers"
     "tcmalloc::internal_config"
+    "tcmalloc::internal_environment"
+    "tcmalloc::internal_parameter_accessors"
     "tcmalloc::malloc_extension"
+    "tcmalloc::testing_rseq_util"
 )
 
 tcmalloc_cc_test_variants(
@@ -515,6 +549,7 @@ tcmalloc_cc_test_variants(
     "absl::core_headers"
     "absl::str_format"
     "absl::string_view"
+    "tcmalloc::internal_environment"
     "tcmalloc::malloc_extension"
     "tcmalloc::testing_rseq_util"
 )
@@ -601,6 +636,8 @@ tcmalloc_cc_test_variants(
     "tcmalloc::internal_memory_tag"
     "tcmalloc::malloc_extension"
     "tcmalloc::testing_testutil"
+  ENV
+    "BORG_EXPERIMENTS="
   TIMEOUT
     900
 )
@@ -679,6 +716,7 @@ tcmalloc_cc_test_variants(
     "absl::optional"
     "absl::strings"
     "absl::time"
+    "tcmalloc::experiment"
     "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
     "tcmalloc::malloc_extension"
@@ -905,12 +943,11 @@ tcmalloc_cc_test(
     "GTest::gtest_main"
     "GTest::gmock_main"
     "GTest::gmock"
-    "absl::core_headers"
+    "absl::no_destructor"
     "absl::str_format"
     "absl::string_view"
     "benchmark::benchmark"
     "tcmalloc::common_8k_pages"
-    "tcmalloc::internal_config"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_numa"
     "tcmalloc::internal_proc_maps"
@@ -1090,6 +1127,24 @@ tcmalloc_cc_test_variants(
     "tcmalloc::internal_environment"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_percpu"
+)
+
+tcmalloc_cc_test_variants(
+  NAME
+    tcmalloc_testing_cpu_cache_size_test
+  SRCS
+    "cpu_cache_size_test.cc"
+  DEPS
+    "GTest::gtest_main"
+    "GTest::gmock_main"
+    "GTest::gmock"
+    "absl::strings"
+    "absl::time"
+    "tcmalloc::internal_sysinfo"
+    "tcmalloc::malloc_extension"
+    "tcmalloc::testing_test_allocator_harness"
+    "tcmalloc::testing_testutil"
+    "tcmalloc::testing_thread_manager"
 )
 
 tcmalloc_cc_test(
@@ -1280,5 +1335,21 @@ tcmalloc_cc_test_variants(
     "tcmalloc::malloc_extension"
     "tcmalloc::malloc_hook"
     "tcmalloc::testing_testutil"
+)
+
+tcmalloc_cc_test_variants(
+  NAME
+    tcmalloc_testing_reentrancy_test
+  SRCS
+    "reentrancy_test.cc"
+  DEPS
+    "GTest::gtest_main"
+    "GTest::gmock_main"
+    "GTest::gmock"
+    "absl::core_headers"
+    "tcmalloc::internal_config"
+    "tcmalloc::internal_logging"
+    "tcmalloc::malloc_extension"
+    "tcmalloc::malloc_hook"
 )
 

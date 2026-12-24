@@ -24,15 +24,20 @@
 #include "absl/base/internal/cycleclock.h"
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
+#include "absl/functional/function_ref.h"
 #include "absl/strings/str_format.h"
+#include "absl/time/time.h"
 #include "tcmalloc/huge_cache.h"
 #include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_pages.h"
+#include "tcmalloc/internal/clock.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/linked_list.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/memory_tag.h"
+#include "tcmalloc/internal/min_max_tracker.h"
 #include "tcmalloc/internal/range_tracker.h"
+#include "tcmalloc/internal/timeseries_tracker.h"
 #include "tcmalloc/pages.h"
 #include "tcmalloc/stats.h"
 
@@ -60,6 +65,7 @@ class HugeRegion : public TList<HugeRegion>::Elem {
   [[nodiscard]] static constexpr HugeLength size() { return kRegionSize; }
 
   // REQUIRES: r.len() == size(); r unbacked.
+  // `unback` may drop pageheap_lock around the syscall (see UnbackHugepages).
   HugeRegion(
       HugeRange r, MemoryModifyFunction& unback ABSL_ATTRIBUTE_LIFETIME_BOUND,
       MemoryTagFunction& set_anon_vma_name ABSL_ATTRIBUTE_LIFETIME_BOUND);
@@ -71,21 +77,39 @@ class HugeRegion : public TList<HugeRegion>::Elem {
   [[nodiscard]] bool MaybeGet(Length n, PageId* absl_nonnull p,
                               bool* absl_nonnull from_released);
 
+  struct PutResult {
+    // Hugepages made free-and-backed (and not unbacked) by this call.
+    HugeLength free_backed = NHugePages(0);
+    // Hugepages unbacked by this call.
+    HugeLength unbacked = NHugePages(0);
+  };
+
   // Return r for new allocations.
   // If release=true, release any hugepages made empty as a result.
+  // `on_longest_free_changed` is invoked with pageheap_lock held around each
+  // unback batch after marking and after unmarking the batch in `tracker_`.
   // REQUIRES: Range{p, n} was the result of a previous MaybeGet.
-  void Put(Range r, bool release);
+  PutResult Put(Range r, bool release,
+                absl::FunctionRef<void()> on_longest_free_changed);
 
   // Release <desired> number of pages from free-and-backed hugepages from the
   // region. If adaptive_release is true, we scan the hugepages in reverse order
   // to select candidates for release. This order is opposite to the allocation
   // order, so we hope to release pages that won't be soon allocated.
-  [[nodiscard]] HugeLength Release(Length desired,
-                                   HugeRegionAdaptiveRelease adaptive_release);
+  // `on_longest_free_changed` is invoked with pageheap_lock held around each
+  // unback batch after marking and after unmarking the batch in `tracker_`.
+  [[nodiscard]] HugeLength Release(
+      Length desired, HugeRegionAdaptiveRelease adaptive_release,
+      absl::FunctionRef<void()> on_longest_free_changed);
 
   // Is p located in this region?
   [[nodiscard]] bool contains(PageId p) const { return location_.contains(p); }
 
+  // Reports which pages of `hp` are allocated.
+  //
+  // A hugepage whose unback is in flight (see UnbackHugepages) reads back as
+  // fully allocated: the reservation marks it used precisely so that nobody
+  // hands it out while the syscall runs without pageheap_lock.
   [[nodiscard]] bool GetPageAllocationStatus(HugePage hp,
                                              PageBitmap& pages) const {
     if (!contains(hp.first_page())) {
@@ -129,8 +153,16 @@ class HugeRegion : public TList<HugeRegion>::Elem {
   [[nodiscard]] BackingStats stats() const;
 
   // We don't define this as operator< because it's a rather specialized order.
+  //
+  // Ties on longest_free() are broken by start address so regions have a
+  // strict total order: resorting a region across a transient mark/unmark
+  // returns it to its exact position among tied peers rather than moving it
+  // ahead of them and terminating ReleasePages' reverse list_ walk early.
   [[nodiscard]] bool BetterToAllocThan(const HugeRegion* rhs) const {
-    return longest_free() < rhs->longest_free();
+    if (longest_free() != rhs->longest_free()) {
+      return longest_free() < rhs->longest_free();
+    }
+    return location_.start() < rhs->location_.start();
   }
 
  private:
@@ -148,9 +180,15 @@ class HugeRegion : public TList<HugeRegion>::Elem {
   // *from_released is set to true iff r is currently unbacked
   void Inc(Range r, bool* from_released);
   // If release is true, unback any hugepage that becomes empty.
-  void Dec(Range r, bool release);
+  PutResult Dec(Range r, bool release,
+                absl::FunctionRef<void()> on_longest_free_changed);
 
-  HugeLength UnbackHugepages(const Bitmap<kNumHugePages>& maybe_unback);
+  // Unbacks the free-and-backed hugepages set in maybe_unback, in contiguous
+  // batches. unback_ may drop pageheap_lock; each batch is hidden from Get, Put
+  // and Release for the duration and every candidate is re-validated under the
+  // lock before it is unbacked.
+  HugeLength UnbackHugepages(const Bitmap<kNumHugePages>& maybe_unback,
+                             absl::FunctionRef<void()> on_longest_free_changed);
 
   // How many pages are used in each hugepage?
   Length pages_used_[kNumHugePages];
@@ -169,11 +207,20 @@ class HugeRegion : public TList<HugeRegion>::Elem {
 template <typename Region>
 class HugeRegionSet {
  public:
-  explicit HugeRegionSet(HugeRegionUsageOption use_huge_region_more_often)
+  explicit HugeRegionSet(HugeRegionUsageOption use_huge_region_more_often,
+                         Clock clock)
       : n_(0),
         use_huge_region_more_often_(use_huge_region_more_often),
+        backed_huge_pages_(NHugePages(0)),
         free_backed_count_(NHugePages(0)),
-        lowater_free_backed_(NHugePages(0)) {}
+        lowater_free_backed_(NHugePages(0)),
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+        clock_(clock),
+#endif
+        usage_tracker_(clock, kTimeseriesWindow),
+        free_backed_tracker_(clock, kTimeseriesWindow),
+        activity_tracker_(clock, kTimeseriesWindow / kTimeseriesEpochs) {
+  }
 
   // If available, return a range of n free pages, setting *from_released =
   // true iff the returned range is currently unbacked.
@@ -190,7 +237,7 @@ class HugeRegionSet {
   // Releases unused but backed hugepages from the set.
   // - If hit_limit is true, we release up to desired pages.
   // - If hit_limit is false and use_adaptive is true, we release up to the
-  //   low water mark of free backed pages (capped by desired).
+  //   low water mark of free backed pages.
   // - If hit_limit is false and use_adaptive is false, we release a fraction
   //   of the free backed pages.
   [[nodiscard]] Length ReleasePages(Length desired,
@@ -220,6 +267,68 @@ class HugeRegionSet {
 
  private:
   static constexpr double kFractionToReleaseFromRegion = 0.1;
+  static constexpr absl::Duration kTimeseriesWindow = absl::Minutes(10);
+  static constexpr size_t kTimeseriesEpochs = 600;
+
+  [[nodiscard]] static HugeLength RegionBacked(const Region& r) {
+    return Region::size() - HLFromPages(r.unmapped_pages());
+  }
+
+  [[nodiscard]] HugeLength in_use_huge_pages() const {
+    TC_ASSERT_GE(backed_huge_pages_, free_backed_count_);
+    return backed_huge_pages_ - free_backed_count_;
+  }
+
+  struct ActivityDelta {
+    HugeLength backed = NHugePages(0);
+    HugeLength unbacked = NHugePages(0);
+  };
+
+  struct ActivityEntry {
+    HugeLength backed = NHugePages(0);
+    HugeLength unbacked = NHugePages(0);
+    bool valid = false;
+
+    [[nodiscard]] static ActivityEntry Nil() { return {}; }
+
+    void Report(ActivityDelta delta) {
+      valid = true;
+      backed += delta.backed;
+      unbacked += delta.unbacked;
+    }
+
+    [[nodiscard]] bool empty() const { return !valid; }
+  };
+
+  [[nodiscard]] ActivityEntry RecentActivity() const {
+    ActivityEntry total;
+    activity_tracker_.IterBackwards(
+        [&](size_t, size_t, const ActivityEntry& entry) GOOGLE_MALLOC_SECTION {
+          total.backed += entry.backed;
+          total.unbacked += entry.unbacked;
+        },
+        kTimeseriesWindow);
+    return total;
+  }
+
+  [[nodiscard]] double HitRate() const {
+    const double total = static_cast<double>(hits_ + misses_);
+    if (total == 0.0) return 0.0;
+    return static_cast<double>(hits_) / total;
+  }
+
+  void ReportStats(ActivityDelta activity) {
+#ifdef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+    usage_tracker_.Report(in_use_huge_pages());
+    free_backed_tracker_.Report(free_backed_count_);
+    activity_tracker_.Report(activity);
+#else
+    const int64_t now = clock_.now();
+    usage_tracker_.Report(in_use_huge_pages(), now);
+    free_backed_tracker_.Report(free_backed_count_, now);
+    activity_tracker_.Report(activity, now);
+#endif
+  }
 
   void Fix(Region* absl_nonnull r) {
     // We've changed r's fragmentation--move it through the list to the
@@ -275,10 +384,21 @@ class HugeRegionSet {
 
   size_t n_;
   HugeRegionUsageOption use_huge_region_more_often_;
-  // Sorted by longest_free increasing.
+  // Sorted by BetterToAllocThan (longest_free() increasing, ties broken by
+  // start address).
   TList<Region> list_;
+  HugeLength backed_huge_pages_;
   HugeLength free_backed_count_;
   HugeLength lowater_free_backed_;
+  size_t hits_{0};
+  size_t misses_{0};
+#ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
+  Clock clock_;
+#endif
+  MinMaxTracker<HugeLength, kTimeseriesEpochs> usage_tracker_;
+  MinMaxTracker<HugeLength, kTimeseriesEpochs> free_backed_tracker_;
+  TimeSeriesTracker<ActivityEntry, ActivityDelta, kTimeseriesEpochs>
+      activity_tracker_;
 };
 
 // REQUIRES: r.len() == size(); r unbacked.
@@ -310,7 +430,8 @@ inline bool HugeRegion::MaybeGet(Length n, PageId* absl_nonnull p,
                                  bool* absl_nonnull from_released) {
   if (n > longest_free()) return false;
   TC_ASSERT_GT(n, Length(0));
-  auto index = Length(tracker_.FindAndMark(n.raw_num()));
+  auto index =
+      Length(tracker_.FindAndMark<LongestFreeMode::kEager>(n.raw_num()));
 
   PageId page = location_.start().first_page() + index;
   *p = page;
@@ -321,11 +442,12 @@ inline bool HugeRegion::MaybeGet(Length n, PageId* absl_nonnull p,
 }
 
 // If release=true, release any hugepages made empty as a result.
-inline void HugeRegion::Put(Range r, bool release) {
+inline HugeRegion::PutResult HugeRegion::Put(
+    Range r, bool release, absl::FunctionRef<void()> on_longest_free_changed) {
   Length index = r.p - location_.start().first_page();
-  tracker_.Unmark(index.raw_num(), r.n.raw_num());
+  tracker_.Unmark<LongestFreeMode::kEager>(index.raw_num(), r.n.raw_num());
 
-  Dec(r, release);
+  return Dec(r, release, on_longest_free_changed);
 }
 
 // Release hugepages that are unused but backed.
@@ -334,7 +456,8 @@ inline void HugeRegion::Put(Range r, bool release) {
 // sophisticated mechanism similar to Filler/Cache, that accounts for a recent
 // peak while releasing pages.
 inline HugeLength HugeRegion::Release(
-    Length desired, HugeRegionAdaptiveRelease adaptive_release) {
+    Length desired, HugeRegionAdaptiveRelease adaptive_release,
+    absl::FunctionRef<void()> on_longest_free_changed) {
   const Length free_yet_backed = free_backed_count_.in_pages();
   const Length to_release = std::min(desired, free_yet_backed);
   if (to_release == Length(0)) return NHugePages(0);
@@ -365,7 +488,7 @@ inline HugeLength HugeRegion::Release(
     release_target += count;
     if (release_target == needed) break;
   }
-  return UnbackHugepages(should_unback);
+  return UnbackHugepages(should_unback, on_longest_free_changed);
 }
 
 inline void HugeRegion::AddSpanStats(SmallSpanStats* small,
@@ -495,8 +618,10 @@ inline void HugeRegion::Inc(Range r, bool* from_released) {
   *from_released = should_back;
 }
 
-inline void HugeRegion::Dec(Range r, bool release) {
+inline HugeRegion::PutResult HugeRegion::Dec(
+    Range r, bool release, absl::FunctionRef<void()> on_longest_free_changed) {
   Bitmap<kNumHugePages> should_unback;
+  HugeLength newly_free_backed = NHugePages(0);
   while (r.n > Length(0)) {
     const HugePage hp = HugePageContaining(r.p);
     const size_t i = (hp - location_.start()) / NHugePages(1);
@@ -509,18 +634,24 @@ inline void HugeRegion::Dec(Range r, bool release) {
     if (pages_used_[i] == Length(0)) {
       should_unback.SetBit(i);
       ++free_backed_count_;
+      ++newly_free_backed;
       unreleasable_hugepages_.ClearBit(i);
     }
     r.p += here;
     r.n -= here;
   }
-  if (release) {
-    UnbackHugepages(should_unback);
+  HugeLength unbacked = NHugePages(0);
+  if (release && newly_free_backed > NHugePages(0)) {
+    unbacked = UnbackHugepages(should_unback, on_longest_free_changed);
+    TC_ASSERT_LE(unbacked, newly_free_backed);
+    newly_free_backed -= unbacked;
   }
+  return {.free_backed = newly_free_backed, .unbacked = unbacked};
 }
 
 inline HugeLength HugeRegion::UnbackHugepages(
-    const Bitmap<kNumHugePages>& maybe_unback) {
+    const Bitmap<kNumHugePages>& maybe_unback,
+    absl::FunctionRef<void()> on_longest_free_changed) {
   HugeLength released = NHugePages(0);
   size_t i = 0;
   while (i < kNumHugePages) {
@@ -543,10 +674,13 @@ inline HugeLength HugeRegion::UnbackHugepages(
     // Temporarily block allocations to these pages.
     //
     // We both Mark and toggle pages_used_, as allocations use FindAndMark but
-    // Release only uses pages_used_.
+    // Release only uses pages_used_. unback_ may drop pageheap_lock below, so
+    // this is what keeps a concurrent Get, Put or Release away from the range
+    // until the syscall returns.
     //
     // TODO(b/73749855): Optimize release by consulting the bitmap first.
-    tracker_.Mark(NHugePages(i).in_pages().raw_num(), hl.in_pages().raw_num());
+    tracker_.Mark<LongestFreeMode::kEager>(NHugePages(i).in_pages().raw_num(),
+                                           hl.in_pages().raw_num());
     Length used;
     for (size_t k = i; k != j; ++k) {
       used += std::exchange(pages_used_[k], kPagesPerHugePage);
@@ -558,6 +692,10 @@ inline HugeLength HugeRegion::UnbackHugepages(
     TC_ASSERT_GE(free_backed_count_, hl);
     free_backed_count_ -= hl;
     unreleasable_hugepages_.SetRange(i, j - i);
+
+    // Marking the batch may depress longest_free(); resort the region in
+    // HugeRegionSet::list_ before unback_ can drop pageheap_lock.
+    on_longest_free_changed();
 
     if (ABSL_PREDICT_TRUE(unback_(HugeRange(p, hl)).success)) {
       nbacked_ -= hl;
@@ -581,8 +719,9 @@ inline HugeLength HugeRegion::UnbackHugepages(
     }
     TC_CHECK_EQ(used, hl.in_pages());
 
-    tracker_.Unmark(NHugePages(i).in_pages().raw_num(),
-                    hl.in_pages().raw_num());
+    tracker_.Unmark<LongestFreeMode::kEager>(NHugePages(i).in_pages().raw_num(),
+                                             hl.in_pages().raw_num());
+    on_longest_free_changed();
 
     i = j;
   }
@@ -599,15 +738,26 @@ template <typename Region>
 inline bool HugeRegionSet<Region>::MaybeGet(Length n, PageId* absl_nonnull page,
                                             bool* absl_nonnull from_released) {
   for (Region* region : list_) {
-    HugeLength before = region->free_backed();
+    const HugeLength free_backed_before = region->free_backed();
+    const HugeLength backed_before = RegionBacked(*region);
     if (region->MaybeGet(n, page, from_released)) {
-      HugeLength after = region->free_backed();
-      TC_ASSERT_LE(after, before);
-      HugeLength diff = before - after;
+      const HugeLength free_backed_after = region->free_backed();
+      const HugeLength backed_after = RegionBacked(*region);
+      TC_ASSERT_LE(free_backed_after, free_backed_before);
+      TC_ASSERT_GE(backed_after, backed_before);
+      const HugeLength diff = free_backed_before - free_backed_after;
       TC_ASSERT_GE(free_backed_count_, diff);
       free_backed_count_ -= diff;
+      const HugeLength newly_backed = backed_after - backed_before;
+      backed_huge_pages_ += newly_backed;
+      if (*from_released) {
+        ++misses_;
+      } else {
+        ++hits_;
+      }
       lowater_free_backed_ = std::min(lowater_free_backed_, free_backed_count_);
       Fix(region);
+      ReportStats({.backed = newly_backed});
       return true;
     }
   }
@@ -623,12 +773,17 @@ inline bool HugeRegionSet<Region>::MaybePut(Range r) {
   const bool release = !UseHugeRegionMoreOften();
   for (Region* region : list_) {
     if (region->contains(r.p)) {
-      HugeLength before = region->free_backed();
-      region->Put(r, release);
-      HugeLength after = region->free_backed();
-      TC_ASSERT_GE(after, before);
-      free_backed_count_ += (after - before);
+      // region->Put may drop pageheap_lock while unbacking the contiguous run
+      // of hugepages emptied by r. UnbackHugepages claims that entire run
+      // before unlocking, so apply Put's own deltas rather than before/after
+      // diffs across the lock drop.
+      const auto [free_backed, unbacked] =
+          region->Put(r, release, [&]() GOOGLE_MALLOC_SECTION { Fix(region); });
+      free_backed_count_ += free_backed;
+      TC_ASSERT_GE(backed_huge_pages_, unbacked);
+      backed_huge_pages_ -= unbacked;
       Fix(region);
+      ReportStats({.unbacked = unbacked});
       return true;
     }
   }
@@ -640,8 +795,13 @@ inline bool HugeRegionSet<Region>::MaybePut(Range r) {
 template <typename Region>
 inline void HugeRegionSet<Region>::Contribute(Region* region) {
   n_++;
+  const HugeLength backed = RegionBacked(*region);
+  backed_huge_pages_ += backed;
   free_backed_count_ += region->free_backed();
   AddToList(region);
+  if (backed > NHugePages(0)) {
+    ReportStats({.backed = backed});
+  }
 }
 
 template <typename Region>
@@ -663,26 +823,52 @@ inline Length HugeRegionSet<Region>::ReleasePages(
     Length region_target = to_release - released;
 
     Length region_released =
-        region.Release(region_target, use_adaptive).in_pages();
+        region
+            .Release(region_target, use_adaptive,
+                     [&]() GOOGLE_MALLOC_SECTION { Fix(&region); })
+            .in_pages();
     released += region_released;
   };
 
+  // Bound the number of regions visited.
+  //
+  // Once Release drops pageheap_lock around the unback syscall, a concurrent
+  // Get or Put can call Fix() and move the region we are standing on to a
+  // different place in list_. ++it then follows the node's new neighbours and
+  // can revisit regions instead of reaching the end.
+  //
+  // The iterator itself stays valid: regions are only ever added to the set,
+  // never removed or destroyed, and Fix() re-inserts under the same lock hold
+  // that removed. So this is a liveness concern, not a safety one.
+  //
+  // Each successful unback also grows `released`, so the `released >=
+  // to_release` test normally terminates the sweep. It does not if the unbacks
+  // keep failing: those still drop the lock but make no progress. This bound
+  // makes termination independent of that.
+  const size_t max_visits = n_;
+  size_t visits = 0;
+
   if (use_adaptive == HugeRegionAdaptiveRelease::kEnabled) {
     for (auto it = list_.rbegin(); it != list_.rend(); ++it) {
-      if (released >= to_release) break;
+      if (released >= to_release || visits++ >= max_visits) break;
       release_from_region(**it);
     }
   } else {
     for (Region* region : list_) {
-      if (released >= to_release) break;
+      if (released >= to_release || visits++ >= max_visits) break;
       release_from_region(*region);
     }
   }
 
   HugeLength released_hl = HLFromPages(released);
   TC_ASSERT_LE(released_hl, free_backed_count_);
+  TC_ASSERT_LE(released_hl, backed_huge_pages_);
   free_backed_count_ -= released_hl;
+  backed_huge_pages_ -= released_hl;
   lowater_free_backed_ = free_backed_count_;
+  if (released_hl > NHugePages(0)) {
+    ReportStats({.unbacked = released_hl});
+  }
 
   return released;
 }
@@ -702,6 +888,11 @@ inline void HugeRegionSet<Region>::Print(Printer& out) const {
     total_backed += region->backed();
     total_free_backed += region->free_backed();
   }
+  // An in-flight ReleasePages sweep has already subtracted its batches from
+  // each region's free_backed() (and completed batches from backed()), while
+  // ReleasePages updates backed_huge_pages_ and free_backed_count_ on return.
+  TC_ASSERT_LE(total_backed, backed_huge_pages_);
+  TC_ASSERT_LE(total_free_backed, free_backed_count_);
 
   out.printf(
       "HugeRegionSet: %v hugepages backed, %v backed and free, "
@@ -715,6 +906,53 @@ inline void HugeRegionSet<Region>::Print(Printer& out) const {
              in_pages > Length(0) ? static_cast<double>(total_free.raw_num()) /
                                         static_cast<double>(in_pages.raw_num())
                                   : 0.0);
+
+  const HugeLength usage = in_use_huge_pages();
+  const HugeLength usage_min = usage_tracker_.MinOverTime(kTimeseriesWindow);
+  const HugeLength usage_max = usage_tracker_.MaxOverTime(kTimeseriesWindow);
+  out.printf(
+      "HugeRegionSet: recent usage range: %zu min - %zu curr - %zu max MiB\n",
+      usage_min.in_mib(), usage.in_mib(), usage_max.in_mib());
+
+  const HugeLength free_min =
+      free_backed_tracker_.MinOverTime(kTimeseriesWindow);
+  const HugeLength free_max =
+      free_backed_tracker_.MaxOverTime(kTimeseriesWindow);
+  out.printf(
+      "HugeRegionSet: recent free backed range: %zu min - %zu curr - %zu max "
+      "MiB\n",
+      free_min.in_mib(), free_backed_count_.in_mib(), free_max.in_mib());
+
+  const ActivityEntry recent_activity = RecentActivity();
+  out.printf(
+      "HugeRegionSet: %.3f hit rate (%zu hits, %zu misses), "
+      "%zu MiB backed and %zu MiB unbacked in recent window\n",
+      HitRate(), hits_, misses_, recent_activity.backed.in_mib(),
+      recent_activity.unbacked.in_mib());
+
+  usage_tracker_.Print(out, "HugeRegionSet", "Usage");
+  free_backed_tracker_.Print(out, "HugeRegionSet", "Free backed");
+
+  const absl::Duration epoch_length = kTimeseriesWindow / kTimeseriesEpochs;
+  const int64_t epoch_ms = absl::ToInt64Milliseconds(epoch_length);
+  out.printf("\nHugeRegionSet: epoch length %lldms, number of records %zu",
+             epoch_ms, kTimeseriesEpochs);
+  int written = 0;
+  int64_t accumulated_delta_ms = 0;
+  activity_tracker_.Iter([&](size_t offset, size_t epoch_delta,
+                             const ActivityEntry& entry) GOOGLE_MALLOC_SECTION {
+    accumulated_delta_ms +=
+        absl::ToInt64Milliseconds(epoch_delta * epoch_length);
+    if (entry.backed == NHugePages(0) && entry.unbacked == NHugePages(0)) {
+      return;
+    }
+    if ((written++) % 100 == 0) {
+      out.printf("\nHugeRegionSet: Activity timeseries ");
+    }
+    out.printf("%zu:%zu:%v:%v,", offset, accumulated_delta_ms, entry.backed,
+               entry.unbacked);
+  });
+  out.printf("\n");
 }
 
 template <typename Region>
@@ -723,9 +961,62 @@ inline void HugeRegionSet<Region>::PrintInPbtxt(PbtxtRegion& hpaa) const {
   hpaa.PrintI64("huge_region_size", Region::size().in_bytes());
   hpaa.PrintI64("huge_region_low_water_mark_bytes",
                 lowater_free_backed_.in_bytes());
+  hpaa.PrintDouble("huge_region_hit_rate", HitRate());
+  const ActivityEntry recent_activity = RecentActivity();
+  hpaa.PrintI64("huge_region_recent_backed_bytes",
+                recent_activity.backed.in_bytes());
+  hpaa.PrintI64("huge_region_recent_unbacked_bytes",
+                recent_activity.unbacked.in_bytes());
   for (Region* region : list_) {
     auto detail = hpaa.CreateSubRegion("huge_region_details");
     region->PrintInPbtxt(detail);
+  }
+
+  const HugeLength usage = in_use_huge_pages();
+  const HugeLength usage_min = usage_tracker_.MinOverTime(kTimeseriesWindow);
+  const HugeLength usage_max = usage_tracker_.MaxOverTime(kTimeseriesWindow);
+  {
+    auto usage_stats = hpaa.CreateSubRegion("huge_region_usage_stats");
+    usage_stats.PrintI64("min_bytes", usage_min.in_bytes());
+    usage_stats.PrintI64("current_bytes", usage.in_bytes());
+    usage_stats.PrintI64("max_bytes", usage_max.in_bytes());
+  }
+
+  const HugeLength free_min =
+      free_backed_tracker_.MinOverTime(kTimeseriesWindow);
+  const HugeLength free_max =
+      free_backed_tracker_.MaxOverTime(kTimeseriesWindow);
+  {
+    auto free_stats = hpaa.CreateSubRegion("huge_region_free_backed_stats");
+    free_stats.PrintI64("min_bytes", free_min.in_bytes());
+    free_stats.PrintI64("current_bytes", free_backed_count_.in_bytes());
+    free_stats.PrintI64("max_bytes", free_max.in_bytes());
+  }
+
+  usage_tracker_.PrintInPbtxt(hpaa, "huge_region_usage_history");
+  free_backed_tracker_.PrintInPbtxt(hpaa, "huge_region_free_backed_history");
+
+  {
+    const absl::Duration epoch_length = kTimeseriesWindow / kTimeseriesEpochs;
+    auto history = hpaa.CreateSubRegion("huge_region_activity_history");
+    history.PrintI64("window_ms", absl::ToInt64Milliseconds(epoch_length));
+    history.PrintI64("epochs", kTimeseriesEpochs);
+    int64_t accumulated_delta_ms = 0;
+    activity_tracker_.Iter(
+        [&](size_t offset, size_t epoch_delta, const ActivityEntry& entry)
+            GOOGLE_MALLOC_SECTION {
+              accumulated_delta_ms +=
+                  absl::ToInt64Milliseconds(epoch_delta * epoch_length);
+              if (entry.backed == NHugePages(0) &&
+                  entry.unbacked == NHugePages(0)) {
+                return;
+              }
+              auto m = history.CreateSubRegion("measurements");
+              m.PrintI64("sequence_number", offset);
+              m.PrintI64("time_offset_ms", accumulated_delta_ms);
+              m.PrintI64("backed_bytes", entry.backed.in_bytes());
+              m.PrintI64("unbacked_bytes", entry.unbacked.in_bytes());
+            });
   }
 }
 
