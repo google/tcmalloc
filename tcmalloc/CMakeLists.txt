@@ -1684,9 +1684,12 @@ tcmalloc_cc_test_variants(
     "absl::core_headers"
     "absl::str_format"
     "absl::strings"
+    "tcmalloc::internal_allocation_guard"
     "tcmalloc::internal_logging"
+    "tcmalloc::internal_page_size"
     "tcmalloc::malloc_extension"
     "tcmalloc::malloc_hook"
+    "tcmalloc::testing_thread_manager"
 )
 
 tcmalloc_cc_test(
