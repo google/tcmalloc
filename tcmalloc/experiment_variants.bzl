@@ -29,12 +29,6 @@ experiment_variants = [
         "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_CFL_HUGEPAGE_OCCUPANCY_PRIORITIZATION"},
     },
     {
-        "name": "tcmalloc_demand_cycle_60s",
-        "malloc": "//tcmalloc",
-        "deps": ["//tcmalloc:common_8k_pages"],
-        "env": {"BORG_DISABLE_EXPERIMENTS": "TCMALLOC_SONIC_DEMAND_CYCLE_60S"},
-    },
-    {
         "name": "tcmalloc_enable_unfiltered_collapse",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],
