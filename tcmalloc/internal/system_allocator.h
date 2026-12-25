@@ -213,6 +213,9 @@ class SystemAllocator {
       absl::base_internal::SCHEDULE_KERNEL_ONLY};
 
   ExponentialBiased::State rnd_ ABSL_GUARDED_BY(spinlock_){0};
+  // The usable address bits if all addresses have low tags (see HasLowTag()),
+  // otherwise 0.
+  uintptr_t low_addr_mask_ ABSL_GUARDED_BY(spinlock_) = 0;
   absl::once_flag rnd_flag_;
 
   std::array<uintptr_t, kSecurityPartitions> next_sampled_or_cold_addr_
@@ -291,6 +294,8 @@ class SystemAllocator {
   [[nodiscard]] AddressRegionFactory::UsageHint TagToHint(MemoryTag tag) const;
   void BindMemory(void* base, size_t size, size_t partition) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(spinlock_);
+  // Seeds rnd_ and detects whether the kernel only has addresses with low tags.
+  void InitMmapHints() ABSL_EXCLUSIVE_LOCKS_REQUIRED(spinlock_);
   [[nodiscard]] uintptr_t RandomMmapHint(size_t size, size_t alignment,
                                          MemoryTag tag)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(spinlock_);
@@ -336,6 +341,12 @@ static_assert(kAddressBits <= 8 * sizeof(void*),
 [[nodiscard]] inline size_t RoundUp(const size_t size, const size_t alignment) {
   return RoundDown(size + alignment - 1, alignment);
 }
+
+// The largest size and alignment of a mapping with a low tag.  This is half of
+// a memory tag partition, because the partition of kSampledOrCold starts at
+// address 0, which is not usable.
+inline constexpr uintptr_t kMaxLowTagMmapSize = uintptr_t{1}
+                                                << (kLowTagShift - 1);
 
 [[nodiscard]] int MapFixedNoReplaceFlagAvailable();
 // Probes whether MADV_DONTNEED_LOCKED is supported, returning the advice to
@@ -584,15 +595,18 @@ void* SystemAllocator<Topology, NormalPartitions>::MmapAligned(
 template <typename Topology, size_t NormalPartitions>
 void* SystemAllocator<Topology, NormalPartitions>::MmapAlignedLocked(
     size_t size, size_t alignment, const MemoryTag tag) {
+  using system_allocator_internal::kMaxLowTagMmapSize;
   using system_allocator_internal::MapFixedNoReplaceFlagAvailable;
 
-  constexpr uintptr_t kTagFree = uintptr_t{1} << kTagShift;
-  // Each memory tag partition spans kTagFree bytes (whereas kTagMask is the
+  InitMmapHints();
+  // Each memory tag partition spans tag_free bytes (whereas kTagMask is the
   // multi-bit mask across all tags), so requests with size or alignment larger
-  // than kTagFree would cross tag boundaries or clear tag bits in
+  // than tag_free would cross tag boundaries or clear tag bits in
   // RandomMmapHint.
-  // TODO(b/141325493): Support allocations and alignments larger than kTagFree.
-  if (size == 0 || size > kTagFree || alignment == 0 || alignment > kTagFree ||
+  // TODO(b/141325493): Support allocations and alignments larger than tag_free.
+  const uintptr_t tag_free =
+      low_addr_mask_ != 0 ? kMaxLowTagMmapSize : uintptr_t{1} << kTagShift;
+  if (size == 0 || size > tag_free || alignment == 0 || alignment > tag_free ||
       !absl::has_single_bit(alignment)) {
     return nullptr;
   }
@@ -624,7 +638,6 @@ void* SystemAllocator<Topology, NormalPartitions>::MmapAlignedLocked(
         __builtin_unreachable();
       }();
 
-  bool first = !next_addr;
   if (!next_addr || !IsAlignedTo(next_addr, alignment) ||
       GetMemoryTag(reinterpret_cast<void*>(next_addr)) != tag ||
       GetMemoryTag(reinterpret_cast<void*>(next_addr + size - 1)) != tag) {
@@ -689,14 +702,6 @@ void* SystemAllocator<Topology, NormalPartitions>::MmapAlignedLocked(
       "MmapAligned() failed - unable to allocate with tag (hint=%p, size=%v, "
       "alignment=%v) - is something limiting address placement?",
       hint, size, alignment);
-  if (first) {
-    TC_LOG(
-        "Note: the allocation may have failed because TCMalloc assumes a "
-        "%u-bit virtual address space size; you may need to rebuild TCMalloc "
-        "with TCMALLOC_ADDRESS_BITS defined to your system's virtual address "
-        "space size",
-        kAddressBits);
-  }
   return nullptr;
 }
 
@@ -852,8 +857,7 @@ SystemAllocator<Topology, NormalPartitions>::TagToHint(MemoryTag tag) const {
 }
 
 template <typename Topology, size_t NormalPartitions>
-uintptr_t SystemAllocator<Topology, NormalPartitions>::RandomMmapHint(
-    size_t size, size_t alignment, const MemoryTag tag) {
+void SystemAllocator<Topology, NormalPartitions>::InitMmapHints() {
   // Rely on kernel's mmap randomization to seed our RNG.
   absl::base_internal::LowLevelCallOnce(
       &rnd_flag_, [&]() GOOGLE_MALLOC_SECTION {
@@ -874,8 +878,20 @@ uintptr_t SystemAllocator<Topology, NormalPartitions>::RandomMmapHint(
         munmap(seed, page_size);
         spinlock_.AssertHeld();
         rnd_ = ExponentialBiased::State{seed_value};
+        // Linux places this mapping above 2^kTagShift if there are 47 or more
+        // address bits.  The seed can have fewer bits than the address space,
+        // but the narrowest supported one has 39.
+        if (HasLowTag(seed_value)) {
+          low_addr_mask_ =
+              (uintptr_t{1} << std::max<int>(absl::bit_width(seed_value), 39)) -
+              1;
+        }
       });
+}
 
+template <typename Topology, size_t NormalPartitions>
+uintptr_t SystemAllocator<Topology, NormalPartitions>::RandomMmapHint(
+    size_t size, size_t alignment, const MemoryTag tag) {
 #if !defined(ABSL_HAVE_MEMORY_SANITIZER) && !defined(ABSL_HAVE_THREAD_SANITIZER)
   // We don't use the following bits:
   //
@@ -897,6 +913,10 @@ uintptr_t SystemAllocator<Topology, NormalPartitions>::RandomMmapHint(
   // tag.
   alignment = absl::bit_ceil(std::max(alignment, size));
 
+  const bool low_tag = low_addr_mask_ != 0;
+  const uintptr_t tag_shift = low_tag ? kLowTagShift : kTagShift;
+  const uintptr_t tag_mask = kTagMask >> (kTagShift - tag_shift);
+
   auto next_addr = [&](uintptr_t mask) ABSL_EXCLUSIVE_LOCKS_REQUIRED(
                        spinlock_) GOOGLE_MALLOC_SECTION {
     uintptr_t a;
@@ -905,13 +925,13 @@ uintptr_t SystemAllocator<Topology, NormalPartitions>::RandomMmapHint(
       const uintptr_t rnd_addr =
           static_cast<uintptr_t>(ExponentialBiased::GetRandom(rnd_))
           << (ExponentialBiased::kStateBits - ExponentialBiased::kRandomBits);
-      a = rnd_addr & mask & ~(alignment - 1) & ~kTagMask;
-      a |= static_cast<uintptr_t>(tag) << kTagShift;
-    } while (a == 0);
+      a = rnd_addr & mask & ~(alignment - 1) & ~tag_mask;
+      a |= static_cast<uintptr_t>(tag) << tag_shift;
+    } while (a == 0 || HasLowTag(a) != low_tag);
     return a;
   };
 
-  uintptr_t addr = next_addr(kAddrMask);
+  uintptr_t addr = next_addr(low_tag ? low_addr_mask_ : kAddrMask);
 
 #if defined(ABSL_HAVE_THREAD_SANITIZER)
 #if defined(__x86_64__)
