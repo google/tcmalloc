@@ -282,24 +282,24 @@ DEFINE_UPSTREAM_CS(TcmallocSlab_Internal_PushBatch)
 /* size_t TcmallocSlab_Internal_PopBatch(
  *     size_t size_class (x0),
  *     void** batch (x1),
- *     size_t len (x2),
- *     std::atomic<uint16_t>* begin_ptr (x3)) {
+ *     size_t len (x2)) {
  *   uint64_t* r8 = tcmalloc_rseq.slabs;
  *   if ((r8 & TCMALLOC_CACHED_SLABS_BIT) == 0) return 0;
  *   r8 &= ~TCMALLOC_CACHED_SLABS_BIT;
  *   Header* hdr = GetHeader(r8, size_class)
  *   Header r4 = *hdr
  *   uint64_t r9 = r4.current
- *   uint64_t r10 = *begin_ptr
- *   if (r9 <= r10) return 0
- *   r11 = min(len, r9 - r10)
  *   r13 = r8 + r9 * 8
  *   r12 = r1
- *   r14 = r1 + r11 * 8
+ *   r14 = r1 + len * 8
  * loop:
- *   r10 = *(r13 -= 8) (pre-index) Pop from slab
- *   *(r12 += 8) = r10  (post-index) Push to Batch
+ *   x3 = *(r13 -= 8) (pre-index) Pop from slab
+ *   if (x3 & 1) goto end
+ *   *(r12 += 8) = x3  (post-index) Push to Batch
  *   if (r12 != r14) goto loop
+ * end:
+ *   r11 = (r12 - r1) / 8
+ *   if (r11 == 0) return 0
  *   r4.current -= r11
  *   r4.remaining_capacity += r11
  *   *hdr = r4
@@ -319,34 +319,23 @@ TcmallocSlab_Internal_PopBatch:
   add x15, x8, x0, LSL #2    /* r15 = &hdr */
   ldr w4, [x15]              /* r4 = hdr */
   and x9, x4, #0xffff        /* r9 = current */
-  ldrh w10, [x3]             /* begin */
-  cmp w10, w9
-  bhs .LTcmallocSlab_Internal_PopBatch_no_items
-  sub w11, w9, w10          /* r11 = available items */
-  cmp w2, w11
-  csel w11, w2, w11, ls     /* r11 = min(len, available items), amount we are
-                               popping */
   add x13, x8, x9, LSL #3   /* r13 = current cpu slab stack  */
   mov x12, x1               /* r12 = batch */
-  add x14, x1, x11, LSL #3  /* r14 = batch + amount we are popping*8 */
-  tst w11, #1
-  beq .LTcmallocSlab_Internal_PopBatch_loop
-  ldr x10, [x13, #-8]!      /* r10 = [--r13] */
-  str x10, [x12], #8        /* [r12++] = r10 */
-  cmp w11, #1
-  beq .LTcmallocSlab_Internal_PopBatch_store
+  add x14, x1, x2, LSL #3   /* r14 = batch + len*8 */
 .LTcmallocSlab_Internal_PopBatch_loop:
-  ldr q4, [x13, #-16]!      /* q4 = [r13 - 2], r13 -= 2 */
-  str q4, [x12], #16        /* [r12 += 2] = q4 */
-  cmp x12, x14              /* if current batch == batch + amount we are
-                               popping */
+  ldr x3, [x13, #-8]!       /* r3 = [--r13] */
+  tbnz x3, #0, .LTcmallocSlab_Internal_PopBatch_done
+  str x3, [x12], #8         /* [r12++] = r3 */
+  cmp x12, x14              /* if current batch == batch + len */
   bne .LTcmallocSlab_Internal_PopBatch_loop
-.LTcmallocSlab_Internal_PopBatch_store:
-  sub x4, x4, x11           /* hdr.current -= r11 */
-  add x4, x4, x11, LSL #16  /* hdr.remaining_capacity += r11 */
+.LTcmallocSlab_Internal_PopBatch_done:
+  sub x11, x12, x1          /* r11 = r12 - r1 */
+  cbz x11, .LTcmallocSlab_Internal_PopBatch_no_items  /* avoid writing header if stopped */
+  sub x4, x4, x11, LSR #3   /* hdr.current -= r11 / 8 */
+  add x4, x4, x11, LSL #13  /* hdr.remaining_capacity += r11 / 8 */
   str w4, [x15]             /* store new hdr */
 .LTcmallocSlab_Internal_PopBatch_commit:
-  mov x0, x11
+  lsr x0, x11, #3           /* return r11 / 8 */
   ret
 .LTcmallocSlab_Internal_PopBatch_no_items:
   mov x0, #0
