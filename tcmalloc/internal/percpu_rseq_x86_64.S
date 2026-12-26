@@ -147,65 +147,18 @@ label##_trampoline:                                               \
 #else  /* !defined(__PIC__) || defined(__PIE__) */
 
 /*
- * FETCH_CPU assumes &__rseq_abi is in %rax.  We cannot call
- * tcmalloc_tls_fetch_pic at this point, as we have started our restartable
- * sequence.  If we are prempted there, the kernel will clear rseq_cs as
- * tcmalloc_tls_fetch_pic does not appear in the restartable sequence's address
- * range.
+ * Match percpu.h's initial-exec TLS model. Keep the thread-relative
+ * offset in %rax and use %fs-relative addressing through FETCH_SLABS.
  */
-#define FETCH_CPU(dest, offset) movzwl (%rax, offset), dest;
-#define FETCH_SLABS(dest) movq TCMALLOC_RSEQ_SLABS_OFFSET(%rax), dest
-#define START_RSEQ(src)                     \
-  .L##src##_abort:                          \
-  call tcmalloc_internal_tls_fetch_pic@PLT; \
-  movq __rseq_cs_##src@GOTPCREL(%rip), %r11;\
-  movq %r11, 8(%rax);                       \
+#define FETCH_CPU(dest, offset) movzwl %fs:(%rax, offset), dest;
+#define FETCH_SLABS(dest) movq %fs:TCMALLOC_RSEQ_SLABS_OFFSET(%rax), dest
+#define START_RSEQ(src)                       \
+  .L##src##_abort:                            \
+  movq __rseq_abi@GOTTPOFF(%rip), %rax;       \
+  movq __rseq_cs_##src@GOTPCREL(%rip), %r11;  \
+  movq %r11, %fs:8(%rax);                     \
   .L##src##_start:
 
-/*
- * We can safely call this function from within an RSEQ section as it only
- * generates a thread-local address which will not change across a missed
- * restart.  This must precede the construction of any preparatory state.
- */
-  .local tcmalloc_internal_tls_fetch_pic
-  .type tcmalloc_internal_tls_fetch_pic, @function
-tcmalloc_internal_tls_fetch_pic:
-  CFI(.cfi_startproc)
-  push %rbp
-  CFI(.cfi_def_cfa_offset 16)
-  CFI(.cfi_offset 6, -16)
-  mov %rsp, %rbp
-  CFI(.cfi_def_cfa_register 6)
-  sub $0x30, %rsp
-  mov %rsi, -0x08(%rbp)  /* atypical abi: tcmalloc_tls_fetch_pic preserves regs */
-  mov %rdi, -0x10(%rbp)
-  mov %rdx, -0x18(%rbp)
-  mov %rcx, -0x20(%rbp)
-  mov %r8,  -0x28(%rbp)
-  mov %r9,  -0x30(%rbp)
-  /*
-   * Below is an optimized relocatable TLS lookup per ELF spec:
-   *   http://www.akkadia.org/drepper/tls.pdf
-   * When possible, this is replaced at link-time with a call-free variant.
-   */
-  .byte 0x66;
-  leaq __rseq_abi@TLSGD(%rip), %rdi;
-  .word 0x6666;
-  rex64;
-  call __tls_get_addr@PLT;
-  mov -0x08(%rbp), %rsi
-  mov -0x10(%rbp), %rdi
-  mov -0x18(%rbp), %rdx
-  mov -0x20(%rbp), %rcx
-  mov -0x28(%rbp), %r8
-  mov -0x30(%rbp), %r9
-  add $0x30, %rsp
-  leave
-  CFI(.cfi_def_cfa_register 7)
-  CFI(.cfi_def_cfa_offset 8)
-  ret; /* &__rseq_abi in %rax */
-  CFI(.cfi_endproc)
-ENCODE_SIZE(tcmalloc_internal_tls_fetch_pic)
 #endif  /* !defined(__PIC__) || defined(__PIE__) */
 
 /* ---------------- end helper macros ---------------- */
