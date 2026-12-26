@@ -72,6 +72,17 @@ std::string MappingName(void* mmap_start, size_t mmap_size) {
   return "";
 }
 
+// Returns the largest size and alignment that MmapAligned() supports.
+size_t MaxMmapSize() {
+  void* p = mmap(nullptr, GetPageSize(), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
+                 -1, 0);
+  TC_CHECK_NE(p, MAP_FAILED);
+  TC_CHECK_EQ(munmap(p, GetPageSize()), 0);
+  return HasLowTag(reinterpret_cast<uintptr_t>(p))
+             ? system_allocator_internal::kMaxLowTagMmapSize
+             : uintptr_t{1} << kTagShift;
+}
+
 class MmapAlignedTest : public testing::TestWithParam<size_t> {
  protected:
   void MmapAndCheck(size_t size, size_t alignment) {
@@ -88,6 +99,8 @@ class MmapAlignedTest : public testing::TestWithParam<size_t> {
       EXPECT_EQ(IsNormalMemory(p), tag == MemoryTag::kNormal);
       EXPECT_EQ(IsSampledOrColdMemory(p), tag == MemoryTag::kSampledOrCold);
       EXPECT_EQ(IsGuardedMemory(p), tag == MemoryTag::kGuarded);
+      EXPECT_EQ(HasLowTag(reinterpret_cast<uintptr_t>(p)),
+                MaxMmapSize() < uintptr_t{1} << kTagShift);
       EXPECT_EQ(GetMemoryTag(p), tag);
       EXPECT_EQ(GetMemoryTag(static_cast<char*>(p) + size - 1), tag);
       if (tcmalloc::NamedVMAsSupported()) {
@@ -114,7 +127,7 @@ INSTANTIATE_TEST_SUITE_P(VariedAlignment, MmapAlignedTest,
                          testing::Values(kSmallButSlowTCMallocPageSize,
                                          kDefaultTCMallocPageSize,
                                          kHugePageSize, kMinMmapAlloc,
-                                         uintptr_t{1} << kTagShift));
+                                         MaxMmapSize()));
 
 TEST_P(MmapAlignedTest, CorrectAlignmentAndTag) {
   MmapAndCheck(kHugePageSize, GetParam());
@@ -123,7 +136,7 @@ TEST_P(MmapAlignedTest, CorrectAlignmentAndTag) {
 // Ensure mmap sizes near kTagMask still have the correct tag at the beginning
 // and end of the mapping.
 TEST_F(MmapAlignedTest, LargeSizeSmallAlignment) {
-  MmapAndCheck(uintptr_t{1} << kTagShift, 1 << 12);
+  MmapAndCheck(MaxMmapSize(), 1 << 12);
 }
 
 TEST(SystemAllocatorTest, ReleaseLockedMemory) {
@@ -206,6 +219,34 @@ TEST(SystemAllocatorTest, SetAnonVmaNameHandlesEmptyAndSubstringViews) {
   }
 }
 
+TEST(MemoryTagTest, LowTag) {
+  if (!kLowTagsSupported) {
+    GTEST_SKIP() << "All addresses have high tags";
+  }
+  for (MemoryTag tag : {MemoryTag::kSampledOrCold, MemoryTag::kSampledOrColdP1,
+                        MemoryTag::kGuarded, MemoryTag::kMetadata,
+                        MemoryTag::kNormalP0, MemoryTag::kNormalP1}) {
+    const uintptr_t tag_bits = static_cast<uintptr_t>(tag);
+    const uintptr_t low = (tag_bits << kLowTagShift) + 0x1230;
+    // The bit above the tag makes the address with tag 0 high as well.
+    const uintptr_t high =
+        (tag_bits << kTagShift) + (uintptr_t{1} << (kAddressBits - 2)) + 0x1230;
+    // Bits 39-41 are only used on kernels with 42 address bits.
+    const uintptr_t low42 = low | (uintptr_t{7} << 39);
+    EXPECT_TRUE(HasLowTag(low));
+    EXPECT_TRUE(HasLowTag(low42));
+    EXPECT_FALSE(HasLowTag(high));
+    EXPECT_EQ(WithHighTag(high), high);
+    for (uintptr_t addr : {low, low42, high}) {
+      const void* ptr = reinterpret_cast<const void*>(addr);
+      EXPECT_EQ(GetMemoryTag(ptr), tag);
+      EXPECT_EQ(IsNormalMemory(ptr),
+                tag == MemoryTag::kNormalP0 || tag == MemoryTag::kNormalP1);
+      EXPECT_EQ(IsSampledOrColdMemory(ptr), IsSampledOrColdMemory(tag));
+    }
+  }
+}
+
 TEST(SystemAllocatorTest, MmapAlignedRejectsOutOfPartitionSizeAndAlignment) {
   constexpr size_t kMinMmapAlloc = 1 << 30;
   NumaTopology<2> topology;
@@ -213,11 +254,11 @@ TEST(SystemAllocatorTest, MmapAlignedRejectsOutOfPartitionSizeAndAlignment) {
   SystemAllocator<NumaTopology<2>, 1> allocator(topology, kMinMmapAlloc);
 
   const size_t kPageSize = GetPageSize();
-  constexpr size_t kPartitionSize = uintptr_t{1} << kTagShift;
-  EXPECT_EQ(allocator.MmapAligned(kPageSize, 2 * kPartitionSize,
+  const size_t max_size = MaxMmapSize();
+  EXPECT_EQ(allocator.MmapAligned(kPageSize, 2 * max_size,
                                   MemoryTag::kSampledOrCold),
             nullptr);
-  EXPECT_EQ(allocator.MmapAligned(kPartitionSize + kPageSize, kPageSize,
+  EXPECT_EQ(allocator.MmapAligned(max_size + kPageSize, kPageSize,
                                   MemoryTag::kNormal),
             nullptr);
 }

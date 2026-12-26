@@ -204,8 +204,9 @@ class FakeHugePageStaticForwarder : private Parameters {
     } while (!fake_allocation_.compare_exchange_weak(
         allocation, new_allocation, std::memory_order_relaxed));
 
-    void* ptr = reinterpret_cast<void*>(
-        aligned_allocation | (static_cast<uintptr_t>(tag) << kTagShift));
+    void* ptr =
+        reinterpret_cast<void*>(aligned_allocation | kFakeAddressBit |
+                                (static_cast<uintptr_t>(tag) << kTagShift));
     TC_CHECK_EQ(GetMemoryTag(ptr), tag);
     return AddressRange{ptr, bytes};
   }
@@ -287,16 +288,16 @@ class FakeHugePageStaticForwarder : private Parameters {
   }
 
   void Back(Range r) {
-    const uintptr_t start =
-        reinterpret_cast<uintptr_t>(r.p.start_addr()) & ~kTagMask;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(r.p.start_addr()) &
+                            ~(kFakeAddressBit | kTagMask);
     const uintptr_t end = start + r.n.in_bytes();
     TC_CHECK_LE(end, fake_allocation_);
     MarkPagesResident(r);
   }
 
   [[nodiscard]] MemoryModifyStatus ReleasePages(Range r) {
-    const uintptr_t start =
-        reinterpret_cast<uintptr_t>(r.p.start_addr()) & ~kTagMask;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(r.p.start_addr()) &
+                            ~(kFakeAddressBit | kTagMask);
     const uintptr_t end = start + r.n.in_bytes();
     TC_CHECK_LE(end, fake_allocation_);
     CheckNotLive(r);
@@ -356,6 +357,9 @@ class FakeHugePageStaticForwarder : private Parameters {
   static int64_t FakeClock() { return clock_.load(std::memory_order_relaxed); }
   static double FakeClockFrequency() { return 1e9; }
 
+  // Keeps addresses with tag 0 from having a low tag.
+  static constexpr uintptr_t kFakeAddressBit = uintptr_t{1}
+                                               << (kAddressBits - 2);
   std::atomic<uintptr_t> fake_allocation_ = 0x1000;
   static inline std::atomic<int64_t> clock_{0};
 

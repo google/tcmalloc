@@ -80,7 +80,7 @@ TEST(AddressBits, CpuVirtualBits) {
         &config, absl::string_view(reinterpret_cast<const char*>(buf), size));
   } while (true);
 
-  constexpr absl::string_view token = "CONFIG_PGTABLE_LEVELS=";
+  constexpr absl::string_view token = "CONFIG_ARM64_VA_BITS=";
   ASSERT_THAT(config, testing::HasSubstr(token));
   auto position = config.find(token);
   ASSERT_NE(position, std::string::npos);
@@ -88,14 +88,13 @@ TEST(AddressBits, CpuVirtualBits) {
   auto eol = config.find('\n', position);
   ASSERT_NE(eol, std::string::npos);
   ASSERT_NE(eol, position);
-  absl::string_view string_levels(&config[position], eol - position);
-  int levels;
-  ASSERT_TRUE(absl::SimpleAtoi(string_levels, &levels)) << string_levels;
+  absl::string_view string_bits(&config[position], eol - position);
+  int kernel_bits;
+  ASSERT_TRUE(absl::SimpleAtoi(string_bits, &kernel_bits)) << string_bits;
 
-  ASSERT_GE(levels, 3);
-  const int kImplementedVirtualBits = 39 + (levels - 3) * 9;
-  ASSERT_EQ(kAddressBits, kImplementedVirtualBits);
-  ASSERT_GE(kAddressBits, std::min(kImplementedVirtualBits, kPointerBits));
+  ASSERT_GE(kernel_bits, 39);
+  // Linux uses addresses above 48 bits only if an mmap hint asks for them.
+  ASSERT_GE(kAddressBits, std::min({48, kernel_bits, kPointerBits}));
 #endif
 }
 

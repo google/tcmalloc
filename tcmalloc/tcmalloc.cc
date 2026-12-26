@@ -737,6 +737,15 @@ static constexpr uintptr_t kNormalOrBadDeallocationMask =
 static constexpr uintptr_t kTagOrBadDeallocationMask =
     kBadDeallocationHighMask | kTagMask | kBadAlignmentMask;
 
+// Returns true if ptr is a well-formed normal pointer with a low tag.  The
+// deallocation fast paths only accept high tags, so that they stay the same on
+// kernels without low tags.  The slow paths handle these pointers.
+[[nodiscard]] static inline bool IsNormalWithLowTag(const void* ptr) {
+  const uintptr_t uptr = absl::bit_cast<uintptr_t>(ptr);
+  return HasLowTag(uptr) &&
+         (WithHighTag(uptr) & kNormalOrBadDeallocationMask) == kNormalMask;
+}
+
 // Handles freeing object that doesn't have size class, i.e. which
 // is either large or sampled. We explicitly prevent inlining it to
 // keep it out of fast-path. This helps avoid expensive
@@ -862,16 +871,18 @@ bool CorrectAlignment(void* ptr, std::align_val_t alignment);
 
 ABSL_ATTRIBUTE_NOINLINE static void do_unsized_free_irregular(
     void* ptr, DynamicPolicy policy) {
-  const uintptr_t uptr = absl::bit_cast<uintptr_t>(ptr);
+  const uintptr_t uptr = WithHighTag(absl::bit_cast<uintptr_t>(ptr));
   // Well-formed normal pointers are handled by the caller.  Any bad bits (bad
   // high bits, misalignment, or a tag other than kSampledOrCold and
   // kSampledOrColdP1, e.g. kGuarded for GWP-ASan allocations, which may be
   // right-aligned) send the pointer to InvokeHooksAndFreePages(), which handles
   // or rejects it.  Only aligned cold-tagged pointers can belong to small cold
   // spans; sampled and large cold allocations have sizeclass 0 and go there
-  // too.
+  // too.  The caller also leaves well-formed normal pointers with low tags to
+  // this function.
   if (ABSL_PREDICT_FALSE(
-          (uptr & kTagOrBadDeallocationMask & ~kSampledOrColdTagBits) != 0)) {
+          (uptr & kTagOrBadDeallocationMask & ~kSampledOrColdTagBits) != 0 &&
+          !IsNormalWithLowTag(ptr))) {
     SLOW_PATH_BARRIER();
     InvokeHooksAndFreePages(ptr, std::nullopt, policy);
     return;
@@ -937,6 +948,7 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void do_free(void* ptr, Policy policy) {
 //     (low bits set).
 //   - Large cold allocation (> kMaxSize): kSampledOrCold tag, span-aligned,
 //     size class 0.
+//   - Normal allocation with a low tag, see HasLowTag().
 //   (Small cold objects never get here.  If not page aligned, they pass
 //   the address check; if page aligned, the pagemap gives a cold size class.)
 //
@@ -960,8 +972,19 @@ template <typename Policy>
 ABSL_ATTRIBUTE_NOINLINE static void handle_sampled_or_illformed_ptrs(
     void* ptr, size_t size, Policy policy) {
   TC_ASSERT_NE(ptr, nullptr);
+  if (IsNormalWithLowTag(ptr)) {
+    // Same as fast_free_with_size(), which only works with high tags.
+    TC_ASSERT(CorrectSize(ptr, size, policy));
+    const auto [is_small, size_class] = tc_globals.sizemap().GetSizeClass(
+        policy.AccessAsHot().InSamePartitionAs(ptr), size);
+    if (ABSL_PREDICT_TRUE(is_small)) {
+      return FreeSmall(ptr, size, size_class);
+    }
+    return InvokeHooksAndFreePages(ptr, size, DynamicPolicy(policy));
+  }
+
   auto tag = GetMemoryTag(ptr);
-  const uintptr_t uptr = absl::bit_cast<uintptr_t>(ptr);
+  const uintptr_t uptr = WithHighTag(absl::bit_cast<uintptr_t>(ptr));
   TC_ASSERT((uptr & (kBadAlignmentMask | kBadDeallocationHighMask)) != 0 ||
             (tag != MemoryTag::kNormal && tag != MemoryTag::kNormalP1));
 
@@ -1031,7 +1054,7 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void do_free_with_size(void* ptr,
     // aligned pointers still consult it: sampled spans and large cold objects
     // have size class 0 and need the slow path.
     bool is_small_cold =
-        (uptr & kTagOrBadDeallocationMask) == kSampledOrColdMask &&
+        (WithHighTag(uptr) & kTagOrBadDeallocationMask) == kSampledOrColdMask &&
         ((uptr & (kPageSize - 1)) != 0 ||
          IsColdSizeClass(
              tc_globals.pagemap().sizeclass(PageIdContaining(ptr))));

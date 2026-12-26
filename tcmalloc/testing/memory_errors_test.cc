@@ -1080,7 +1080,7 @@ TEST_F(TcMallocTest, CorruptedPointerAlignedDelete) {
           }
         },
         absl::StrCat(
-            "Attempted to free corrupted pointer"
+            "Attempted to free corrupted pointer.*Expected alignment"
             ));
   }
 }

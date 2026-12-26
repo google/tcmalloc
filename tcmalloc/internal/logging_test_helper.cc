@@ -25,7 +25,7 @@
 // tcmalloc, but before any constructor regardless of its priority. In
 // particular, it precedes the priority-0 constructors emitted by coverage
 // instrumentation, which call malloc() and would otherwise initialize tcmalloc
-// before the limit is in place. Leave some headroom so RandomMmapHint's
+// before the limit is in place. Leave some headroom so InitMmapHints'
 // single-page seed mmap() succeeds while failing SystemAllocator's region
 // reservations.
 void LowerRlimitAs() {
