@@ -30,7 +30,7 @@ namespace {
 struct FuzzSizeClassInfo {
   uint32_t size;
   uint32_t pages;
-  uint8_t num_to_move;
+  uint16_t num_to_move;
 };
 
 void FuzzSizeMap(const std::vector<FuzzSizeClassInfo>& fuzz_info) {

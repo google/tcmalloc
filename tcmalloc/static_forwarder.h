@@ -302,39 +302,54 @@ class StaticForwarder : private Parameters {
       ABSL_LOCKS_EXCLUDED(pageheap_lock) {
     TC_ASSERT_NE(free_spans.size(), 0);
     TC_ASSERT_LE(free_spans.size(), kMaxObjectsToMove);
+
+    // Chunk the operations to save on stack space; AllocationState is large
+    // (24 bytes), and allocating for the worst case of kMaxObjectsToMove
+    // makes our stack usage so large that we need to limit kMaxObjectsToMove
+    // (causing more locking events on the TC/CFL than necessary).
+    // Most operations have objects_per_span > 1 and have relatively short
+    // free_spans and thus fit into one chunk.
+    constexpr size_t kMaxChunkSize = 64;
+    PageAllocatorInterface::AllocationState allocs[kMaxChunkSize];
     const MemoryTag tag = GetMemoryTag(free_spans[0]->start_address());
-    PageAllocatorInterface::AllocationState allocs[kMaxObjectsToMove];
-    // Unregister size class doesn't require holding any locks.
-    for (int i = 0, n = free_spans.size(); i < n; ++i) {
-      Span* const free_span = free_spans[i];
-      TC_ASSERT_EQ(GetMemoryTag(free_span->start_address()), tag);
-      TC_ASSERT(
-          !state.pagemap().GetDescriptor(free_span->first_page()).sampled());
-      const bool donated =
-          state.pagemap().UnregisterSizeClass(free_span, pages_per_span);
 
-      // Before taking pageheap_lock, prefetch the PageTrackers these spans are
-      // on.
-      const PageId p = free_span->first_page();
+    for (size_t chunk_start = 0; chunk_start < free_spans.size();
+         chunk_start += kMaxChunkSize) {
+      size_t n = std::min(free_spans.size() - chunk_start, kMaxChunkSize);
+      absl::Span<Span*> chunk = free_spans.subspan(chunk_start, n);
 
-      // In huge_page_filler.h, we static_assert that PageTracker's key elements
-      // for deallocation are within the first two cachelines.
-      void* pt = state.pagemap().GetHugepage(p);
-      // Prefetch for writing, as we will issue stores to the PageTracker
-      // instance.
-      PrefetchW(pt);
-      PrefetchW(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(pt) +
-                                        ABSL_CACHELINE_SIZE));
+      // Unregister size class doesn't require holding any locks.
+      for (int i = 0; i < n; ++i) {
+        Span* const free_span = chunk[i];
+        TC_ASSERT_EQ(GetMemoryTag(free_span->start_address()), tag);
+        TC_ASSERT(
+            !state.pagemap().GetDescriptor(free_span->first_page()).sampled());
+        const bool donated =
+            state.pagemap().UnregisterSizeClass(free_span, pages_per_span);
 
-      allocs[i].r = Range(p, pages_per_span);
-      allocs[i].donated = donated;
+        // Before taking pageheap_lock, prefetch the PageTrackers these spans
+        // are on.
+        const PageId p = free_span->first_page();
+
+        // In huge_page_filler.h, we static_assert that PageTracker's key
+        // elements for deallocation are within the first two cachelines.
+        void* pt = state.pagemap().GetHugepage(p);
+        // Prefetch for writing, as we will issue stores to the PageTracker
+        // instance.
+        PrefetchW(pt);
+        PrefetchW(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(pt) +
+                                          ABSL_CACHELINE_SIZE));
+
+        allocs[i].r = Range(p, pages_per_span);
+        allocs[i].donated = donated;
+      }
+      Span::Delete(chunk);
+      const AccessDensityPrediction density = AccessDensity(objects_per_span);
+      SpanAllocInfo span_alloc_info = {.objects_per_span = objects_per_span,
+                                       .density = density};
+      ReturnAllocsToPageHeap(tag, absl::MakeSpan(allocs, chunk.size()),
+                             span_alloc_info);
     }
-    Span::Delete(free_spans);
-    const AccessDensityPrediction density = AccessDensity(objects_per_span);
-    SpanAllocInfo span_alloc_info = {.objects_per_span = objects_per_span,
-                                     .density = density};
-    ReturnAllocsToPageHeap(tag, absl::MakeSpan(allocs, free_spans.size()),
-                           span_alloc_info);
   }
 
   // Clock consumed by the filler and huge cache.  Tests substitute a fake so

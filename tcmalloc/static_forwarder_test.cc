@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <array>
 #include <new>
 #include <random>
 #include <variant>
@@ -467,6 +468,18 @@ TEST(StaticForwarderDeathTest, MapObjectsToSpansErrors) {
   // Double free (after deallocation, span descriptor is invalid)
   EXPECT_DEATH(ProdForwarder::MapObjectsToSpans({&ptr, 1}, &got, size_class),
                "Possible double free detected|Mismatched-size-class");
+}
+
+TEST_P(StaticForwarderSpanTest, DeallocateManySpans) {
+  std::array<Span*, kMaxObjectsToMove> spans;
+  for (unsigned i = 0; i < kMaxObjectsToMove; ++i) {
+    spans[i] = ProdForwarder::AllocateSpan(size_class_, objects_per_span_,
+                                           pages_per_span_);
+    ASSERT_NE(spans[i], nullptr);
+  }
+
+  ProdForwarder::DeallocateSpans(objects_per_span_, pages_per_span_,
+                                 absl::MakeSpan(spans));
 }
 
 class StaticForwarderEnvironment {
