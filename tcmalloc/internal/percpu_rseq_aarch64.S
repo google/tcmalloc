@@ -143,10 +143,10 @@ label##_trampoline:                                               \
 #define FETCH_CPU(dest, offset) ldrh dest, [x5, offset]
 #define FETCH_SLABS(dest) ldr dest, [x5, TCMALLOC_RSEQ_SLABS_OFFSET]
 
-/* With PIE  have initial-exec TLS, even in the presence of position
-   independent code. */
-#if !defined(__PIC__) || defined(__PIE__)
-
+/*
+ * Match percpu.h's initial-exec TLS model. This sequence is already
+ * position-independent, so we can use it for PIC builds as well.
+ */
 #define START_RSEQ(src)                         \
   .L##src##_abort:                              \
   mrs     x5, tpidr_el0;                        \
@@ -158,41 +158,6 @@ label##_trampoline:                                               \
   str     x6, [x5, #8];                         \
   .L##src##_start:
 
-#else  /* !defined(__PIC__) || defined(__PIE__) */
-
-/*
- * In the case where we can't guarantee we have initial-exec TLS we obtain
- * __rseq_abi's TP offset using a TLS descriptor sequence, which we then add to
- * the TP to get __rseq_abi's address.
- * The call to the TLS descriptor can be optimized away by the linker, but since
- * we can not guarantee it will we must save and restore the registers used to
- * store the arguments of our functions. The function with most arguments has 5
- * arguments, so we save x0-x4 and lr.
- * TODO: Add PAC support because we are spiling LR.
- */
-#define START_RSEQ(src)                        \
-  .L##src##_abort:                             \
-  mov     x5, lr;                              \
-  stp     x0, x1, [sp, -48]!;                  \
-  stp     x2, x3, [sp, #16];                   \
-  stp     x4, x5, [sp, #32];                   \
-  adrp    x0, :tlsdesc:__rseq_abi;             \
-  ldr     x1, [x0, :tlsdesc_lo12:__rseq_abi];  \
-  add     x0, x0, :tlsdesc_lo12:__rseq_abi;    \
-  .tlsdesccall __rseq_abi;                     \
-  blr     x1;                                  \
-  ldp     x4, x5, [sp, #32];                   \
-  mov     lr, x5;                              \
-  mrs     x5, tpidr_el0;                       \
-  add     x5, x5, x0;                          \
-  ldp     x2, x3, [sp, #16];                   \
-  ldp     x0, x1, [sp], #48;                   \
-  adrp    x6, :got:__rseq_cs_##src;            \
-  ldr     x6, [x6, :got_lo12:__rseq_cs_##src]; \
-  str     x6, [x5, #8];                        \
-  .L##src##_start:
-
-#endif
 /* ---------------- end helper macros ---------------- */
 
 /* start of atomic restartable sequences */
