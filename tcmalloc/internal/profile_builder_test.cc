@@ -49,6 +49,8 @@
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memset.h"
 #include "re2/re2.h"
 #include "tcmalloc/internal/environment.h"
 #include "tcmalloc/internal/fake_profile.h"
@@ -1611,7 +1613,8 @@ TEST(ProfileConverterTest,
     for (size_t i = 0; i < kSpanSize / 2; ++i) {
       buf[i] = static_cast<char>(rng() | 1);
     }
-    std::memset(buf.data() + kSpanSize / 2, 0, kSpanSize / 2);
+    gtl::c_memset_n(absl::MakeSpan(buf).subspan(kSpanSize / 2), 0,
+                    kSpanSize / 2);
   }
 
   StubPageFlags pageflags;

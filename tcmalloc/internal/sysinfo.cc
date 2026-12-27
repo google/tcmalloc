@@ -27,6 +27,8 @@
 #include "absl/functional/function_ref.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memmove.h"
 #include "tcmalloc/internal/config.h"
 #include "tcmalloc/internal/cpu_utils.h"
 #include "tcmalloc/internal/util.h"
@@ -99,7 +101,7 @@ std::optional<CpuSet> ParseCpulist(
     }
 
     carry_over = current.size() - consumed;
-    memmove(buf.data(), buf.data() + consumed, carry_over);
+    gtl::c_memmove(buf, absl::MakeConstSpan(buf).subspan(consumed), carry_over);
   }
 
   return set;
