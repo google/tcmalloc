@@ -444,15 +444,6 @@ function(tcmalloc_cc_test_variants)
     DEPS ${TCMALLOC_DEPS} tcmalloc::tcmalloc tcmalloc::common_8k_pages
     ENV ${TCMALLOC_ENV} "BORG_EXPERIMENTS=TCMALLOC_SONIC_ROUND_ENORMOUS_ALLOCS_TO_HUGEPAGE"
   )
-  tcmalloc_cc_test(NAME ${TCMALLOC_NAME}_tcmalloc_span_bitmap_ablation
-    ${EXTRA_ARGS}
-    SRCS ${TCMALLOC_SRCS}
-    HDRS ${TCMALLOC_HDRS}
-    COPTS ${TCMALLOC_COPTS}
-    LINKOPTS ${TCMALLOC_LINKOPTS}
-    DEPS ${TCMALLOC_DEPS} tcmalloc::tcmalloc tcmalloc::common_8k_pages
-    ENV ${TCMALLOC_ENV} "BORG_EXPERIMENTS=TCMALLOC_SONIC_SPAN_BITMAP_ABLATION"
-  )
   tcmalloc_cc_test(NAME ${TCMALLOC_NAME}_tcmalloc_subrelease_order_by_allocation_time
     ${EXTRA_ARGS}
     SRCS ${TCMALLOC_SRCS}
@@ -730,13 +721,6 @@ function(tcmalloc_cc_binary_variants)
     DEPS ${TCMALLOC_DEPS} tcmalloc::tcmalloc tcmalloc::common_8k_pages
   )
   tcmalloc_cc_binary(NAME ${TCMALLOC_NAME}_tcmalloc_round_enormous_allocs_to_hugepage
-    SRCS ${TCMALLOC_SRCS}
-    HDRS ${TCMALLOC_HDRS}
-    COPTS ${TCMALLOC_COPTS}
-    LINKOPTS ${TCMALLOC_LINKOPTS}
-    DEPS ${TCMALLOC_DEPS} tcmalloc::tcmalloc tcmalloc::common_8k_pages
-  )
-  tcmalloc_cc_binary(NAME ${TCMALLOC_NAME}_tcmalloc_span_bitmap_ablation
     SRCS ${TCMALLOC_SRCS}
     HDRS ${TCMALLOC_HDRS}
     COPTS ${TCMALLOC_COPTS}
