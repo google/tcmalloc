@@ -349,17 +349,7 @@ std::atomic<central_freelist_internal::CflHugepageOccupancyPrioritization>
         central_freelist_internal::CflHugepageOccupancyPrioritization::
             kDisabled);
 
-static std::atomic<bool>& fix_max_capacity_bug_enabled() {
-  ABSL_CONST_INIT static absl::once_flag flag;
-  ABSL_CONST_INIT static std::atomic<bool> v{true};
-  absl::base_internal::LowLevelCallOnce(&flag, [&]() {
-    if (IsExperimentActive(
-            Experiment::TCMALLOC_SONIC_FIX_MAX_CAPACITY_BUG_ABLATION)) {
-      v.store(false, std::memory_order_relaxed);
-    }
-  });
-  return v;
-}
+ABSL_CONST_INIT static std::atomic<bool> fix_max_capacity_bug_enabled(true);
 
 // Configures short and long intervals to zero by default. We expect to set them
 // to the non-zero durations once the feature is no longer experimental.
@@ -489,7 +479,7 @@ HugeRegionUsageOption Parameters::huge_region_option() {
 }
 
 bool Parameters::fix_max_capacity_bug() {
-  return fix_max_capacity_bug_enabled().load(std::memory_order_relaxed);
+  return fix_max_capacity_bug_enabled.load(std::memory_order_relaxed);
 }
 
 HeapPartitioningMode Parameters::heap_partitioning_mode() {
@@ -1037,12 +1027,12 @@ void TCMalloc_Internal_SetEventTraceMemoryLimit(size_t v) {
 }
 
 bool TCMalloc_Internal_GetFixMaxCapacityBug() {
-  return tcmalloc::tcmalloc_internal::fix_max_capacity_bug_enabled().load(
+  return tcmalloc::tcmalloc_internal::fix_max_capacity_bug_enabled.load(
       std::memory_order_relaxed);
 }
 
 void TCMalloc_Internal_SetFixMaxCapacityBug(bool v) {
-  tcmalloc::tcmalloc_internal::fix_max_capacity_bug_enabled().store(
+  tcmalloc::tcmalloc_internal::fix_max_capacity_bug_enabled.store(
       v, std::memory_order_relaxed);
 }
 

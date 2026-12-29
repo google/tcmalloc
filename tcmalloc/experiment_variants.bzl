@@ -47,12 +47,6 @@ experiment_variants = [
         "env": {"BORG_DISABLE_EXPERIMENTS": "TCMALLOC_SONIC_FILLER_PREFER_RELEASED_OVER_DONATED"},
     },
     {
-        "name": "tcmalloc_fix_max_capacity_bug_ablation",
-        "malloc": "//tcmalloc",
-        "deps": ["//tcmalloc:common_8k_pages"],
-        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_FIX_MAX_CAPACITY_BUG_ABLATION"},
-    },
-    {
         "name": "tcmalloc_min_free_bytes_to_break_hugepage_dense_128k",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],
