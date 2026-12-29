@@ -135,6 +135,21 @@ class PageFlags final : public PageFlagsBase {
   [[nodiscard]] absl::StatusCode MaybeReadOne(uintptr_t vaddr, uint64_t& flags,
                                               bool& is_huge);
 
+  // Number of pageflags entries in one hugepage-aligned window.
+  [[nodiscard]] size_t EntriesPerWindow() const;
+
+  // Reads the pageflags entries [first, last) of the hugepage-aligned window
+  // starting at `window_start` into buf_[first, last). Returns false if the
+  // read failed.
+  [[nodiscard]] bool LoadWindow(uintptr_t window_start, size_t first,
+                                size_t last);
+
+  // Returns the index in buf_ of the compound head page for the page at index
+  // `i`, walking backwards over tail pages and over the native or unbacked
+  // holes of a deferred-split THP, or -1 if no head page precedes `i` in the
+  // loaded window. buf_[0, i] must be loaded.
+  [[nodiscard]] int FindHead(int i) const;
+
   static constexpr const char* kKstaledScanSeconds =
       "/sys/kernel/mm/kstaled/scan_seconds";
   [[nodiscard]] uint64_t MaybeReadStaleScanSeconds(
@@ -150,9 +165,9 @@ class PageFlags final : public PageFlagsBase {
   static constexpr int kEntriesInBuf = kBufferLength / kPagemapEntrySize;
 
   const size_t kHardwarePageSize = GetPageSize();
-  // You can technically not hard-code this but it would involve many more
-  // queries to figure out the size of every page. It's a lot easier to just
-  // assume any compound pages are 2 MB.
+  // THP folios never straddle a PMD (2 MiB) boundary, so a 2 MiB-aligned
+  // window always contains the head page of any tail page inside it. buf_
+  // holds the entries of one such window.
   static constexpr int kHugePageSize = (2 << 20);
   static constexpr uintptr_t kHugePageMask = ~(kHugePageSize - 1);
 
