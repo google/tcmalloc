@@ -977,6 +977,7 @@ tcmalloc_cc_library(
     "absl::span"
     "tcmalloc::common_8k_pages"
     "tcmalloc::internal_logging"
+    "tcmalloc::internal_scoped_allow_allocation"
     "tcmalloc::mock_central_freelist"
 )
 
@@ -1284,6 +1285,7 @@ tcmalloc_cc_test(
     "absl::str_format"
     "absl::time"
     "tcmalloc::common_8k_pages"
+    "tcmalloc::internal_allocation_guard"
     "tcmalloc::internal_atomic_stats_counter"
     "tcmalloc::internal_logging"
     "tcmalloc::internal_percpu"
