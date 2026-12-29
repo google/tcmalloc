@@ -181,31 +181,6 @@ void Parameters::InitializeFromExperiments() {
         std::memory_order_relaxed);
   }
 
-  if (IsExperimentActive(
-          Experiment::
-              TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K)) {
-    min_free_bytes_to_break_dense_hugepage_.store(128 * 1024,
-                                                  std::memory_order_relaxed);
-    min_free_bytes_to_break_sparse_hugepage_.store(0,
-                                                   std::memory_order_relaxed);
-  } else if (
-      IsExperimentActive(
-          Experiment::
-              TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_64K_SPARSE_64K)) {
-    min_free_bytes_to_break_dense_hugepage_.store(64 * 1024,
-                                                  std::memory_order_relaxed);
-    min_free_bytes_to_break_sparse_hugepage_.store(64 * 1024,
-                                                   std::memory_order_relaxed);
-  } else if (
-      IsExperimentActive(
-          Experiment::
-              TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K_SPARSE_64K)) {
-    min_free_bytes_to_break_dense_hugepage_.store(128 * 1024,
-                                                  std::memory_order_relaxed);
-    min_free_bytes_to_break_sparse_hugepage_.store(64 * 1024,
-                                                   std::memory_order_relaxed);
-  }
-
   if (IsExperimentActive(Experiment::TCMALLOC_SONIC_PGHO_COLD_HINT_ABLATION)) {
     min_hot_access_hint_.store(static_cast<tcmalloc::hot_cold_t>(1),
                                std::memory_order_relaxed);
@@ -399,9 +374,9 @@ ABSL_CONST_INIT std::atomic<bool> Parameters::release_max_filler_pages_(
     false
 );
 ABSL_CONST_INIT std::atomic<size_t>
-    Parameters::min_free_bytes_to_break_dense_hugepage_(0);
+    Parameters::min_free_bytes_to_break_dense_hugepage_(128 * 1024);
 ABSL_CONST_INIT std::atomic<size_t>
-    Parameters::min_free_bytes_to_break_sparse_hugepage_(0);
+    Parameters::min_free_bytes_to_break_sparse_hugepage_(64 * 1024);
 ABSL_CONST_INIT std::atomic<TrackBrokenHugepages>
     Parameters::track_broken_hugepages_(TrackBrokenHugepages::kEnabled);
 ABSL_CONST_INIT std::atomic<PreserveDonatedOnCollapse>
