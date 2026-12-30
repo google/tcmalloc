@@ -29,7 +29,7 @@ namespace tcmalloc_internal {
 
 // Precomputed size class parameters.
 struct SizeClassInfo {
-  constexpr SizeClassInfo(uint32_t size, size_t bytes, uint8_t num_to_move)
+  constexpr SizeClassInfo(uint32_t size, size_t bytes, uint16_t num_to_move)
       : size(size), bytes(bytes), num_to_move(num_to_move) {}
 
   // Max size storable in that class
@@ -43,7 +43,7 @@ struct SizeClassInfo {
   // overhead for accessing the central list.  Making it too big may temporarily
   // cause unnecessary memory wastage in the per-thread free list until the
   // scavenger cleans up the list.
-  uint8_t num_to_move;
+  uint16_t num_to_move;
 };
 
 struct SizeClassAssumptions {

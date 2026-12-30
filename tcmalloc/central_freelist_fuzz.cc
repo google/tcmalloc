@@ -98,7 +98,7 @@ State::~State() {
 }
 
 struct Allocate {
-  uint8_t num_objects;
+  uint16_t num_objects;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const Allocate& a) {
@@ -122,7 +122,7 @@ struct Allocate {
 };
 
 struct Deallocate {
-  uint8_t num_objects;
+  uint16_t num_objects;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const Deallocate& d) {
@@ -240,10 +240,10 @@ void FuzzCFL(size_t object_size, Length num_pages, size_t num_objects_to_move,
 
 auto GetInstructionDomain() {
   return fuzztest::OneOf(
-      fuzztest::Map([](uint8_t n) { return Instruction{Allocate{n}}; },
-                    fuzztest::InRange<uint8_t>(1, kMaxObjectsToMove)),
-      fuzztest::Map([](uint8_t n) { return Instruction{Deallocate{n}}; },
-                    fuzztest::InRange<uint8_t>(1, kMaxObjectsToMove)),
+      fuzztest::Map([](uint16_t n) { return Instruction{Allocate{n}}; },
+                    fuzztest::InRange<uint16_t>(1, kMaxObjectsToMove)),
+      fuzztest::Map([](uint16_t n) { return Instruction{Deallocate{n}}; },
+                    fuzztest::InRange<uint16_t>(1, kMaxObjectsToMove)),
       fuzztest::Map([](int s) { return Instruction{Shuffle{s}}; },
                     fuzztest::Arbitrary<int>()),
       fuzztest::Map([](CheckStats c) { return Instruction{c}; },
