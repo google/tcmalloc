@@ -40,6 +40,12 @@
 #include "absl/types/span.h"
 #include "tcmalloc/internal_malloc_extension.h"
 
+#if !ABSL_HAVE_ATTRIBUTE_WEAK || defined(__APPLE__) || defined(__EMSCRIPTEN__)
+#define ABSL_INTERNAL_HAVE_WEAK_MALLOCEXTENSION_STUBS 0
+#else
+#define ABSL_INTERNAL_HAVE_WEAK_MALLOCEXTENSION_STUBS 1
+#endif
+
 #if (defined(ABSL_HAVE_ADDRESS_SANITIZER) ||   \
      defined(ABSL_HAVE_MEMORY_SANITIZER) ||    \
      defined(ABSL_HAVE_THREAD_SANITIZER) ||    \
@@ -60,6 +66,15 @@ static size_t SanitizerStackSizeMultiplier() { return 4; }
 #endif
 
 #if defined(ABSL_HAVE_THREAD_SANITIZER)
+// Declare weakly where supported so dlopen'd TSan shared libraries whose host
+// does not export __tsan_on_thread_idle (and older toolchains lacking it)
+// still link and load cleanly.
+#if ABSL_INTERNAL_HAVE_WEAK_MALLOCEXTENSION_STUBS
+extern "C" ABSL_ATTRIBUTE_WEAK void __tsan_on_thread_idle();
+#else
+extern "C" void __tsan_on_thread_idle();
+#endif
+
 static size_t SanitizerVirtualMemoryOverhead() { return 98 * kTerabyte; }
 
 static size_t SanitizerMemoryUsageMultiplier() { return 5; }
@@ -212,12 +227,6 @@ void* AddressRegionFactory::MallocInternal(size_t size) {
   return result;
 }
 
-#if !ABSL_HAVE_ATTRIBUTE_WEAK || defined(__APPLE__) || defined(__EMSCRIPTEN__)
-#define ABSL_INTERNAL_HAVE_WEAK_MALLOCEXTENSION_STUBS 0
-#else
-#define ABSL_INTERNAL_HAVE_WEAK_MALLOCEXTENSION_STUBS 1
-#endif
-
 std::string MallocExtension::GetStats() {
 #if ABSL_INTERNAL_HAVE_WEAK_MALLOCEXTENSION_STUBS
   if (&MallocExtension_Internal_GetStats != nullptr) {
@@ -323,15 +332,19 @@ MallocExtension::AllocationProfilingToken MallocExtension::StartEventTracing() {
 
 void MallocExtension::MarkThreadIdle() {
 #if ABSL_INTERNAL_HAVE_WEAK_MALLOCEXTENSION_STUBS
-  if (&MallocExtension_Internal_MarkThreadIdle == nullptr) {
-    return;
+  if (&MallocExtension_Internal_MarkThreadIdle != nullptr) {
+    MallocExtension_Internal_MarkThreadIdle();
   }
-
-  MallocExtension_Internal_MarkThreadIdle();
 #endif
-  // TODO(b/273799005) -  move __tsan_on_thread_idle call here from
-  // testing/tsan/v2/allocator.cconce we have it available in shared tsan
-  // libraries.
+#if defined(ABSL_HAVE_THREAD_SANITIZER)
+#if ABSL_INTERNAL_HAVE_WEAK_MALLOCEXTENSION_STUBS
+  if (&__tsan_on_thread_idle != nullptr) {
+    __tsan_on_thread_idle();
+  }
+#else
+  __tsan_on_thread_idle();
+#endif
+#endif
 }
 
 void MallocExtension::MarkThreadBusy() {

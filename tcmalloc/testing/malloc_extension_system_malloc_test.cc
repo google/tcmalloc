@@ -100,5 +100,11 @@ TEST(MallocExtension, GetAllocatedSizeSystemMalloc) {
   ::operator delete(ptr);
 }
 
+TEST(MallocExtension, MarkThreadIdle) {
+  void* ptr = ::operator new(100);
+  ::operator delete(ptr);
+  MallocExtension::MarkThreadIdle();
+}
+
 }  // namespace
 }  // namespace tcmalloc
