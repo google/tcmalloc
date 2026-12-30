@@ -145,6 +145,23 @@ void Parameters::InitializeFromExperiments() {
   }
 
   if (IsExperimentActive(
+          Experiment::
+              TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE_DENSE_120K_SPARSE_56K)) {
+    max_free_bytes_to_collapse_dense_hugepage_.store(120 * 1024,
+                                                     std::memory_order_relaxed);
+    max_free_bytes_to_collapse_sparse_hugepage_.store(
+        56 * 1024, std::memory_order_relaxed);
+  } else if (
+      IsExperimentActive(
+          Experiment::
+              TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE_DENSE_64K_SPARSE_32K)) {
+    max_free_bytes_to_collapse_dense_hugepage_.store(64 * 1024,
+                                                     std::memory_order_relaxed);
+    max_free_bytes_to_collapse_sparse_hugepage_.store(
+        32 * 1024, std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
           Experiment::TCMALLOC_SONIC_PRESERVE_DONATED_ON_COLLAPSE)) {
     preserve_donated_on_collapse_.store(PreserveDonatedOnCollapse::kEnabled,
                                         std::memory_order_relaxed);

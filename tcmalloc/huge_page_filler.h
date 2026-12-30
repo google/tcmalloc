@@ -1955,9 +1955,9 @@ inline MemoryModifyStatus HugePageFiller<TrackerType>::Collapse(
                                 ? max_free_pages_to_collapse.dense
                                 : max_free_pages_to_collapse.sparse;
     if (pt->fully_freed() || pt->BeingReleased() ||
-        pt->free_pages() > max_free ||
-        (collapse_released == CollapseReleasedHugePages::kDisabled &&
-         pt->released())) {
+        (pt->released() &&
+         (collapse_released == CollapseReleasedHugePages::kDisabled ||
+          pt->free_pages() > max_free))) {
       return {.success = false, .error_number = 0};
     }
     TC_ASSERT(!pt->BeingCollapsed());

@@ -29,6 +29,8 @@ enum class Experiment : int {
   TCMALLOC_SONIC_ENABLE_UNFILTERED_COLLAPSE,  // TODO: b/287498389 - Complete experiment.
   TCMALLOC_SONIC_FILLER_PREFER_RELEASED_OVER_DONATED,  // TODO: b/589431769 - Complete experiment.
   TCMALLOC_SONIC_FIX_MAX_CAPACITY_BUG_ABLATION,  // TODO: b/577007348 - Complete experiment.
+  TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE_DENSE_120K_SPARSE_56K,  // TODO: b/287498389 - Complete experiment.
+  TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE_DENSE_64K_SPARSE_32K,  // TODO: b/287498389 - Complete experiment.
   TCMALLOC_SONIC_PGHO_COLD_HINT_ABLATION,  // TODO: b/594879383 - Complete experiment.
   TCMALLOC_SONIC_PREFER_BACKED_FILLER_PAGES,  // TODO: b/539704318 - Complete experiment.
   TCMALLOC_SONIC_PRESERVE_DONATED_ON_COLLAPSE,  // TODO: b/572530574 - Complete experiment.
@@ -64,6 +66,8 @@ inline constexpr ExperimentConfig experiments[] = {
     {Experiment::TCMALLOC_SONIC_ENABLE_UNFILTERED_COLLAPSE, "TCMALLOC_SONIC_ENABLE_UNFILTERED_COLLAPSE", /*brittle=*/false, /*force_disable=*/false, /*rollout_lower_bound=*/0, /*rollout_upper_bound=*/0.01},
     {Experiment::TCMALLOC_SONIC_FILLER_PREFER_RELEASED_OVER_DONATED, "TCMALLOC_SONIC_FILLER_PREFER_RELEASED_OVER_DONATED", /*brittle=*/false, /*force_disable=*/false, /*rollout_lower_bound=*/0, /*rollout_upper_bound=*/0.01, /*rollout_salt=*/"", /*rollout_inverted=*/true},
     {Experiment::TCMALLOC_SONIC_FIX_MAX_CAPACITY_BUG_ABLATION, "TCMALLOC_SONIC_FIX_MAX_CAPACITY_BUG_ABLATION", /*brittle=*/false, /*force_disable=*/false, /*rollout_lower_bound=*/0, /*rollout_upper_bound=*/0.01},
+    {Experiment::TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE_DENSE_120K_SPARSE_56K, "TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE_DENSE_120K_SPARSE_56K", /*brittle=*/false, /*force_disable=*/false, /*rollout_lower_bound=*/0, /*rollout_upper_bound=*/0.01, /*rollout_salt=*/"TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE"},
+    {Experiment::TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE_DENSE_64K_SPARSE_32K, "TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE_DENSE_64K_SPARSE_32K", /*brittle=*/false, /*force_disable=*/false, /*rollout_lower_bound=*/0.01, /*rollout_upper_bound=*/0.02, /*rollout_salt=*/"TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE"},
     {Experiment::TCMALLOC_SONIC_PGHO_COLD_HINT_ABLATION, "TCMALLOC_SONIC_PGHO_COLD_HINT_ABLATION", /*brittle=*/false, /*force_disable=*/false, /*rollout_lower_bound=*/0, /*rollout_upper_bound=*/0.02},
     {Experiment::TCMALLOC_SONIC_PREFER_BACKED_FILLER_PAGES, "TCMALLOC_SONIC_PREFER_BACKED_FILLER_PAGES", /*brittle=*/false, /*force_disable=*/false, /*rollout_lower_bound=*/0, /*rollout_upper_bound=*/0.01},
     {Experiment::TCMALLOC_SONIC_PRESERVE_DONATED_ON_COLLAPSE, "TCMALLOC_SONIC_PRESERVE_DONATED_ON_COLLAPSE", /*brittle=*/false, /*force_disable=*/false, /*rollout_lower_bound=*/0, /*rollout_upper_bound=*/0.01},

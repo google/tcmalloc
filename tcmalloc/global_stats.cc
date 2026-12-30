@@ -645,6 +645,12 @@ void DumpStats(Printer& out, int level) {
         "PARAMETER tcmalloc_min_free_bytes_to_break_sparse_hugepage %llu\n",
         Parameters::min_free_bytes_to_break_sparse_hugepage());
     out.printf(
+        "PARAMETER tcmalloc_max_free_bytes_to_collapse_dense_hugepage %llu\n",
+        Parameters::max_free_bytes_to_collapse_dense_hugepage());
+    out.printf(
+        "PARAMETER tcmalloc_max_free_bytes_to_collapse_sparse_hugepage %llu\n",
+        Parameters::max_free_bytes_to_collapse_sparse_hugepage());
+    out.printf(
         "PARAMETER tcmalloc_track_broken_hugepages %d\n",
         Parameters::track_broken_hugepages() == TrackBrokenHugepages::kEnabled
             ? 1
@@ -957,6 +963,10 @@ void DumpStatsInPbtxt(Printer& out, int level) {
                   Parameters::min_free_bytes_to_break_dense_hugepage());
   region.PrintI64("tcmalloc_min_free_bytes_to_break_sparse_hugepage",
                   Parameters::min_free_bytes_to_break_sparse_hugepage());
+  region.PrintI64("tcmalloc_max_free_bytes_to_collapse_dense_hugepage",
+                  Parameters::max_free_bytes_to_collapse_dense_hugepage());
+  region.PrintI64("tcmalloc_max_free_bytes_to_collapse_sparse_hugepage",
+                  Parameters::max_free_bytes_to_collapse_sparse_hugepage());
   region.PrintBool(
       "tcmalloc_track_broken_hugepages",
       Parameters::track_broken_hugepages() == TrackBrokenHugepages::kEnabled);

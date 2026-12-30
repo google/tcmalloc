@@ -415,9 +415,10 @@ class SampledTrackerTreatment final : public HugePageTreatment {
 };
 
 // Per-density maximum free-page counts allowed when attempting userspace
-// hugepage collapse.  A hugepage with free_pages() > the matching limit is
-// skipped (independent of EnableUnfilteredCollapse).  kPagesPerHugePage allows
-// all non-empty filler hugepages.
+// hugepage collapse on released trackers (tracker.released()).  A released
+// hugepage with free_pages() > the matching limit is skipped (independent of
+// EnableUnfilteredCollapse); unreleased hugepages are unaffected.
+// kPagesPerHugePage allows all non-empty filler hugepages.
 struct MaxFreePagesToCollapse {
   Length dense = kPagesPerHugePage;
   Length sparse = kPagesPerHugePage;
@@ -670,6 +671,9 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
 
   [[nodiscard]] bool ExceedsMaxFreePages(const PageTracker& tracker) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
+    if (!tracker.released()) {
+      return false;
+    }
     const Length limit = tracker.HasDenseSpans()
                              ? max_free_pages_to_collapse_.dense
                              : max_free_pages_to_collapse_.sparse;

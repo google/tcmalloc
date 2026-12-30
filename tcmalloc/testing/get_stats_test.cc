@@ -201,6 +201,14 @@ TEST_F(GetStatsTest, Pbtxt) {
   EXPECT_THAT(buf, HasSubstr(absl::StrCat(
                        "tcmalloc_min_free_bytes_to_break_sparse_hugepage: ",
                        Parameters::min_free_bytes_to_break_sparse_hugepage())));
+  EXPECT_THAT(buf,
+              HasSubstr(absl::StrCat(
+                  "tcmalloc_max_free_bytes_to_collapse_dense_hugepage: ",
+                  Parameters::max_free_bytes_to_collapse_dense_hugepage())));
+  EXPECT_THAT(buf,
+              HasSubstr(absl::StrCat(
+                  "tcmalloc_max_free_bytes_to_collapse_sparse_hugepage: ",
+                  Parameters::max_free_bytes_to_collapse_sparse_hugepage())));
 
   EXPECT_THAT(buf,
               HasSubstr(absl::StrCat("tcmalloc_enable_unfiltered_collapse: ",
@@ -295,6 +303,12 @@ TEST_F(GetStatsTest, Parameters) {
   const size_t old_min_free_bytes_to_break_sparse_hugepage =
       Parameters::min_free_bytes_to_break_sparse_hugepage();
   Parameters::set_min_free_bytes_to_break_sparse_hugepage(0);
+  const size_t old_max_free_bytes_to_collapse_dense_hugepage =
+      Parameters::max_free_bytes_to_collapse_dense_hugepage();
+  Parameters::set_max_free_bytes_to_collapse_dense_hugepage(0);
+  const size_t old_max_free_bytes_to_collapse_sparse_hugepage =
+      Parameters::max_free_bytes_to_collapse_sparse_hugepage();
+  Parameters::set_max_free_bytes_to_collapse_sparse_hugepage(0);
   ScopedReobserveHugepageBacked reobserve_hugepage_backed(false);
   const hot_cold_t old_min_hot_access_hint = Parameters::min_hot_access_hint();
   ScopedMadviseSampledAllocations s(MadviseSampledAllocations::kDisabled);
@@ -410,6 +424,14 @@ TEST_F(GetStatsTest, Parameters) {
         HasSubstr(
             R"(PARAMETER tcmalloc_min_free_bytes_to_break_sparse_hugepage 0)"));
     EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_max_free_bytes_to_collapse_dense_hugepage 0)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_max_free_bytes_to_collapse_sparse_hugepage 0)"));
+    EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_madvise_sampled_allocations 0)"));
 
     EXPECT_THAT(pbtxt, HasSubstr(R"(using_hpaa_subrelease: false)"));
@@ -445,6 +467,12 @@ TEST_F(GetStatsTest, Parameters) {
     EXPECT_THAT(
         pbtxt,
         HasSubstr(R"(tcmalloc_min_free_bytes_to_break_sparse_hugepage: 0)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_max_free_bytes_to_collapse_dense_hugepage: 0)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(R"(tcmalloc_max_free_bytes_to_collapse_sparse_hugepage: 0)"));
 #ifdef TCMALLOC_DEPRECATED_PERTHREAD
     EXPECT_THAT(pbtxt, HasSubstr(R"(tcmalloc_per_cpu_caches: false)"));
 #endif  // TCMALLOC_DEPRECATED_PERTHREAD
@@ -514,6 +542,8 @@ TEST_F(GetStatsTest, Parameters) {
       EnableUnfilteredCollapse::kEnabled);
   Parameters::set_min_free_bytes_to_break_dense_hugepage(131072);
   Parameters::set_min_free_bytes_to_break_sparse_hugepage(65536);
+  Parameters::set_max_free_bytes_to_collapse_dense_hugepage(122880);
+  Parameters::set_max_free_bytes_to_collapse_sparse_hugepage(57344);
   Parameters::set_reobserve_hugepage_backed(ReobserveHugepageBacked::kEnabled);
   Parameters::set_min_hot_access_hint(hot_cold_t{3});
   Parameters::set_madvise_sampled_allocations(
@@ -591,6 +621,14 @@ TEST_F(GetStatsTest, Parameters) {
         HasSubstr(
             R"(PARAMETER tcmalloc_min_free_bytes_to_break_sparse_hugepage 65536)"));
     EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_max_free_bytes_to_collapse_dense_hugepage 122880)"));
+    EXPECT_THAT(
+        buf,
+        HasSubstr(
+            R"(PARAMETER tcmalloc_max_free_bytes_to_collapse_sparse_hugepage 57344)"));
+    EXPECT_THAT(
         buf, HasSubstr(R"(PARAMETER tcmalloc_madvise_sampled_allocations 1)"));
     EXPECT_THAT(buf,
                 HasSubstr(R"(PARAMETER tcmalloc_back_small_allocations 1)"));
@@ -649,6 +687,14 @@ TEST_F(GetStatsTest, Parameters) {
         pbtxt,
         HasSubstr(
             R"(tcmalloc_min_free_bytes_to_break_sparse_hugepage: 65536)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(
+            R"(tcmalloc_max_free_bytes_to_collapse_dense_hugepage: 122880)"));
+    EXPECT_THAT(
+        pbtxt,
+        HasSubstr(
+            R"(tcmalloc_max_free_bytes_to_collapse_sparse_hugepage: 57344)"));
     EXPECT_THAT(pbtxt,
                 HasSubstr(R"(tcmalloc_reobserve_hugepage_backed: true)"));
     EXPECT_THAT(pbtxt, HasSubstr(R"(min_hot_access_hint: 3)"));
@@ -677,6 +723,10 @@ TEST_F(GetStatsTest, Parameters) {
       old_min_free_bytes_to_break_dense_hugepage);
   Parameters::set_min_free_bytes_to_break_sparse_hugepage(
       old_min_free_bytes_to_break_sparse_hugepage);
+  Parameters::set_max_free_bytes_to_collapse_dense_hugepage(
+      old_max_free_bytes_to_collapse_dense_hugepage);
+  Parameters::set_max_free_bytes_to_collapse_sparse_hugepage(
+      old_max_free_bytes_to_collapse_sparse_hugepage);
   Parameters::set_min_hot_access_hint(old_min_hot_access_hint);
   TCMalloc_Internal_SetBackSmallAllocations(old_back_small_allocations);
 }

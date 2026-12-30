@@ -256,6 +256,45 @@ class HugePageTreatmentRealMemoryTest : public ::testing::Test {
                        .info = info});
   }
 
+  void CollapseAndVerifyReal2MBRegion(
+      const PageTracker& pt, PageId kept_page,
+      CollapseReleasedHugePages collapse_released,
+      MaxFreePagesToCollapse max_free_pages) {
+    {
+      PageHeapSpinLockHolder l;
+      ASSERT_EQ(madvise(backing_.ptr, kHugePageSize, MADV_HUGEPAGE), 0)
+          << errno;
+      filler_.TreatHugepageTrackers(
+          EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
+          PreserveDonatedOnCollapse::kDisabled, collapse_released,
+          ReobserveHugepageBacked::kDisabled, max_free_pages, &pageflags_,
+          &residency_);
+    }
+    if (collapse_.calls() == 0 &&
+        pageflags_.IsHugepageBacked(backing_.ptr).value_or(false)) {
+      GTEST_SKIP() << "Kernel khugepaged collapsed VMA concurrently with test.";
+    }
+    ASSERT_EQ(collapse_.calls(), 1);
+    if (!collapse_.last_status().success) {
+      GTEST_SKIP() << "madvise(MADV_COLLAPSE) failed on host kernel with errno="
+                   << collapse_.last_status().error_number;
+    }
+
+    EXPECT_THAT(pageflags_.IsHugepageBacked(backing_.ptr),
+                testing::Optional(true));
+    EXPECT_EQ(*reinterpret_cast<uint8_t*>(kept_page.start_addr()), 0xAB);
+    HugePageTreatmentStats stats_after_collapse;
+    bool skipped_after_collapse = true;
+    {
+      PageHeapSpinLockHolder l;
+      stats_after_collapse = filler_.GetHugePageTreatmentStats();
+      skipped_after_collapse = pt.GetHugePageResidencyState().collapse_skipped;
+      EXPECT_FALSE(pt.released());
+    }
+    EXPECT_EQ(stats_after_collapse.collapse_succeeded, NHugePages(1));
+    EXPECT_FALSE(skipped_after_collapse);
+  }
+
   size_t host_page_size_ = 0;
   NumaTopology<2, 50> topology_;
   TestSystemAllocator allocator_{InitTestState(topology_), kHugePageSize};
@@ -512,18 +551,25 @@ TEST_F(HugePageTreatmentRealMemoryTest,
   const SpanAllocInfo info = {.objects_per_span = 1,
                               .density = AccessDensityPrediction::kSparse};
 
-  // Keep kPagesPerHugePage - 2 pages allocated so 2 pages are free while every
-  // page in the 2 MiB region remains backed in /proc/self/pagemap.
+  // Keep kPagesPerHugePage - 2 pages allocated and subrelease the 2 free pages
+  // so the tracker is released with 2 free pages.
   PageId kept_page;
   OwnedTracker pt = CreateTrackerWithKeptPages(kPagesPerHugePage - Length(2),
                                                info, &kept_page);
   *reinterpret_cast<uint8_t*>(kept_page.start_addr()) = 0xAB;
-  ASSERT_EQ(residency_.GetUnbackedAndSwappedBitmaps(backing_.ptr)
-                .unbacked.CountBits(),
-            0);
+  {
+    PageHeapSpinLockHolder l;
+    const Length released = filler_.ReleasePages(
+        Length(2), SkipSubreleaseIntervals{},
+        ReleasePartialAllocPages::kEnabled, /*hit_limit=*/false,
+        MinFreePagesToBreak{.dense = Length(1), .sparse = Length(1)},
+        SubreleaseOrderByAllocationTime::kDisabled);
+    ASSERT_EQ(released, Length(2));
+    ASSERT_TRUE(pt->released());
+  }
 
-  // With sparse ceiling == 1 (< 2 free pages), filtered collapse skips without
-  // issuing MADV_COLLAPSE even though 0 pages are unbacked.
+  // With sparse ceiling == 1 (< 2 free pages), filtered collapse skips the
+  // released tracker without issuing MADV_COLLAPSE.
   HugePageTreatmentStats stats_after_skip;
   bool skipped_flag = false;
   Length free_before_skip;
@@ -533,8 +579,7 @@ TEST_F(HugePageTreatmentRealMemoryTest,
     filler_.TreatHugepageTrackers(
         EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
         PreserveDonatedOnCollapse::kDisabled,
-        CollapseReleasedHugePages::kDisabled,
-        ReobserveHugepageBacked::kDisabled,
+        CollapseReleasedHugePages::kEnabled, ReobserveHugepageBacked::kDisabled,
         MaxFreePagesToCollapse{.dense = Length(kPagesPerHugePage),
                                .sparse = Length(1)},
         &pageflags_, &residency_);
@@ -549,39 +594,38 @@ TEST_F(HugePageTreatmentRealMemoryTest,
   // Raising sparse ceiling to 2 allows MADV_COLLAPSE to run after
   // kRecordInterval elapses.
   FakeClock::Advance(kRecordInterval + absl::Minutes(1));
-  {
-    PageHeapSpinLockHolder l;
-    ASSERT_EQ(madvise(backing_.ptr, kHugePageSize, MADV_HUGEPAGE), 0) << errno;
-    filler_.TreatHugepageTrackers(
-        EnableCollapse::kEnabled, EnableUnfilteredCollapse::kDisabled,
-        PreserveDonatedOnCollapse::kDisabled,
-        CollapseReleasedHugePages::kDisabled,
-        ReobserveHugepageBacked::kDisabled,
-        MaxFreePagesToCollapse{.dense = Length(0), .sparse = Length(2)},
-        &pageflags_, &residency_);
-  }
-  if (collapse_.calls() == 0 &&
-      pageflags_.IsHugepageBacked(backing_.ptr).value_or(false)) {
-    GTEST_SKIP() << "Kernel khugepaged collapsed VMA concurrently with test.";
-  }
-  ASSERT_EQ(collapse_.calls(), 1);
-  if (!collapse_.last_status().success) {
-    GTEST_SKIP() << "madvise(MADV_COLLAPSE) failed on host kernel with errno="
-                 << collapse_.last_status().error_number;
-  }
+  CollapseAndVerifyReal2MBRegion(
+      *pt, kept_page, CollapseReleasedHugePages::kEnabled,
+      MaxFreePagesToCollapse{.dense = Length(0), .sparse = Length(2)});
+}
 
-  EXPECT_THAT(pageflags_.IsHugepageBacked(backing_.ptr),
-              testing::Optional(true));
-  EXPECT_EQ(*reinterpret_cast<uint8_t*>(kept_page.start_addr()), 0xAB);
-  HugePageTreatmentStats stats_after_collapse;
-  bool skipped_after_collapse = true;
+TEST_F(HugePageTreatmentRealMemoryTest,
+       Real2MBRegionMaxFreePagesIgnoresUnreleasedTracker) {
+  if (kPagesPerHugePage < Length(4)) {
+    GTEST_SKIP() << "Requires at least 4 pages per hugepage.";
+  }
+  const SpanAllocInfo info = {.objects_per_span = 1,
+                              .density = AccessDensityPrediction::kSparse};
+
+  // Keep kPagesPerHugePage - 2 pages allocated without subreleasing so the
+  // tracker is unreleased with 2 free pages.
+  PageId kept_page;
+  OwnedTracker pt = CreateTrackerWithKeptPages(kPagesPerHugePage - Length(2),
+                                               info, &kept_page);
+  *reinterpret_cast<uint8_t*>(kept_page.start_addr()) = 0xAB;
+  ASSERT_EQ(residency_.GetUnbackedAndSwappedBitmaps(backing_.ptr)
+                .unbacked.CountBits(),
+            0);
+
+  // Even with zero ceilings, an unreleased tracker is not gated and collapses.
   {
     PageHeapSpinLockHolder l;
-    stats_after_collapse = filler_.GetHugePageTreatmentStats();
-    skipped_after_collapse = pt->GetHugePageResidencyState().collapse_skipped;
+    ASSERT_FALSE(pt->released());
+    ASSERT_EQ(pt->free_pages(), Length(2));
   }
-  EXPECT_EQ(stats_after_collapse.collapse_succeeded, NHugePages(1));
-  EXPECT_FALSE(skipped_after_collapse);
+  CollapseAndVerifyReal2MBRegion(
+      *pt, kept_page, CollapseReleasedHugePages::kDisabled,
+      MaxFreePagesToCollapse{.dense = Length(0), .sparse = Length(0)});
 }
 
 }  // namespace
