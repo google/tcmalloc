@@ -335,6 +335,61 @@ TEST(StaticForwarderTest, Parameters) {
   Parameters::set_min_free_bytes_to_break_dense_hugepage(initial_dense);
   Parameters::set_min_free_bytes_to_break_sparse_hugepage(initial_sparse);
 
+  EXPECT_EQ(
+      ProdForwarder::max_free_pages_to_collapse_dense_hugepage(),
+      std::min(BytesToLengthFloor(
+                   Parameters::max_free_bytes_to_collapse_dense_hugepage()),
+               kPagesPerHugePage));
+  EXPECT_EQ(
+      ProdForwarder::max_free_pages_to_collapse_sparse_hugepage(),
+      std::min(BytesToLengthFloor(
+                   Parameters::max_free_bytes_to_collapse_sparse_hugepage()),
+               kPagesPerHugePage));
+
+  const size_t initial_collapse_dense =
+      Parameters::max_free_bytes_to_collapse_dense_hugepage();
+  const size_t initial_collapse_sparse =
+      Parameters::max_free_bytes_to_collapse_sparse_hugepage();
+
+  TCMalloc_Internal_SetMaxFreeBytesToCollapseDenseHugepage(0);
+  TCMalloc_Internal_SetMaxFreeBytesToCollapseSparseHugepage(0);
+  EXPECT_EQ(TCMalloc_Internal_GetMaxFreeBytesToCollapseDenseHugepage(), 0);
+  EXPECT_EQ(TCMalloc_Internal_GetMaxFreeBytesToCollapseSparseHugepage(), 0);
+  EXPECT_EQ(ProdForwarder::max_free_pages_to_collapse_dense_hugepage(),
+            Length(0));
+  EXPECT_EQ(ProdForwarder::max_free_pages_to_collapse_sparse_hugepage(),
+            Length(0));
+
+  Parameters::set_max_free_bytes_to_collapse_dense_hugepage(kPageSize - 1);
+  Parameters::set_max_free_bytes_to_collapse_sparse_hugepage(kPageSize);
+  EXPECT_EQ(ProdForwarder::max_free_pages_to_collapse_dense_hugepage(),
+            Length(0));
+  EXPECT_EQ(ProdForwarder::max_free_pages_to_collapse_sparse_hugepage(),
+            Length(1));
+
+  Parameters::set_max_free_bytes_to_collapse_dense_hugepage(8 * kPageSize - 1);
+  Parameters::set_max_free_bytes_to_collapse_sparse_hugepage(8 * kPageSize);
+  EXPECT_EQ(ProdForwarder::max_free_pages_to_collapse_dense_hugepage(),
+            Length(7));
+  EXPECT_EQ(ProdForwarder::max_free_pages_to_collapse_sparse_hugepage(),
+            Length(8));
+  EXPECT_EQ(TCMalloc_Internal_GetMaxFreeBytesToCollapseDenseHugepage(),
+            8 * kPageSize - 1);
+  EXPECT_EQ(TCMalloc_Internal_GetMaxFreeBytesToCollapseSparseHugepage(),
+            8 * kPageSize);
+
+  Parameters::set_max_free_bytes_to_collapse_dense_hugepage(kHugePageSize);
+  Parameters::set_max_free_bytes_to_collapse_sparse_hugepage(2 * kHugePageSize);
+  EXPECT_EQ(ProdForwarder::max_free_pages_to_collapse_dense_hugepage(),
+            kPagesPerHugePage);
+  EXPECT_EQ(ProdForwarder::max_free_pages_to_collapse_sparse_hugepage(),
+            kPagesPerHugePage);
+
+  Parameters::set_max_free_bytes_to_collapse_dense_hugepage(
+      initial_collapse_dense);
+  Parameters::set_max_free_bytes_to_collapse_sparse_hugepage(
+      initial_collapse_sparse);
+
   const bool initial_order_by_alloc_time =
       TCMalloc_Internal_GetSubreleaseOrderByAllocationTime();
   Parameters::set_subrelease_order_by_allocation_time(true);

@@ -377,6 +377,10 @@ ABSL_CONST_INIT std::atomic<size_t>
     Parameters::min_free_bytes_to_break_dense_hugepage_(128 * 1024);
 ABSL_CONST_INIT std::atomic<size_t>
     Parameters::min_free_bytes_to_break_sparse_hugepage_(64 * 1024);
+ABSL_CONST_INIT std::atomic<size_t>
+    Parameters::max_free_bytes_to_collapse_dense_hugepage_(kHugePageSize);
+ABSL_CONST_INIT std::atomic<size_t>
+    Parameters::max_free_bytes_to_collapse_sparse_hugepage_(kHugePageSize);
 ABSL_CONST_INIT std::atomic<TrackBrokenHugepages>
     Parameters::track_broken_hugepages_(TrackBrokenHugepages::kEnabled);
 ABSL_CONST_INIT std::atomic<PreserveDonatedOnCollapse>
@@ -865,6 +869,28 @@ size_t TCMalloc_Internal_GetMinFreeBytesToBreakSparseHugepage() {
 void TCMalloc_Internal_SetMinFreeBytesToBreakSparseHugepage(size_t v) {
   tc_globals.InitIfNecessary();
   Parameters::min_free_bytes_to_break_sparse_hugepage_.store(
+      v, std::memory_order_relaxed);
+}
+
+size_t TCMalloc_Internal_GetMaxFreeBytesToCollapseDenseHugepage() {
+  tc_globals.InitIfNecessary();
+  return Parameters::max_free_bytes_to_collapse_dense_hugepage();
+}
+
+void TCMalloc_Internal_SetMaxFreeBytesToCollapseDenseHugepage(size_t v) {
+  tc_globals.InitIfNecessary();
+  Parameters::max_free_bytes_to_collapse_dense_hugepage_.store(
+      v, std::memory_order_relaxed);
+}
+
+size_t TCMalloc_Internal_GetMaxFreeBytesToCollapseSparseHugepage() {
+  tc_globals.InitIfNecessary();
+  return Parameters::max_free_bytes_to_collapse_sparse_hugepage();
+}
+
+void TCMalloc_Internal_SetMaxFreeBytesToCollapseSparseHugepage(size_t v) {
+  tc_globals.InitIfNecessary();
+  Parameters::max_free_bytes_to_collapse_sparse_hugepage_.store(
       v, std::memory_order_relaxed);
 }
 

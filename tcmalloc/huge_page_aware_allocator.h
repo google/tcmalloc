@@ -35,6 +35,7 @@
 #include "tcmalloc/huge_cache.h"
 #include "tcmalloc/huge_page_filler.h"
 #include "tcmalloc/huge_page_options.h"
+#include "tcmalloc/huge_page_treatment.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/huge_region.h"
 #include "tcmalloc/internal/allocation_guard.h"
@@ -421,6 +422,8 @@ class HugePageAwareAllocator final : public PageAllocatorInterface {
 
   [[nodiscard]] MinFreePagesToBreak min_free_pages_to_break(
       bool hit_limit) const;
+
+  [[nodiscard]] MaxFreePagesToCollapse max_free_pages_to_collapse() const;
 };
 
 template <class Forwarder>
@@ -1042,10 +1045,12 @@ inline void HugePageAwareAllocator<Forwarder>::TreatHugepageTrackers(
       forwarder_.collapse_released_hugepages();
   const ReobserveHugepageBacked reobserve_hugepage_backed =
       forwarder_.reobserve_hugepage_backed();
+  const MaxFreePagesToCollapse max_free_pages = max_free_pages_to_collapse();
   PageHeapSpinLockHolder l;
-  filler_.TreatHugepageTrackers(
-      enable_collapse, enable_unfiltered_collapse, preserve_donated_on_collapse,
-      collapse_released, reobserve_hugepage_backed, pageflags, residency);
+  filler_.TreatHugepageTrackers(enable_collapse, enable_unfiltered_collapse,
+                                preserve_donated_on_collapse, collapse_released,
+                                reobserve_hugepage_backed, max_free_pages,
+                                pageflags, residency);
   DrainFreedTrackers();
 }
 
@@ -1274,6 +1279,18 @@ HugePageAwareAllocator<Forwarder>::min_free_pages_to_break(
   return MinFreePagesToBreak{
       .dense = forwarder_.min_free_pages_to_break_dense_hugepage(),
       .sparse = forwarder_.min_free_pages_to_break_sparse_hugepage(),
+  };
+}
+
+template <class Forwarder>
+inline MaxFreePagesToCollapse
+HugePageAwareAllocator<Forwarder>::max_free_pages_to_collapse() const {
+  if (IsSampledOrColdMemory(tag_)) {
+    return MaxFreePagesToCollapse{};
+  }
+  return MaxFreePagesToCollapse{
+      .dense = forwarder_.max_free_pages_to_collapse_dense_hugepage(),
+      .sparse = forwarder_.max_free_pages_to_collapse_sparse_hugepage(),
   };
 }
 

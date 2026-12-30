@@ -414,6 +414,15 @@ class SampledTrackerTreatment final : public HugePageTreatment {
   int num_valid_trackers_ = 0;
 };
 
+// Per-density maximum free-page counts allowed when attempting userspace
+// hugepage collapse.  A hugepage with free_pages() > the matching limit is
+// skipped (independent of EnableUnfilteredCollapse).  kPagesPerHugePage allows
+// all non-empty filler hugepages.
+struct MaxFreePagesToCollapse {
+  Length dense = kPagesPerHugePage;
+  Length sparse = kPagesPerHugePage;
+};
+
 template <class TrackerType>
 class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
  public:
@@ -427,7 +436,8 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
       EnableUnfilteredCollapse enable_unfiltered_collapse,
       PreserveDonatedOnCollapse preserve_donated_on_collapse,
       CollapseReleasedHugePages collapse_released,
-      ReobserveHugepageBacked reobserve_hugepage_backed)
+      ReobserveHugepageBacked reobserve_hugepage_backed,
+      MaxFreePagesToCollapse max_free_pages_to_collapse)
       : clock_(clock),
         pageflags_(pageflags),
         residency_(residency),
@@ -439,6 +449,7 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
         preserve_donated_on_collapse_(preserve_donated_on_collapse),
         collapse_released_(collapse_released),
         reobserve_hugepage_backed_(reobserve_hugepage_backed),
+        max_free_pages_to_collapse_(max_free_pages_to_collapse),
         clock_now_(clock.now()),
         record_interval_cycles_(absl::ToDoubleSeconds(kRecordInterval) *
                                 clock.freq()) {}
@@ -538,12 +549,16 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
     TC_ASSERT_LE(num_valid_trackers_, kTotalTrackersToScan);
     for (int i = 0; i < num_valid_trackers_; ++i) {
       TC_ASSERT_NE(selected_trackers_[i], nullptr);
+      exceeds_max_free_[i] = ExceedsMaxFreePages(*selected_trackers_[i]);
       Pin(*selected_trackers_[i]);
     }
 #else
     selected_trackers_.Finish();
-    for (PageTracker* tracker : selected_trackers_) {
+    const int valid_trackers = selected_trackers_.size();
+    for (int i = 0; i < valid_trackers; ++i) {
+      PageTracker* tracker = selected_trackers_[i];
       TC_ASSERT_NE(tracker, nullptr);
+      exceeds_max_free_[i] = ExceedsMaxFreePages(*tracker);
       Pin(*tracker);
     }
 #endif
@@ -599,7 +614,7 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
       PageTracker* tracker = selected_trackers_[i];
       TC_ASSERT_NE(tracker, nullptr);
       Record(tracker, Observe(*tracker, *pf, *res, pages_per_huge_page,
-                              max_collapse_cycles));
+                              max_collapse_cycles, exceeds_max_free_[i]));
     }
   }
 
@@ -653,12 +668,21 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
     tracker.ClearFreedSinceSelected();
   }
 
+  [[nodiscard]] bool ExceedsMaxFreePages(const PageTracker& tracker) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock) {
+    const Length limit = tracker.HasDenseSpans()
+                             ? max_free_pages_to_collapse_.dense
+                             : max_free_pages_to_collapse_.sparse;
+    return tracker.free_pages() > limit;
+  }
+
   // Builds the state to record for tracker with pageheap_lock dropped: queries
   // pageflags, and for a hugepage that is not hugepage backed, queries
   // residency and attempts a collapse if enabled and eligible.
   [[nodiscard]] PageTracker::HugePageResidencyState Observe(
       PageTracker& tracker, PageFlagsBase& pf, Residency& res,
-      size_t pages_per_huge_page, double max_collapse_cycles) {
+      size_t pages_per_huge_page, double max_collapse_cycles,
+      bool exceeds_max_free) {
     // Sampled and cold regions are mapped MADV_NOHUGEPAGE; otherwise assume
     // hugepage-backed if pageflags cannot be read.
     const bool is_hugepage =
@@ -690,9 +714,11 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
           treatment_stats_.collapse_time_max_cycles > max_collapse_cycles;
       if (enable_collapse_ == EnableCollapse::kEnabled && !backoff) {
         bool should_collapse =
-            enable_unfiltered_collapse_ == EnableUnfilteredCollapse::kEnabled ||
-            (bitmaps.swapped.CountBits() < kMaxSwappedPagesForCollapse &&
-             bitmaps.unbacked.CountBits() < kMaxUnbackedPagesForCollapse);
+            !exceeds_max_free &&
+            (enable_unfiltered_collapse_ ==
+                 EnableUnfilteredCollapse::kEnabled ||
+             (bitmaps.swapped.CountBits() < kMaxSwappedPagesForCollapse &&
+              bitmaps.unbacked.CountBits() < kMaxUnbackedPagesForCollapse));
         if (should_collapse) {
           state.maybe_hugepage_backed = TryUserspaceCollapse(&tracker);
           if (state.maybe_hugepage_backed) {
@@ -786,8 +812,9 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
 
   [[nodiscard]] bool TryUserspaceCollapse(PageTracker* tracker) {
     double before = clock_.now();
-    MemoryModifyStatus ret = page_filler_.Collapse(
-        tracker, preserve_donated_on_collapse_, collapse_released_);
+    MemoryModifyStatus ret =
+        page_filler_.Collapse(tracker, preserve_donated_on_collapse_,
+                              collapse_released_, max_free_pages_to_collapse_);
     double after = clock_.now();
     double elapsed = std::max<double>(after - before, 0);
     treatment_stats_.collapse_time_total_cycles += elapsed;
@@ -838,6 +865,7 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
       residency_states_;
 #endif
   int num_residency_states_ = 0;
+  std::array<bool, kTotalTrackersToScan> exceeds_max_free_{};
   HugePageTreatmentStats treatment_stats_;
   HugePageFiller<TrackerType>& page_filler_;
   EnableCollapse enable_collapse_;
@@ -847,6 +875,7 @@ class HugePageUnbackedTrackerTreatment final : public HugePageTreatment {
   PreserveDonatedOnCollapse preserve_donated_on_collapse_;
   CollapseReleasedHugePages collapse_released_;
   ReobserveHugepageBacked reobserve_hugepage_backed_;
+  MaxFreePagesToCollapse max_free_pages_to_collapse_;
 
   // Clock state cached at construction time, so that we do not read the
   // hardware clock nor recompute the record interval threshold for every

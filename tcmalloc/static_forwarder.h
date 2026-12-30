@@ -114,6 +114,20 @@ class StaticForwarder : private Parameters {
         Length(1), kPagesPerHugePage);
   }
 
+  [[nodiscard]] static Length max_free_pages_to_collapse_dense_hugepage() {
+    return std::min(
+        BytesToLengthFloor(
+            Parameters::max_free_bytes_to_collapse_dense_hugepage()),
+        kPagesPerHugePage);
+  }
+
+  [[nodiscard]] static Length max_free_pages_to_collapse_sparse_hugepage() {
+    return std::min(
+        BytesToLengthFloor(
+            Parameters::max_free_bytes_to_collapse_sparse_hugepage()),
+        kPagesPerHugePage);
+  }
+
   [[nodiscard]] static size_t class_to_size(int size_class) {
     return state.sizemap().class_to_size(size_class);
   }

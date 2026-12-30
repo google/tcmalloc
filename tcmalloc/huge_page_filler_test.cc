@@ -55,6 +55,7 @@
 #include "tcmalloc/huge_cache.h"
 #include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_page_subrelease.h"
+#include "tcmalloc/huge_page_treatment.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/clock.h"
 #include "tcmalloc/internal/config.h"
@@ -662,6 +663,7 @@ class FillerTest : public testing::Test {
       CollapseReleasedHugePages::kDisabled;
   ReobserveHugepageBacked reobserve_hugepage_backed_ =
       ReobserveHugepageBacked::kEnabled;
+  MaxFreePagesToCollapse max_free_pages_to_collapse_;
   SubreleaseOrderByAllocationTime order_by_allocation_time_ =
       SubreleaseOrderByAllocationTime::kDisabled;
 
@@ -677,7 +679,8 @@ class FillerTest : public testing::Test {
     filler_.TreatHugepageTrackers(
         enable_collapse, enable_unfiltered_collapse,
         preserve_donated_on_collapse_, collapse_released_,
-        reobserve_hugepage_backed_, pageflags, residency);
+        reobserve_hugepage_backed_, max_free_pages_to_collapse_, pageflags,
+        residency);
     pageheap_lock.unlock();
   }
 
@@ -811,6 +814,23 @@ class FillerTest : public testing::Test {
     residency.SetUnbackedAndSwappedBitmaps(addr, unbacked, swapped);
     pageflags.SetStaleBitmap(addr, {});
     pageflags.MarkHugePageBacked(addr, /*is_hugepage_backed=*/true);
+  }
+
+  void MarkNonHugePageBackedInResidency(const PageTracker& pt,
+                                        FakePageFlags& pageflags,
+                                        FakeResidency& residency,
+                                        size_t unbacked_bits) {
+    void* addr = pt.location().start_addr();
+    Bitmap<kMaxResidencyBits> unbacked;
+    if (unbacked_bits > 0) unbacked.SetRange(/*index=*/0, unbacked_bits);
+    residency.SetUnbackedAndSwappedBitmaps(addr, unbacked, {});
+    pageflags.SetStaleBitmap(addr, {});
+    pageflags.MarkHugePageBacked(addr, /*is_hugepage_backed=*/false);
+  }
+
+  PageTracker::HugePageResidencyState GetResidencyState(const PageTracker* pt) {
+    PageHeapSpinLockHolder l;
+    return pt->GetHugePageResidencyState();
   }
 
   void ExpectTrackerReleaseState(
@@ -9526,6 +9546,213 @@ TEST_F(FillerTest, MinFreePagesToBreakHugepage) {
   EXPECT_TRUE(DeleteVector(dense_keep));
 }
 
+TEST_F(FillerTest, MaxFreePagesToCollapseDense) {
+  randomize_density_ = false;
+  constexpr SpanAllocInfo kDenseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kDense,
+  };
+
+  std::vector<PAlloc> keep = AllocateVectorWithSpanAllocInfo(
+      kPagesPerHugePage - Length(4), kDenseInfo);
+  PageTracker* pt = keep.front().pt;
+  ASSERT_TRUE(pt->HasDenseSpans());
+  ASSERT_EQ(pt->free_pages(), Length(4));
+
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  MarkNonHugePageBackedInResidency(*pt, pageflags, residency,
+                                   /*unbacked_bits=*/0);
+  void* addr = pt->location().start_addr();
+
+  // Dense ceiling 3 (< 4 free pages) skips even when sparse is unlimited.
+  max_free_pages_to_collapse_ = {.dense = Length(3),
+                                 .sparse = kPagesPerHugePage};
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_FALSE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_attempted, NHugePages(0));
+  EXPECT_TRUE(GetResidencyState(pt).collapse_skipped);
+
+  // Raising dense ceiling to 4 (== free pages) collapses even with sparse == 0.
+  FakeClock::Advance(kRecordInterval + absl::Minutes(1));
+  max_free_pages_to_collapse_ = {.dense = Length(4), .sparse = Length(0)};
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_TRUE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(1));
+  EXPECT_FALSE(GetResidencyState(pt).collapse_skipped);
+
+  EXPECT_TRUE(DeleteVector(keep));
+}
+
+TEST_F(FillerTest, MaxFreePagesToCollapseSparse) {
+  randomize_density_ = false;
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+
+  PAlloc keep =
+      AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(4), kSparseInfo);
+  PageTracker* pt = keep.pt;
+  ASSERT_FALSE(pt->HasDenseSpans());
+  ASSERT_EQ(pt->free_pages(), Length(4));
+
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  MarkNonHugePageBackedInResidency(*pt, pageflags, residency,
+                                   /*unbacked_bits=*/0);
+  void* addr = pt->location().start_addr();
+
+  // Sparse ceiling 3 (< 4 free pages) skips even when dense is unlimited.
+  max_free_pages_to_collapse_ = {.dense = kPagesPerHugePage,
+                                 .sparse = Length(3)};
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_FALSE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_attempted, NHugePages(0));
+  EXPECT_TRUE(GetResidencyState(pt).collapse_skipped);
+
+  // Raising sparse ceiling to 4 (== free pages) collapses even with dense == 0.
+  FakeClock::Advance(kRecordInterval + absl::Minutes(1));
+  max_free_pages_to_collapse_ = {.dense = Length(0), .sparse = Length(4)};
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_TRUE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(1));
+  EXPECT_FALSE(GetResidencyState(pt).collapse_skipped);
+
+  EXPECT_TRUE(Delete(keep));
+}
+
+TEST_F(FillerTest, MaxFreePagesToCollapseZeroLimit) {
+  randomize_density_ = false;
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+
+  PAlloc full_a =
+      AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(1), kSparseInfo);
+  PAlloc full_b = AllocateWithSpanAllocInfo(Length(1), kSparseInfo);
+  ASSERT_EQ(full_a.pt, full_b.pt);
+  PAlloc one_free =
+      AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(1), kSparseInfo);
+  ASSERT_NE(full_a.pt, one_free.pt);
+  ASSERT_EQ(full_a.pt->free_pages(), Length(0));
+  ASSERT_EQ(one_free.pt->free_pages(), Length(1));
+
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  MarkNonHugePageBackedInResidency(*full_a.pt, pageflags, residency,
+                                   /*unbacked_bits=*/0);
+  MarkNonHugePageBackedInResidency(*one_free.pt, pageflags, residency,
+                                   /*unbacked_bits=*/0);
+
+  max_free_pages_to_collapse_ = {.dense = Length(0), .sparse = Length(0)};
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  EXPECT_TRUE(collapse_.TriedCollapse(full_a.pt->location().start_addr()));
+  EXPECT_FALSE(collapse_.TriedCollapse(one_free.pt->location().start_addr()));
+  EXPECT_TRUE(GetResidencyState(one_free.pt).collapse_skipped);
+
+  EXPECT_TRUE(Delete(one_free));
+  EXPECT_FALSE(Delete(full_b));
+  EXPECT_TRUE(Delete(full_a));
+}
+
+TEST_F(FillerTest, MaxFreePagesToCollapseIndependentOfUnfilteredCollapse) {
+  randomize_density_ = false;
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+
+  PAlloc keep =
+      AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(4), kSparseInfo);
+  PageTracker* pt = keep.pt;
+  ASSERT_EQ(pt->free_pages(), Length(4));
+
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  MarkNonHugePageBackedInResidency(*pt, pageflags, residency,
+                                   /*unbacked_bits=*/128);
+  void* addr = pt->location().start_addr();
+
+  // Ceiling 3 (< 4 free pages) still skips when unfiltered collapse is enabled.
+  max_free_pages_to_collapse_ = {.dense = Length(3), .sparse = Length(3)};
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kEnabled, &pageflags,
+                        &residency);
+  EXPECT_FALSE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_attempted, NHugePages(0));
+
+  // Raising ceiling to 4 allows unfiltered collapse to proceed despite >= 64
+  // unbacked pages.
+  FakeClock::Advance(kRecordInterval + absl::Minutes(1));
+  max_free_pages_to_collapse_ = {.dense = Length(4), .sparse = Length(4)};
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kEnabled, &pageflags,
+                        &residency);
+  EXPECT_TRUE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(1));
+
+  EXPECT_TRUE(Delete(keep));
+}
+
+TEST_F(FillerTest, ConcurrentPutExceedsMaxFreePagesBeforeCollapse) {
+  randomize_density_ = false;
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+
+  // Start with 4 free pages and ceiling == 4 so FinishSelection() permits
+  // collapse, then free 1 more page while pageheap_lock is dropped during
+  // Observe() so free_pages() reaches 5 > 4 before Collapse() re-checks under
+  // pageheap_lock.
+  PAlloc keep =
+      AllocateWithSpanAllocInfo(kPagesPerHugePage - Length(5), kSparseInfo);
+  PAlloc race_span = AllocateWithSpanAllocInfo(Length(1), kSparseInfo);
+  PageTracker* pt = keep.pt;
+  ASSERT_EQ(race_span.pt, pt);
+  ASSERT_EQ(pt->free_pages(), Length(4));
+
+  FakePageFlags pageflags;
+  FakeResidency residency;
+  MarkNonHugePageBackedInResidency(*pt, pageflags, residency,
+                                   /*unbacked_bits=*/0);
+  void* addr = pt->location().start_addr();
+
+  int hook_calls = 0;
+  pageflags.unlocked_hook_ = [&](const void* observed_addr) {
+    ++hook_calls;
+    EXPECT_EQ(observed_addr, addr);
+    EXPECT_FALSE(DeleteRaw(race_span));
+    EXPECT_EQ(pt->free_pages(), Length(5));
+  };
+
+  max_free_pages_to_collapse_ = {.dense = Length(4), .sparse = Length(4)};
+  TreatHugepageTrackers(EnableCollapse::kEnabled,
+                        EnableUnfilteredCollapse::kDisabled, &pageflags,
+                        &residency);
+  pageflags.unlocked_hook_ = nullptr;
+
+  EXPECT_EQ(hook_calls, 1);
+  EXPECT_FALSE(collapse_.TriedCollapse(addr));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_attempted, NHugePages(1));
+  EXPECT_EQ(GetHugePageTreatmentStats().collapse_succeeded, NHugePages(0));
+  EXPECT_FALSE(GetResidencyState(pt).maybe_hugepage_backed);
+
+  EXPECT_TRUE(Delete(keep));
+}
+
 TEST_F(FillerTest, PutLastSpanDuringCollapseUnbacksCollapsedHugepage) {
   randomize_density_ = false;
   collapse_released_ = CollapseReleasedHugePages::kEnabled;
@@ -9665,7 +9892,7 @@ TEST_F(FillerTest, SampledOrColdMemorySkipsIsHugepageBacked) {
         EnableCollapse::kDisabled, EnableUnfilteredCollapse::kDisabled,
         PreserveDonatedOnCollapse::kDisabled,
         CollapseReleasedHugePages::kEnabled, ReobserveHugepageBacked::kDisabled,
-        &pageflags, &residency);
+        MaxFreePagesToCollapse{}, &pageflags, &residency);
     pageheap_lock.unlock();
 
     PageTracker* ret = nullptr;

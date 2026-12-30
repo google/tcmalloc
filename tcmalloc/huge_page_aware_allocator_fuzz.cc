@@ -650,6 +650,32 @@ struct SetMinFreePagesToBreakSparseHugepage {
   }
 };
 
+struct SetMaxFreePagesToCollapseDenseHugepage {
+  uint16_t pages;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink,
+                            const SetMaxFreePagesToCollapseDenseHugepage& s) {
+    absl::Format(&sink, "SetMaxFreePagesToCollapseDenseHugepage{.pages=%v}",
+                 s.pages);
+  }
+};
+
+struct SetMaxFreePagesToCollapseSparseHugepage {
+  uint16_t pages;
+
+  void Perform(State& state) const;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink,
+                            const SetMaxFreePagesToCollapseSparseHugepage& s) {
+    absl::Format(&sink, "SetMaxFreePagesToCollapseSparseHugepage{.pages=%v}",
+                 s.pages);
+  }
+};
+
 struct SetSubreleaseOrderByAllocationTime {
   bool value;
 
@@ -699,7 +725,9 @@ using ParamOp = std::variant<
     SetFillerPreferReleasedOverDonated, SetCollapseReleasedHugepages,
     SetMadvNoHugepageHugeRegions, SetReobserveHugepageBacked, UpdateBitmaps,
     SetUsageLimitPressure, SetMinFreePagesToBreakDenseHugepage,
-    SetMinFreePagesToBreakSparseHugepage, SetSubreleaseOrderByAllocationTime,
+    SetMinFreePagesToBreakSparseHugepage,
+    SetMaxFreePagesToCollapseDenseHugepage,
+    SetMaxFreePagesToCollapseSparseHugepage, SetSubreleaseOrderByAllocationTime,
     SetRoundEnormousAllocsToHugepage>;
 
 template <typename Sink>
@@ -1410,6 +1438,16 @@ void SetMinFreePagesToBreakSparseHugepage::Perform(State& state) const {
       std::clamp(Length(pages), Length(1), kPagesPerHugePage));
 }
 
+void SetMaxFreePagesToCollapseDenseHugepage::Perform(State& state) const {
+  state.allocator.forwarder().max_free_pages_to_collapse_dense_hugepage.set(
+      std::min(Length(pages), kPagesPerHugePage));
+}
+
+void SetMaxFreePagesToCollapseSparseHugepage::Perform(State& state) const {
+  state.allocator.forwarder().max_free_pages_to_collapse_sparse_hugepage.set(
+      std::min(Length(pages), kPagesPerHugePage));
+}
+
 void SetSubreleaseOrderByAllocationTime::Perform(State& state) const {
   state.allocator.forwarder().subrelease_order_by_allocation_time.set(
       value ? SubreleaseOrderByAllocationTime::kEnabled
@@ -1610,6 +1648,20 @@ fuzztest::Domain<ChangeParam> GetChangeParamDomain(int depth) {
           },
           fuzztest::InRange<uint16_t>(
               1, static_cast<uint16_t>(kPagesPerHugePage.raw_num()))),
+      fuzztest::Map(
+          [](uint16_t pages) {
+            return ChangeParam{
+                SetMaxFreePagesToCollapseDenseHugepage{.pages = pages}};
+          },
+          fuzztest::InRange<uint16_t>(
+              0, static_cast<uint16_t>(kPagesPerHugePage.raw_num()))),
+      fuzztest::Map(
+          [](uint16_t pages) {
+            return ChangeParam{
+                SetMaxFreePagesToCollapseSparseHugepage{.pages = pages}};
+          },
+          fuzztest::InRange<uint16_t>(
+              0, static_cast<uint16_t>(kPagesPerHugePage.raw_num()))),
       fuzztest::Map(
           [](SetRoundEnormousAllocsToHugepage s) { return ChangeParam{s}; },
           fuzztest::Arbitrary<SetRoundEnormousAllocsToHugepage>()));

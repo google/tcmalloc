@@ -41,6 +41,7 @@
 #include "tcmalloc/huge_page_filler.h"
 #include "tcmalloc/huge_page_options.h"
 #include "tcmalloc/huge_page_subrelease.h"
+#include "tcmalloc/huge_page_treatment.h"
 #include "tcmalloc/huge_pages.h"
 #include "tcmalloc/internal/allocation_guard.h"
 #include "tcmalloc/internal/clock.h"
@@ -312,6 +313,8 @@ struct TreatTrackers {
   bool collapse_released;
   bool preserve_donated_on_collapse;
   bool reobserve_hugepage_backed;
+  uint16_t max_free_pages_to_collapse_dense = kPagesPerHugePage.raw_num();
+  uint16_t max_free_pages_to_collapse_sparse = kPagesPerHugePage.raw_num();
 
   void Perform(State& state) const;
 
@@ -322,10 +325,14 @@ struct TreatTrackers {
                  ".enable_unfiltered_collapse=%v, "
                  ".collapse_released=%v, "
                  ".preserve_donated_on_collapse=%v, "
-                 ".reobserve_hugepage_backed=%v}",
+                 ".reobserve_hugepage_backed=%v, "
+                 ".max_free_pages_to_collapse_dense=%d, "
+                 ".max_free_pages_to_collapse_sparse=%d}",
                  t.enable_collapse, t.enable_unfiltered_collapse,
                  t.collapse_released, t.preserve_donated_on_collapse,
-                 t.reobserve_hugepage_backed);
+                 t.reobserve_hugepage_backed,
+                 t.max_free_pages_to_collapse_dense,
+                 t.max_free_pages_to_collapse_sparse);
   }
 };
 
@@ -1073,6 +1080,11 @@ void TreatTrackers::Perform(State& state) const {
                         : CollapseReleasedHugePages::kDisabled,
       reobserve_hugepage_backed ? ReobserveHugepageBacked::kEnabled
                                 : ReobserveHugepageBacked::kDisabled,
+      MaxFreePagesToCollapse{
+          .dense = std::min(Length(max_free_pages_to_collapse_dense),
+                            kPagesPerHugePage),
+          .sparse = std::min(Length(max_free_pages_to_collapse_sparse),
+                             kPagesPerHugePage)},
       &pageflags, &residency);
   state.DrainFullyFreedTrackers();
   if (state.subrelease_unbacked_mode == SubreleaseUnbackedMode::kEnabled) {
@@ -1718,13 +1730,17 @@ TEST(HugePageFillerTest, InstructionStringify) {
                                      .enable_unfiltered_collapse = false,
                                      .collapse_released = false,
                                      .preserve_donated_on_collapse = true,
-                                     .reobserve_hugepage_backed = true};
+                                     .reobserve_hugepage_backed = true,
+                                     .max_free_pages_to_collapse_dense = 12,
+                                     .max_free_pages_to_collapse_sparse = 8};
     std::string s = absl::StrFormat("%v", inst);
     EXPECT_EQ(s,
               "TreatTrackers{.enable_collapse=true, "
               ".enable_unfiltered_collapse=false, .collapse_released=false, "
               ".preserve_donated_on_collapse=true, "
-              ".reobserve_hugepage_backed=true}");
+              ".reobserve_hugepage_backed=true, "
+              ".max_free_pages_to_collapse_dense=12, "
+              ".max_free_pages_to_collapse_sparse=8}");
   }
   {
     Instruction inst = UpdateBitmaps{.hugepage_backed_set = true,

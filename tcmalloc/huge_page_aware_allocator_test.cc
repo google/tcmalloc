@@ -3319,6 +3319,90 @@ TEST_P(HugePageAwareAllocatorTest, MinFreePagesToBreakHugepage) {
   }
 }
 
+TEST_P(HugePageAwareAllocatorTest, MaxFreePagesToCollapseHugepage) {
+  if (kPagesPerHugePage < Length(32)) {
+    GTEST_SKIP() << "Requires at least 32 pages per hugepage.";
+  }
+
+  constexpr SpanAllocInfo kDenseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kDense,
+  };
+  constexpr SpanAllocInfo kSparseInfo = {
+      .objects_per_span = 1,
+      .density = AccessDensityPrediction::kSparse,
+  };
+
+  StubPageFlags pageflags;
+  NoopResidency residency;
+  allocator_->forwarder().enable_unfiltered_collapse.set(
+      EnableUnfilteredCollapse::kDisabled);
+  allocator_->forwarder().set_collapse_succeeds(true);
+
+  // Fill one dense hugepage (12 free pages after frees) and one sparse
+  // hugepage (10 free pages after free).
+  std::vector<AllocationState> dense_spans;
+  dense_spans.reserve(kPagesPerHugePage.raw_num());
+  for (size_t i = 0; i < kPagesPerHugePage.raw_num(); ++i) {
+    dense_spans.push_back(New(Length(1), kDenseInfo));
+  }
+  const HugePage hp_dense = HugePageContaining(dense_spans.front().r.p);
+  for (const AllocationState& span : dense_spans) {
+    ASSERT_EQ(HugePageContaining(span.r.p), hp_dense);
+  }
+
+  AllocationState sparse_keep1 = New(kPagesPerHugePage / 2, kSparseInfo);
+  AllocationState sparse_keep2 =
+      New(kPagesPerHugePage / 2 - Length(10), kSparseInfo);
+  AllocationState sparse_free = New(Length(10), kSparseInfo);
+  const HugePage hp_sparse = HugePageContaining(sparse_keep1.r.p);
+  ASSERT_EQ(HugePageContaining(sparse_keep2.r.p), hp_sparse);
+  ASSERT_EQ(HugePageContaining(sparse_free.r.p), hp_sparse);
+
+  for (size_t i = 0; i < 12; ++i) {
+    DeleteWithInfo(dense_spans.back(), kDenseInfo);
+    dense_spans.pop_back();
+  }
+  DeleteWithInfo(sparse_free, kSparseInfo);
+
+  auto get_residency_state = [&](HugePage hp) {
+    PageHeapSpinLockHolder l;
+    return allocator_->forwarder()
+        .GetHugepage(hp)
+        .Get()
+        ->GetHugePageResidencyState();
+  };
+
+  // Asymmetric ceilings (12 dense, 8 sparse): hp_dense (12 <= 12) collapses
+  // while hp_sparse (10 > 8) is skipped.
+  allocator_->forwarder().max_free_pages_to_collapse_dense_hugepage.set(
+      Length(12));
+  allocator_->forwarder().max_free_pages_to_collapse_sparse_hugepage.set(
+      Length(8));
+  allocator_->TreatHugepageTrackers(EnableCollapse::kEnabled, &pageflags,
+                                    &residency);
+  EXPECT_TRUE(get_residency_state(hp_dense).maybe_hugepage_backed);
+  EXPECT_FALSE(get_residency_state(hp_dense).collapse_skipped);
+  EXPECT_FALSE(get_residency_state(hp_sparse).maybe_hugepage_backed);
+  EXPECT_TRUE(get_residency_state(hp_sparse).collapse_skipped);
+
+  // Raising sparse ceiling to 10 at runtime allows hp_sparse to collapse on
+  // the next sweep after kRecordInterval.
+  allocator_->forwarder().AdvanceClock(kRecordInterval + absl::Minutes(1));
+  allocator_->forwarder().max_free_pages_to_collapse_sparse_hugepage.set(
+      Length(10));
+  allocator_->TreatHugepageTrackers(EnableCollapse::kEnabled, &pageflags,
+                                    &residency);
+  EXPECT_TRUE(get_residency_state(hp_sparse).maybe_hugepage_backed);
+  EXPECT_FALSE(get_residency_state(hp_sparse).collapse_skipped);
+
+  for (const AllocationState& span : dense_spans) {
+    DeleteWithInfo(span, kDenseInfo);
+  }
+  DeleteWithInfo(sparse_keep1, kSparseInfo);
+  DeleteWithInfo(sparse_keep2, kSparseInfo);
+}
+
 TEST_P(HugePageAwareAllocatorTest, FillerPreferReleasedOverDonated) {
   if (kPagesPerHugePage < Length(8)) {
     GTEST_SKIP() << "Requires at least 8 pages per hugepage.";

@@ -710,6 +710,7 @@ class HugePageFiller {
       PreserveDonatedOnCollapse preserve_donated_on_collapse,
       CollapseReleasedHugePages collapse_released,
       ReobserveHugepageBacked reobserve_hugepage_backed,
+      MaxFreePagesToCollapse max_free_pages_to_collapse,
       PageFlagsBase* pageflags = nullptr, Residency* residency = nullptr)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
 
@@ -721,7 +722,8 @@ class HugePageFiller {
   [[nodiscard]] MemoryModifyStatus Collapse(
       TrackerType* absl_nonnull pt,
       PreserveDonatedOnCollapse preserve_donated_on_collapse,
-      CollapseReleasedHugePages collapse_released)
+      CollapseReleasedHugePages collapse_released,
+      MaxFreePagesToCollapse max_free_pages_to_collapse)
       ABSL_LOCKS_EXCLUDED(pageheap_lock);
 
   void OnCollapseSuccess(TrackerType* absl_nonnull pt,
@@ -1821,7 +1823,8 @@ inline void HugePageFiller<TrackerType>::TreatHugepageTrackers(
     EnableUnfilteredCollapse enable_unfiltered_collapse,
     PreserveDonatedOnCollapse preserve_donated_on_collapse,
     CollapseReleasedHugePages collapse_released,
-    ReobserveHugepageBacked reobserve_hugepage_backed, PageFlagsBase* pageflags,
+    ReobserveHugepageBacked reobserve_hugepage_backed,
+    MaxFreePagesToCollapse max_free_pages_to_collapse, PageFlagsBase* pageflags,
     Residency* residency) {
   if (enable_collapse == EnableCollapse::kEnabled &&
       ShouldBackoffFromCollapse()) {
@@ -1835,7 +1838,7 @@ inline void HugePageFiller<TrackerType>::TreatHugepageTrackers(
       clock_, pageflags, residency, collapse_, *this, enable_collapse,
       subrelease_unbacked_mode_, enable_unfiltered_collapse,
       preserve_donated_on_collapse, collapse_released,
-      reobserve_hugepage_backed);
+      reobserve_hugepage_backed, max_free_pages_to_collapse);
 
   // Collect up to kTotalTrackersToScan trackers from our lists.
   regular_alloc_partial_released_.sparse.Iter(
@@ -1944,10 +1947,15 @@ inline Length HugePageFiller<TrackerType>::HandleReleaseFree(
 template <class TrackerType>
 inline MemoryModifyStatus HugePageFiller<TrackerType>::Collapse(
     TrackerType* pt, PreserveDonatedOnCollapse preserve_donated_on_collapse,
-    CollapseReleasedHugePages collapse_released) {
+    CollapseReleasedHugePages collapse_released,
+    MaxFreePagesToCollapse max_free_pages_to_collapse) {
   {
     PageHeapSpinLockHolder l;
+    const Length max_free = pt->HasDenseSpans()
+                                ? max_free_pages_to_collapse.dense
+                                : max_free_pages_to_collapse.sparse;
     if (pt->fully_freed() || pt->BeingReleased() ||
+        pt->free_pages() > max_free ||
         (collapse_released == CollapseReleasedHugePages::kDisabled &&
          pt->released())) {
       return {.success = false, .error_number = 0};

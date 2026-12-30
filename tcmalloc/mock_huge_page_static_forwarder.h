@@ -105,6 +105,14 @@ class FakeHugePageStaticForwarder : private Parameters {
   FakeParameter<Length> min_free_pages_to_break_sparse_hugepage{std::clamp(
       BytesToLengthCeil(Parameters::min_free_bytes_to_break_sparse_hugepage()),
       Length(1), kPagesPerHugePage)};
+  FakeParameter<Length> max_free_pages_to_collapse_dense_hugepage{
+      std::min(BytesToLengthFloor(
+                   Parameters::max_free_bytes_to_collapse_dense_hugepage()),
+               kPagesPerHugePage)};
+  FakeParameter<Length> max_free_pages_to_collapse_sparse_hugepage{
+      std::min(BytesToLengthFloor(
+                   Parameters::max_free_bytes_to_collapse_sparse_hugepage()),
+               kPagesPerHugePage)};
   FakeParameter<PreferBackedPages> prefer_backed_filler_pages{
       Parameters::prefer_backed_filler_pages()};
   FakeParameter<PreferReleasedOverDonated> filler_prefer_released_over_donated{
