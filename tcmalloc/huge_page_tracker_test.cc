@@ -972,6 +972,73 @@ TEST_F(PageTrackerTest, DensePreferBackedFreePages) {
   EXPECT_EQ(tracker_.released_pages(), Length(0));
 }
 
+TEST_F(PageTrackerTest, ReleasedPagesClearedFromStaleAndSwapped) {
+  SpanAllocInfo info = {1, AccessDensityPrediction::kSparse};
+  PAlloc used_head = Get(Length(2), info);
+  PAlloc to_release = Get(Length(3), info);
+  PAlloc fail_release = Get(Length(1), info);
+  PAlloc backed_free = Get(Length(2), info);
+  PAlloc tail = Get(kPagesPerHugePage - Length(8), info);
+
+  ASSERT_EQ(used_head.p, huge_.first_page() + Length(0));
+  ASSERT_EQ(to_release.p, huge_.first_page() + Length(2));
+  ASSERT_EQ(fail_release.p, huge_.first_page() + Length(5));
+  ASSERT_EQ(backed_free.p, huge_.first_page() + Length(6));
+
+  PageTracker::HugePageResidencyState state;
+  state.entry_valid = true;
+  for (size_t bit : {0, 2, 3, 5, 6}) {
+    state.stale.SetBit(bit);
+    state.swapped.SetBit(bit);
+  }
+  state.unbacked.SetBit(2);  // unbacked stays intact on release
+  {
+    PageHeapSpinLockHolder l;
+    tracker_.SetHugePageResidencyState(state);
+  }
+
+  // ReleaseFree clears stale and swapped bits only when unback succeeds.
+  Put(to_release);
+  ExpectUnbackPages(to_release, /*success=*/true);
+  EXPECT_EQ(ReleaseFree(), Length(3));
+  mock_unback_.VerifyAndClear();
+
+  Put(fail_release);
+  ExpectUnbackPages(fail_release, /*success=*/false);
+  EXPECT_EQ(ReleaseFree(), Length(0));
+  mock_unback_.VerifyAndClear();
+
+  Put(backed_free);
+
+  auto expect_unreleased_bits_only = [&]() {
+    // Copy under pageheap_lock: a failing EXPECT allocates, which aborts while
+    // the lock is held.
+    PageTracker::HugePageResidencyState cached;
+    {
+      PageHeapSpinLockHolder l;
+      cached = tracker_.GetHugePageResidencyState();
+    }
+    for (const PageBitmap* bm : {&cached.stale, &cached.swapped}) {
+      EXPECT_TRUE(bm->GetBit(0));   // used
+      EXPECT_FALSE(bm->GetBit(2));  // ReleaseFree succeeded
+      EXPECT_FALSE(bm->GetBit(3));  // ReleaseFree succeeded
+      EXPECT_TRUE(bm->GetBit(5));   // ReleaseFree failed
+      EXPECT_TRUE(bm->GetBit(6));   // backed free
+    }
+    EXPECT_TRUE(cached.unbacked.GetBit(2));
+  };
+  expect_unreleased_bits_only();
+
+  // Reallocating the released range does not inherit its cleared bits.
+  PAlloc realloc = Get(Length(3), info);
+  EXPECT_EQ(realloc.p, to_release.p);
+  expect_unreleased_bits_only();
+
+  Put(used_head);
+  Put(realloc);
+  Put(tail);
+}
+
 }  // namespace
 }  // namespace tcmalloc_internal
 }  // namespace tcmalloc
