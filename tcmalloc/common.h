@@ -296,7 +296,11 @@ enum class AllocationAccess {
   if constexpr (kNormalPartitions == 1) {
     return 0;
   }
-  return !!(static_cast<size_t>(GetMemoryTag(ptr)) & 2);
+  // Pointers with low tags don't get to the deallocation fast path.
+  const uintptr_t uptr = reinterpret_cast<uintptr_t>(ptr);
+  TC_ASSERT(!HasLowTag(uptr));
+  const auto tag = static_cast<MemoryTag>((uptr & kTagMask) >> kTagShift);
+  return !!(static_cast<size_t>(tag) & 2);
 }
 
 // Linker initialized, so this lock can be accessed at any time.

@@ -52,6 +52,10 @@ Architecture, Specific Compiler, and Standard Library implementation.
 `tcmalloc/internal/config.h`; older releases fail to compile. Our continuous
 integration builds use recent releases of each compiler.
 
+On AArch64, TCMalloc also runs on kernels with 39 or 42 bits of virtual address
+space (`CONFIG_ARM64_VA_BITS`) on a best-effort basis. A single allocation
+cannot be larger than 32 GiB there.
+
 **Best Effort**
 
 <table width="80%">
