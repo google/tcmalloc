@@ -113,11 +113,8 @@ class ABSL_CACHELINE_ALIGNED TransferCache {
                   kDisabled
             : Parameters::cfl_hugepage_occupancy_prioritization();
     freelist().Init(size_class, prioritization);
-    slots_ = max_capacity_ != 0
-                 ? reinterpret_cast<void**>(forwarder_.Alloc(
-                       ArenaAlloc::kTransferCache,
-                       max_capacity_ * sizeof(void*), kAlignment))
-                 : nullptr;
+    // Lazy-allocate slots_ on first InsertRange under lock_ so unused/cold
+    // size classes consume zero kTransferCache Arena memory at startup.
   }
 
   TransferCache(const TransferCache&) = delete;
@@ -174,6 +171,11 @@ class ABSL_CACHELINE_ALIGNED TransferCache {
       info = slot_info_.load(std::memory_order_relaxed);
       int got = std::min(N, info.capacity - info.used);
       if (got > 0) {
+        if (ABSL_PREDICT_FALSE(slots_ == nullptr)) {
+          slots_ = reinterpret_cast<void**>(
+              forwarder_.Alloc(ArenaAlloc::kTransferCache,
+                               max_capacity_ * sizeof(void*), kAlignment));
+        }
         info.used += got;
         SetSlotInfo(info);
 #ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2

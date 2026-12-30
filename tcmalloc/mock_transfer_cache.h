@@ -18,6 +18,7 @@
 #include <stddef.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <new>
 #include <random>
@@ -32,6 +33,7 @@
 #include "tcmalloc/arena.h"
 #include "tcmalloc/common.h"
 #include "tcmalloc/internal/logging.h"
+#include "tcmalloc/internal/scoped_allow_allocation.h"
 #include "tcmalloc/mock_central_freelist.h"
 #include "tcmalloc/transfer_cache.h"
 #include "tcmalloc/transfer_cache_internals.h"
@@ -58,6 +60,8 @@ class FakeTransferCacheForwarder {
   [[nodiscard]] void* Alloc(ArenaAlloc tag, size_t size,
                             std::align_val_t alignment) {
     TC_CHECK(tag == ArenaAlloc::kTransferCache);
+    // Test double backs metadata via operator new instead of Arena::Alloc.
+    ScopedAllocationAllow allow;
     memory_.push_back(std::make_unique<AlignedPtr>(
         ::operator new(size, alignment), alignment));
     return memory_.back()->ptr;
@@ -98,13 +102,17 @@ class ArenaBasedFakeTransferCacheForwarder {
       // TODO(b/175334169): Remove this.
       PageHeapSpinLockHolder l;
     }
-    used_ += size;
+    used_.fetch_add(size, std::memory_order_relaxed);
+    // Test double backs metadata via operator new instead of Arena::Alloc.
+    ScopedAllocationAllow allow;
     return ::operator new(size, alignment);
   }
-  [[nodiscard]] static size_t used() { return used_; }
+  [[nodiscard]] static size_t used() {
+    return used_.load(std::memory_order_relaxed);
+  }
 
  private:
-  static size_t used_;
+  static std::atomic<size_t> used_;
 };
 
 // A forwarder that may provide different configurations of sharded transfer

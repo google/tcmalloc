@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -30,9 +31,11 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "tcmalloc/arena.h"
 #include "tcmalloc/central_freelist.h"
 #include "tcmalloc/central_freelist_options.h"
 #include "tcmalloc/common.h"
+#include "tcmalloc/internal/allocation_guard.h"
 #include "tcmalloc/internal/atomic_stats_counter.h"
 #include "tcmalloc/internal/logging.h"
 #include "tcmalloc/internal/percpu.h"
@@ -1122,6 +1125,77 @@ TEST(TransferCacheManagerTest, PrintTelemetry) {
   EXPECT_THAT(pbtxt_output,
               ::testing::HasSubstr(absl::StrFormat("used: %d", batch_size)));
   EXPECT_THAT(pbtxt_output, ::testing::HasSubstr("frontend_allocations: 10"));
+}
+
+struct CountingTransferCacheForwarder {
+  static constexpr size_t kBatch = 4;
+  static constexpr size_t class_to_size(int) { return 64; }
+  static constexpr size_t num_objects_to_move(int) { return kBatch; }
+
+  void* Alloc(ArenaAlloc tag, size_t size, std::align_val_t alignment) {
+    alloc_count.fetch_add(1, std::memory_order_relaxed);
+    alloc_bytes.fetch_add(size, std::memory_order_relaxed);
+    return inner.Alloc(tag, size, alignment);
+  }
+
+  static inline std::atomic<size_t> alloc_count{0};
+  static inline std::atomic<size_t> alloc_bytes{0};
+  FakeTransferCacheForwarder inner;
+};
+
+TEST(TransferCacheLazySlotsTest, AllocatesSlotsOnFirstInsertOnly) {
+  using Cache =
+      internal_transfer_cache::TransferCache<FakeCentralFreeList,
+                                             CountingTransferCacheForwarder>;
+  CountingTransferCacheForwarder::alloc_count.store(0);
+  CountingTransferCacheForwarder::alloc_bytes.store(0);
+
+  constexpr int kCap = 8;
+  constexpr int kMaxCap = 16;
+  Cache cache(/*size_class=*/1, Cache::Capacity{kCap, kMaxCap});
+
+  // Construction does not eagerly allocate slots_.
+  EXPECT_EQ(CountingTransferCacheForwarder::alloc_count.load(), 0);
+  EXPECT_EQ(CountingTransferCacheForwarder::alloc_bytes.load(), 0);
+
+  // Operations before the first InsertRange keep slots_ unallocated.
+  cache.TryPlunder(1);
+  EXPECT_TRUE(cache.ShrinkCache(1));
+  EXPECT_TRUE(cache.IncreaseCacheCapacity(1));
+  void* objs[CountingTransferCacheForwarder::kBatch];
+  int removed = cache.RemoveRange(1, absl::MakeSpan(objs));
+  ASSERT_EQ(removed, CountingTransferCacheForwarder::kBatch);
+  EXPECT_EQ(CountingTransferCacheForwarder::alloc_count.load(), 0);
+
+  // First InsertRange allocates max_capacity * sizeof(void*) once, including
+  // when invoked under an outer AllocationGuard (e.g. CpuCache::Drain).
+  {
+    AllocationGuard outer_guard;
+    cache.InsertRange(1, absl::MakeSpan(objs, removed));
+  }
+  EXPECT_EQ(CountingTransferCacheForwarder::alloc_count.load(), 1);
+  EXPECT_EQ(CountingTransferCacheForwarder::alloc_bytes.load(),
+            kMaxCap * sizeof(void*));
+  EXPECT_EQ(cache.tc_length(), CountingTransferCacheForwarder::kBatch);
+
+  // Subsequent RemoveRange and InsertRange reuse slots_ without reallocating.
+  void* out[CountingTransferCacheForwarder::kBatch];
+  ASSERT_EQ(cache.RemoveRange(1, absl::MakeSpan(out)),
+            CountingTransferCacheForwarder::kBatch);
+  cache.InsertRange(1, absl::MakeSpan(out));
+  EXPECT_EQ(CountingTransferCacheForwarder::alloc_count.load(), 1);
+
+  // Drain back to freelist to avoid test cleanup assertions.
+  ASSERT_EQ(cache.RemoveRange(1, absl::MakeSpan(out)),
+            CountingTransferCacheForwarder::kBatch);
+  cache.freelist().FreeBatch(absl::MakeSpan(out));
+
+  // Zero-capacity cache never allocates on InsertRange (falls through to CFL).
+  Cache zero_cache(/*size_class=*/1, Cache::Capacity{0, 0});
+  void* z_objs[CountingTransferCacheForwarder::kBatch];
+  zero_cache.freelist().AllocateBatch(absl::MakeSpan(z_objs));
+  zero_cache.InsertRange(1, absl::MakeSpan(z_objs));
+  EXPECT_EQ(CountingTransferCacheForwarder::alloc_count.load(), 1);
 }
 
 }  // namespace resize_tests

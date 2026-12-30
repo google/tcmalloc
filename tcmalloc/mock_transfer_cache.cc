@@ -14,12 +14,16 @@
 
 #include "tcmalloc/mock_transfer_cache.h"
 
+#include <atomic>
+#include <cstddef>
+
 #include "absl/base/attributes.h"
 
 namespace tcmalloc {
 namespace tcmalloc_internal {
 
-ABSL_CONST_INIT size_t ArenaBasedFakeTransferCacheForwarder::used_(0);
+ABSL_CONST_INIT std::atomic<size_t> ArenaBasedFakeTransferCacheForwarder::used_(
+    0);
 ABSL_CONST_INIT bool FakeShardedTransferCacheForwarder::enable_generic_cache_(
     false);
 ABSL_CONST_INIT bool
