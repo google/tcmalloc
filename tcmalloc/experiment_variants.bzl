@@ -53,6 +53,18 @@ experiment_variants = [
         "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_FIX_MAX_CAPACITY_BUG_ABLATION"},
     },
     {
+        "name": "tcmalloc_max_free_bytes_to_collapse_hugepage_dense_120k_sparse_56k",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE_DENSE_120K_SPARSE_56K"},
+    },
+    {
+        "name": "tcmalloc_max_free_bytes_to_collapse_hugepage_dense_64k_sparse_32k",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_MAX_FREE_BYTES_TO_COLLAPSE_HUGEPAGE_DENSE_64K_SPARSE_32K"},
+    },
+    {
         "name": "tcmalloc_pgho_cold_hint_ablation",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],

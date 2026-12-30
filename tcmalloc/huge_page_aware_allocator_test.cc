@@ -3335,12 +3335,23 @@ TEST_P(HugePageAwareAllocatorTest, MaxFreePagesToCollapseHugepage) {
 
   StubPageFlags pageflags;
   NoopResidency residency;
+  allocator_->forwarder().hpaa_subrelease.set(true);
+  allocator_->forwarder().filler_skip_subrelease_short_interval.set(
+      absl::ZeroDuration());
+  allocator_->forwarder().filler_skip_subrelease_long_interval.set(
+      absl::ZeroDuration());
+  allocator_->forwarder().min_free_pages_to_break_dense_hugepage.set(Length(1));
+  allocator_->forwarder().min_free_pages_to_break_sparse_hugepage.set(
+      Length(1));
+  allocator_->forwarder().collapse_released_hugepages.set(
+      CollapseReleasedHugePages::kEnabled);
   allocator_->forwarder().enable_unfiltered_collapse.set(
       EnableUnfilteredCollapse::kDisabled);
   allocator_->forwarder().set_collapse_succeeds(true);
 
   // Fill one dense hugepage (12 free pages after frees) and one sparse
-  // hugepage (10 free pages after free).
+  // hugepage (10 free pages after free), then subrelease both so they are
+  // released trackers.
   std::vector<AllocationState> dense_spans;
   dense_spans.reserve(kPagesPerHugePage.raw_num());
   for (size_t i = 0; i < kPagesPerHugePage.raw_num(); ++i) {
@@ -3365,6 +3376,33 @@ TEST_P(HugePageAwareAllocatorTest, MaxFreePagesToCollapseHugepage) {
   }
   DeleteWithInfo(sparse_free, kSparseInfo);
 
+  {
+    PageHeapSpinLockHolder l;
+    ASSERT_GE(allocator_->ReleaseAtLeastNPages(
+                  Length(22), PageReleaseReason::kReleaseMemoryToSystem),
+              Length(22));
+    ASSERT_TRUE(
+        allocator_->forwarder().GetHugepage(hp_dense).Get()->released());
+    ASSERT_TRUE(
+        allocator_->forwarder().GetHugepage(hp_sparse).Get()->released());
+  }
+
+  // Also allocate an unreleased sparse hugepage with 10 free pages to confirm
+  // the free-page ceiling only gates released trackers.
+  AllocationState unreleased_keep1 = New(kPagesPerHugePage / 2, kSparseInfo);
+  AllocationState unreleased_keep2 =
+      New(kPagesPerHugePage / 2 - Length(10), kSparseInfo);
+  AllocationState unreleased_free = New(Length(10), kSparseInfo);
+  const HugePage hp_unreleased = HugePageContaining(unreleased_keep1.r.p);
+  ASSERT_EQ(HugePageContaining(unreleased_keep2.r.p), hp_unreleased);
+  ASSERT_EQ(HugePageContaining(unreleased_free.r.p), hp_unreleased);
+  DeleteWithInfo(unreleased_free, kSparseInfo);
+  {
+    PageHeapSpinLockHolder l;
+    ASSERT_FALSE(
+        allocator_->forwarder().GetHugepage(hp_unreleased).Get()->released());
+  }
+
   auto get_residency_state = [&](HugePage hp) {
     PageHeapSpinLockHolder l;
     return allocator_->forwarder()
@@ -3373,8 +3411,9 @@ TEST_P(HugePageAwareAllocatorTest, MaxFreePagesToCollapseHugepage) {
         ->GetHugePageResidencyState();
   };
 
-  // Asymmetric ceilings (12 dense, 8 sparse): hp_dense (12 <= 12) collapses
-  // while hp_sparse (10 > 8) is skipped.
+  // Asymmetric ceilings (12 dense, 8 sparse): released hp_dense (12 <= 12) and
+  // unreleased hp_unreleased (10 > 8, not released) collapse, while released
+  // hp_sparse (10 > 8) is skipped.
   allocator_->forwarder().max_free_pages_to_collapse_dense_hugepage.set(
       Length(12));
   allocator_->forwarder().max_free_pages_to_collapse_sparse_hugepage.set(
@@ -3383,11 +3422,13 @@ TEST_P(HugePageAwareAllocatorTest, MaxFreePagesToCollapseHugepage) {
                                     &residency);
   EXPECT_TRUE(get_residency_state(hp_dense).maybe_hugepage_backed);
   EXPECT_FALSE(get_residency_state(hp_dense).collapse_skipped);
+  EXPECT_TRUE(get_residency_state(hp_unreleased).maybe_hugepage_backed);
+  EXPECT_FALSE(get_residency_state(hp_unreleased).collapse_skipped);
   EXPECT_FALSE(get_residency_state(hp_sparse).maybe_hugepage_backed);
   EXPECT_TRUE(get_residency_state(hp_sparse).collapse_skipped);
 
-  // Raising sparse ceiling to 10 at runtime allows hp_sparse to collapse on
-  // the next sweep after kRecordInterval.
+  // Raising sparse ceiling to 10 at runtime allows released hp_sparse to
+  // collapse on the next sweep after kRecordInterval.
   allocator_->forwarder().AdvanceClock(kRecordInterval + absl::Minutes(1));
   allocator_->forwarder().max_free_pages_to_collapse_sparse_hugepage.set(
       Length(10));
@@ -3401,6 +3442,8 @@ TEST_P(HugePageAwareAllocatorTest, MaxFreePagesToCollapseHugepage) {
   }
   DeleteWithInfo(sparse_keep1, kSparseInfo);
   DeleteWithInfo(sparse_keep2, kSparseInfo);
+  DeleteWithInfo(unreleased_keep1, kSparseInfo);
+  DeleteWithInfo(unreleased_keep2, kSparseInfo);
 }
 
 TEST_P(HugePageAwareAllocatorTest, FillerPreferReleasedOverDonated) {
