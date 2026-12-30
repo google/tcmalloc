@@ -119,7 +119,7 @@ static const size_t kMaxTestAllocSize = 4 << 10;
 #endif  // #ifndef __riscv
 
 namespace tcmalloc {
-extern ABSL_ATTRIBUTE_WEAK bool want_hpaa();
+ABSL_ATTRIBUTE_WEAK extern bool want_hpaa();
 }  // namespace tcmalloc
 
 namespace tcmalloc::tcmalloc_internal {
