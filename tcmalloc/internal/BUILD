@@ -500,9 +500,7 @@ cc_library(
     name = "linux_syscall_support",
     hdrs = ["linux_syscall_support.h"],
     copts = TCMALLOC_DEFAULT_COPTS,
-    visibility = [
-        "@do_not_use_for_gloop_visibility_only//gloop/base:__subpackages__",
-    ],
+    visibility = ["@do_not_use_for_gloop_visibility_only//gloop/base:__subpackages__"],
 )
 
 cc_library(
@@ -610,9 +608,7 @@ cc_library(
     hdrs = ["mincore.h"],
     copts = TCMALLOC_DEFAULT_COPTS,
     linkstatic = 1,
-    visibility = [
-        "//tcmalloc:__subpackages__",
-    ],
+    visibility = ["//tcmalloc:__subpackages__"],
     deps = [
         ":config",
         ":page_size",
@@ -1156,9 +1152,7 @@ proto_library(
 
 cc_proto_library(
     name = "profile_cc_proto",
-    visibility = [
-        "//tcmalloc:__subpackages__",
-    ],
+    visibility = ["//tcmalloc:__subpackages__"],
     deps = [":profile_proto"],
 )
 
@@ -1828,10 +1822,7 @@ cc_library(
     name = "is_aligned_to",
     hdrs = ["is_aligned_to.h"],
     copts = TCMALLOC_DEFAULT_COPTS,
-    visibility = [
-        "//tcmalloc:__pkg__",
-        "//tcmalloc:__subpackages__",
-    ],
+    visibility = ["//tcmalloc:__subpackages__"],
     deps = [
         ":config",
         ":logging",
