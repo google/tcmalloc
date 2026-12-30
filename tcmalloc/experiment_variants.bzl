@@ -53,6 +53,24 @@ experiment_variants = [
         "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_FIX_MAX_CAPACITY_BUG_ABLATION"},
     },
     {
+        "name": "tcmalloc_min_free_bytes_to_break_hugepage_dense_128k_sparse_128k",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K_SPARSE_128K"},
+    },
+    {
+        "name": "tcmalloc_min_free_bytes_to_break_hugepage_dense_256k_sparse_128k",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_256K_SPARSE_128K"},
+    },
+    {
+        "name": "tcmalloc_min_free_bytes_to_break_hugepage_dense_256k_sparse_256k",
+        "malloc": "//tcmalloc",
+        "deps": ["//tcmalloc:common_8k_pages"],
+        "env": {"BORG_EXPERIMENTS": "TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_256K_SPARSE_256K"},
+    },
+    {
         "name": "tcmalloc_pgho_cold_hint_ablation",
         "malloc": "//tcmalloc",
         "deps": ["//tcmalloc:common_8k_pages"],

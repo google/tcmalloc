@@ -175,6 +175,31 @@ void Parameters::InitializeFromExperiments() {
   }
 
   if (IsExperimentActive(
+          Experiment::
+              TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_128K_SPARSE_128K)) {
+    min_free_bytes_to_break_dense_hugepage_.store(128 * 1024,
+                                                  std::memory_order_relaxed);
+    min_free_bytes_to_break_sparse_hugepage_.store(128 * 1024,
+                                                   std::memory_order_relaxed);
+  } else if (
+      IsExperimentActive(
+          Experiment::
+              TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_256K_SPARSE_128K)) {
+    min_free_bytes_to_break_dense_hugepage_.store(256 * 1024,
+                                                  std::memory_order_relaxed);
+    min_free_bytes_to_break_sparse_hugepage_.store(128 * 1024,
+                                                   std::memory_order_relaxed);
+  } else if (
+      IsExperimentActive(
+          Experiment::
+              TCMALLOC_SONIC_MIN_FREE_BYTES_TO_BREAK_HUGEPAGE_DENSE_256K_SPARSE_256K)) {
+    min_free_bytes_to_break_dense_hugepage_.store(256 * 1024,
+                                                  std::memory_order_relaxed);
+    min_free_bytes_to_break_sparse_hugepage_.store(256 * 1024,
+                                                   std::memory_order_relaxed);
+  }
+
+  if (IsExperimentActive(
           Experiment::TCMALLOC_SONIC_CFL_HUGEPAGE_OCCUPANCY_PRIORITIZATION)) {
     cfl_hugepage_occupancy_prioritization_.store(
         central_freelist_internal::CflHugepageOccupancyPrioritization::kEnabled,
