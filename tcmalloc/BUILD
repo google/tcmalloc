@@ -190,6 +190,7 @@ cc_library(
 create_tcmalloc_libraries(
     name = "common",
     srcs = [
+        "align_aware_size_classes.cc",
         "allocation_sample.cc",
         "allocation_sampling.cc",
         "arena.cc",

@@ -163,6 +163,11 @@ TEST_F(RunTimeSizeClassesTest, WastedSpan) {
       // size allocation algorithm used between cl/130150125 and cl/139955211).
       GTEST_SKIP();
       break;
+    case SizeClassConfiguration::kAlignAware:
+      // For this configuration, Alignment() below is wrong, and we get false
+      // positives.
+      GTEST_SKIP();
+      break;
     default:
       break;
   }
