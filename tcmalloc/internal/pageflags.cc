@@ -142,6 +142,40 @@ off_t PageFlags::GetOffset(const uintptr_t vaddr) const {
   return static_cast<off_t>(vaddr / kHardwarePageSize * kPagemapEntrySize);
 }
 
+size_t PageFlags::EntriesPerWindow() const {
+  // Linux base page sizes are powers of two no larger than 64 KiB, so a 2 MiB
+  // window always holds a whole number of them that fits in buf_.
+  TC_ASSERT_EQ(kHugePageSize % kHardwarePageSize, 0);
+  const size_t entries = kHugePageSize / kHardwarePageSize;
+  TC_ASSERT_LE(entries, kEntriesInBuf);
+  return entries;
+}
+
+bool PageFlags::LoadWindow(uintptr_t window_start, size_t first, size_t last) {
+  TC_ASSERT(IsAlignedTo(window_start, kHugePageSize));
+  TC_ASSERT_LT(first, last);
+  TC_ASSERT_LE(last, EntriesPerWindow());
+  const size_t to_read = kPagemapEntrySize * (last - first);
+  if (signal_safe_pread(fd_, reinterpret_cast<char*>(buf_ + first), to_read,
+                        GetOffset(window_start + first * kHardwarePageSize),
+                        /*bytes_read=*/nullptr) != to_read) {
+    return false;
+  }
+  return true;
+}
+
+int PageFlags::FindHead(int i) const {
+  // Walk backwards to the nearest head page.  Pages between the head and `i`
+  // may be tails of the same folio, or unbacked/native pages of a
+  // deferred-split THP whose remaining tails still belong to that head.
+  // /proc/self/pageflags does not expose the folio order, so the nearest
+  // preceding head is the best available attribution.
+  for (; i >= 0; --i) {
+    if (PageHead(buf_[i])) return i;
+  }
+  return -1;
+}
+
 absl::StatusCode PageFlags::MaybeReadOne(uintptr_t vaddr, uint64_t& flags,
                                          bool& is_huge) {
   static_assert(sizeof(flags) == kPagemapEntrySize);
@@ -296,22 +330,15 @@ PageFlagsBase::PageFlagsBitmaps PageFlags::GetSinglePageBitmaps(
     return ret;
   }
 
-  const size_t kHardwarePagesInHugePage = kHugePageSize / GetPageSize();
-  const size_t kPagemapEntrySize = 8;
-  const size_t kSizeOfHugepageInPagemap =
-      kPagemapEntrySize * kHardwarePagesInHugePage;
-
-  auto status = signal_safe_pread(fd_, reinterpret_cast<char*>(buf_),
-                                  kSizeOfHugepageInPagemap, GetOffset(currPage),
-                                  /*bytes_read=*/nullptr);
-  if (status != kSizeOfHugepageInPagemap) {
+  const size_t kHardwarePagesInHugePage = EntriesPerWindow();
+  if (!LoadWindow(currPage, 0, kHardwarePagesInHugePage)) {
     TC_LOG("Could not read from pageflags file");
     ret.status = absl::StatusCode::kUnavailable;
     return ret;
   }
 
-  last_head_read_ = -1;
-
+  // Index of the most recent head page; tail pages take their flags from it.
+  int head = -1;
   int stale_start = -1;
   int locked_start = -1;
   int incompressible_start = -1;
@@ -319,14 +346,13 @@ PageFlagsBase::PageFlagsBitmaps PageFlags::GetSinglePageBitmaps(
     uint64_t flags = buf_[i];
 
     if (PageHead(flags)) {
-      last_head_read_ = flags;
-    }
-    if (PageTail(flags)) {
-      if (ABSL_PREDICT_FALSE(last_head_read_ == -1)) {
+      head = i;
+    } else if (PageTail(flags)) {
+      if (ABSL_PREDICT_FALSE(head < 0)) {
         ret.status = absl::StatusCode::kFailedPrecondition;
         return ret;
       }
-      flags = last_head_read_;
+      flags = buf_[head];
     }
 
     UpdateBitmapRun(PageStale(flags), i, stale_start, ret.stale);
