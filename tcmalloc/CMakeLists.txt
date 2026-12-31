@@ -249,6 +249,7 @@ tcmalloc_cc_library_variants(
     "transfer_cache_internals.h"
     "transfer_cache_stats.h"
   SRCS
+    "align_aware_size_classes.cc"
     "allocation_sample.cc"
     "allocation_sampling.cc"
     "arena.cc"

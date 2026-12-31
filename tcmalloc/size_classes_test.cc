@@ -15,6 +15,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
+
 #include "gtest/gtest.h"
 #include "absl/base/attributes.h"
 #include "absl/random/random.h"
@@ -157,11 +159,16 @@ TEST_F(RunTimeSizeClassesTest, Distinguishable) {
 TEST_F(RunTimeSizeClassesTest, WastedSpan) {
   // Validate that each size class does not waste (number of objects) *
   // (alignment) at the end of the span.
+  bool alignment_could_be_large = false;
   switch (tc_globals.size_class_configuration()) {
     case SizeClassConfiguration::kReuseRelaxedBelow64:
       // This test fails for other classes (was passing with a different span
       // size allocation algorithm used between cl/130150125 and cl/139955211).
       GTEST_SKIP();
+      break;
+    case SizeClassConfiguration::kAlignAware:
+    case SizeClassConfiguration::kAlignAware2:
+      alignment_could_be_large = true;
       break;
     default:
       break;
@@ -172,7 +179,10 @@ TEST_F(RunTimeSizeClassesTest, WastedSpan) {
       continue;
     }
     const size_t span_size = m_.class_to_pages(c).in_bytes();
-    const size_t alignment = Alignment(max_size_in_class);
+    const size_t alignment =
+        alignment_could_be_large
+            ? std::min(kPageSize, max_size_in_class & -max_size_in_class)
+            : Alignment(max_size_in_class);
     const size_t n_objects = span_size / max_size_in_class;
     const size_t waste = span_size - n_objects * max_size_in_class;
 

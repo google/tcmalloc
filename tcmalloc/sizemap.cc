@@ -53,6 +53,10 @@ const SizeClasses& SizeMap::CurrentClasses() {
       return kFlexibleNoReuseSizeClasses;
     case SizeClassConfiguration::kFlexibleNoReuseNo4056:
       return kFlexibleNoReuseNo4056SizeClasses;
+    case SizeClassConfiguration::kAlignAware:
+      return kAlignAwareSizeClasses;
+    case SizeClassConfiguration::kAlignAware2:
+      return kAlignAware2SizeClasses;
   }
   TC_BUG("unreachable");
 }
