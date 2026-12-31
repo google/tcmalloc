@@ -127,17 +127,6 @@ static std::atomic<bool>& hpaa_subrelease_ptr() {
 }
 
 void Parameters::InitializeFromExperiments() {
-  // TCMALLOC_INTERNAL_SMALL_BUT_SLOW disables skip-subrelease by setting all
-  // intervals to zero to minimize memory footprint; avoid re-enabling it here.
-#if !defined(TCMALLOC_INTERNAL_SMALL_BUT_SLOW)
-  if (IsExperimentActive(Experiment::TCMALLOC_SONIC_DEMAND_CYCLE_60S)) {
-    skip_subrelease_long_interval_ns_.store(
-        absl::ToInt64Nanoseconds(absl::Seconds(60)), std::memory_order_relaxed);
-    skip_subrelease_cold_long_interval_ns_.store(
-        absl::ToInt64Nanoseconds(absl::Seconds(60)), std::memory_order_relaxed);
-  }
-#endif
-
   if (IsExperimentActive(
           Experiment::TCMALLOC_SONIC_ENABLE_UNFILTERED_COLLAPSE)) {
     enable_unfiltered_collapse_.store(EnableUnfilteredCollapse::kEnabled,
@@ -351,7 +340,7 @@ ABSL_CONST_INIT std::atomic<int64_t>
 #if defined(TCMALLOC_INTERNAL_SMALL_BUT_SLOW)
         0
 #else
-        absl::ToInt64Nanoseconds(absl::Seconds(120))
+        absl::ToInt64Nanoseconds(absl::Seconds(60))
 #endif
     );
 ABSL_CONST_INIT std::atomic<int64_t>
@@ -367,7 +356,7 @@ ABSL_CONST_INIT std::atomic<int64_t>
 #if defined(TCMALLOC_INTERNAL_SMALL_BUT_SLOW)
         0
 #else
-        absl::ToInt64Nanoseconds(absl::Seconds(120))
+        absl::ToInt64Nanoseconds(absl::Seconds(60))
 #endif
     );
 ABSL_CONST_INIT std::atomic<bool> Parameters::release_max_filler_pages_(
