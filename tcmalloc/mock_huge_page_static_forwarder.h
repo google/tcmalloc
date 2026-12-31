@@ -294,13 +294,21 @@ class FakeHugePageStaticForwarder : private Parameters {
     }
   }
 
-  void Back(Range r) {
+  bool Back(Range r) {
     const uintptr_t start =
         reinterpret_cast<uintptr_t>(r.p.start_addr()) & ~kTagMask;
     const uintptr_t end = start + r.n.in_bytes();
     TC_CHECK_LE(end, fake_allocation_);
     MarkPagesResident(r);
+    return true;
   }
+
+  bool NotifyBack(Range r) {
+    MarkPagesResident(r);
+    return true;
+  }
+
+  [[nodiscard]] bool NeedsSynchronizeBeforeReuse() const { return false; }
 
   [[nodiscard]] MemoryModifyStatus ReleasePages(Range r) {
     const uintptr_t start =

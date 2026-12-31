@@ -373,8 +373,22 @@ class HugePageAwareAllocator final : public PageAllocatorInterface {
   // "donated" is true, the contribution will be marked as coming from the
   // tail of a multi-hugepage alloc.  Returns the allocated section.
   PageId AllocAndContribute(HugePage p, Length n, SpanAllocInfo span_alloc_info,
-                            bool donated)
+                            bool donated, bool from_released)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
+  // How many ranges an allocation tries when the backing allocator quarantines
+  // them.  Each quarantined range is retired, so every attempt sees a new one;
+  // the bound limits how long an allocation can stall on an unresponsive host.
+  static constexpr int kMaxQuarantineAttempts = 16;
+
+  // Backs or synchronizes r.  Returns false if part of r is quarantined.
+  [[nodiscard]] bool BackRange(Range r) ABSL_LOCKS_EXCLUDED(pageheap_lock);
+
+  // One attempt of AllocRawHugepages().  Sets *quarantined if it failed because
+  // the hugepage it got is quarantined, rather than for lack of memory.
+  AllocationState TryAllocRawHugepages(Length n, SpanAllocInfo span_alloc_info,
+                                       bool* from_released, bool* quarantined)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pageheap_lock);
+
   // Helpers for New().
 
   [[nodiscard]] AllocationState LockAndAlloc(Length n,
@@ -475,8 +489,19 @@ inline void HugePageAwareAllocator<Forwarder>::ClearTracker(
 
 template <class Forwarder>
 inline PageId HugePageAwareAllocator<Forwarder>::AllocAndContribute(
-    HugePage p, Length n, SpanAllocInfo span_alloc_info, bool donated) {
+    HugePage p, Length n, SpanAllocInfo span_alloc_info, bool donated,
+    bool from_released) {
   TC_CHECK_NE(p.start_addr(), nullptr);
+  if (ABSL_PREDICT_FALSE(from_released &&
+                         forwarder_.NeedsSynchronizeBeforeReuse())) {
+    pageheap_lock.unlock();
+    const bool ok =
+        forwarder_.NotifyBack(Range(p.first_page(), kPagesPerHugePage));
+    pageheap_lock.lock();
+    if (ABSL_PREDICT_FALSE(!ok)) {
+      return PageId{0};
+    }
+  }
   const bool was_broken = IsHugepageBroken(p);
   FillerType::Tracker* pt =
       tracker_allocator_.New(p, donated, forwarder_.clock().now());
@@ -510,18 +535,24 @@ inline PageId HugePageAwareAllocator<Forwarder>::AllocAndContribute(
 template <class Forwarder>
 inline PageId HugePageAwareAllocator<Forwarder>::RefillFiller(
     Length n, SpanAllocInfo span_alloc_info, bool* from_released) {
-  HugeRange r = cache_.Get(NHugePages(1), from_released);
-  if (!r.valid()) return PageId{0};
-  // This is duplicate to Finalize, but if we need to break up
-  // hugepages to get to our usage limit it would be very bad to break
-  // up what's left of r after we allocate from there--while r is
-  // mostly empty, clearly what's left in the filler is too fragmented
-  // to be very useful, and we would rather release those
-  // pages. Otherwise, we're nearly guaranteed to release r (if n
-  // isn't very large), and the next allocation will just repeat this
-  // process.
-  forwarder_.ShrinkToUsageLimit(n, *from_released);
-  return AllocAndContribute(r.start(), n, span_alloc_info, /*donated=*/false);
+  for (int attempt = 0; attempt < kMaxQuarantineAttempts; ++attempt) {
+    HugeRange r = cache_.Get(NHugePages(1), from_released);
+    if (!r.valid()) return PageId{0};
+    // This is duplicate to Finalize, but if we need to break up
+    // hugepages to get to our usage limit it would be very bad to break
+    // up what's left of r after we allocate from there--while r is
+    // mostly empty, clearly what's left in the filler is too fragmented
+    // to be very useful, and we would rather release those
+    // pages. Otherwise, we're nearly guaranteed to release r (if n
+    // isn't very large), and the next allocation will just repeat this
+    // process.
+    forwarder_.ShrinkToUsageLimit(n, *from_released);
+    const PageId page = AllocAndContribute(r.start(), n, span_alloc_info,
+                                           /*donated=*/false, *from_released);
+    if (ABSL_PREDICT_TRUE(page != PageId{0})) return page;
+    // r is quarantined.  It stays out of the cache for good; try another.
+  }
+  return PageId{0};
 }
 
 template <class Forwarder>
@@ -588,7 +619,17 @@ HugePageAwareAllocator<Forwarder>::AllocLarge(Length n,
   // If we're using regions in this binary (see below comment), is
   // there currently available space there?
   if (regions_.MaybeGet(n, &page, from_released)) {
-    return Finalize(Range(page, n), *from_released);
+    const bool may_have_grown = *from_released;
+    // A region marks a hugepage backed as soon as its first allocation is
+    // carved out, before that allocation's thread has called NotifyBack().  A
+    // sibling allocation on the same hugepage would then skip NotifyBack() and
+    // could have its data zeroed by the first thread.  Send every region
+    // allocation through NotifyBack(), which serializes per hugepage and is
+    // cheap once the hugepage is synchronized.
+    if (ABSL_PREDICT_FALSE(forwarder_.NeedsSynchronizeBeforeReuse())) {
+      *from_released = true;
+    }
+    return Finalize(Range(page, n), may_have_grown);
   }
 
   // We have two choices here: allocate a new region or go to
@@ -627,6 +668,9 @@ HugePageAwareAllocator<Forwarder>::AllocLarge(Length n,
   }
 
   TC_CHECK(regions_.MaybeGet(n, &page, from_released));
+  if (ABSL_PREDICT_FALSE(forwarder_.NeedsSynchronizeBeforeReuse())) {
+    *from_released = true;  // See above.
+  }
   return Finalize(Range(page, n), /*may_have_grown=*/true);
 }
 
@@ -642,6 +686,20 @@ template <class Forwarder>
 inline typename HugePageAwareAllocator<Forwarder>::AllocationState
 HugePageAwareAllocator<Forwarder>::AllocRawHugepages(
     Length n, SpanAllocInfo span_alloc_info, bool* from_released) {
+  for (int attempt = 0; attempt < kMaxQuarantineAttempts; ++attempt) {
+    bool quarantined = false;
+    AllocationState s =
+        TryAllocRawHugepages(n, span_alloc_info, from_released, &quarantined);
+    if (ABSL_PREDICT_TRUE(!quarantined)) return s;
+  }
+  return {};
+}
+
+template <class Forwarder>
+inline typename HugePageAwareAllocator<Forwarder>::AllocationState
+HugePageAwareAllocator<Forwarder>::TryAllocRawHugepages(
+    Length n, SpanAllocInfo span_alloc_info, bool* from_released,
+    bool* quarantined) {
   HugeLength hl = HLFromPages(n);
 
   HugeRange r = cache_.Get(hl, from_released);
@@ -669,7 +727,19 @@ HugePageAwareAllocator<Forwarder>::AllocRawHugepages(
 
   Length here = kPagesPerHugePage - slack;
   TC_ASSERT_GT(here, Length(0));
-  AllocAndContribute(last, here, span_alloc_info, /*donated=*/true);
+  if (ABSL_PREDICT_FALSE(AllocAndContribute(last, here, span_alloc_info,
+                                            /*donated=*/true,
+                                            *from_released) == PageId{0})) {
+    // Only the last hugepage is quarantined.  Return the others, which have not
+    // been synchronized and so are still unbacked.
+    TC_ASSERT(*from_released);
+    --donated_huge_pages_;
+    if (r.len() > NHugePages(1)) {
+      cache_.ReleaseUnbacked({first, r.len() - NHugePages(1)});
+    }
+    *quarantined = true;
+    return {};
+  }
   auto span = Finalize(Range(r.start().first_page(), n), *from_released);
   span.donated = true;
   return span;
@@ -696,19 +766,27 @@ inline PageAllocatorInterface::AllocationState
 HugePageAwareAllocator<Forwarder>::New(Length n,
                                        SpanAllocInfo span_alloc_info) {
   TC_CHECK_GT(n, Length(0));
-  bool from_released;
-  AllocationState f = LockAndAlloc(n, span_alloc_info, &from_released);
-  if (ABSL_PREDICT_TRUE(f)) {
+  for (int attempt = 0; attempt < kMaxQuarantineAttempts; ++attempt) {
+    bool from_released;
+    AllocationState f = LockAndAlloc(n, span_alloc_info, &from_released);
+    if (ABSL_PREDICT_FALSE(!f)) return {};
     Range r = f.r;
+    if (ABSL_PREDICT_FALSE(from_released && !BackRange(r))) {
+      // Part of r is quarantined.  Leave all of r allocated forever, so that
+      // nothing can reuse it, and try elsewhere.
+      continue;
+    }
     // Prefetch for writing, as we anticipate using the memory soon.
     PrefetchW(r.p.start_addr());
-    if (ABSL_PREDICT_FALSE(from_released && ShouldBack(r))) {
-      forwarder_.Back(r);
-    }
     TC_ASSERT(GetMemoryTag(r.p.start_addr()) == tag_);
     return f;
   }
   return {};
+}
+
+template <class Forwarder>
+inline bool HugePageAwareAllocator<Forwarder>::BackRange(Range r) {
+  return ShouldBack(r) ? forwarder_.Back(r) : forwarder_.NotifyBack(r);
 }
 
 template <class Forwarder>
@@ -745,20 +823,19 @@ HugePageAwareAllocator<Forwarder>::NewAligned(Length n, Length align,
 
   // we can do better than this, but...
   TC_CHECK_LE(align, kPagesPerHugePage);
-  bool from_released;
-  AllocationState f;
-  {
-    PageHeapSpinLockHolder l;
-    f = AllocRawHugepages(AllocatedPages(n), span_alloc_info, &from_released);
-  }
-  if (f) {
+  for (int attempt = 0; attempt < kMaxQuarantineAttempts; ++attempt) {
+    bool from_released;
+    AllocationState f;
+    {
+      PageHeapSpinLockHolder l;
+      f = AllocRawHugepages(AllocatedPages(n), span_alloc_info, &from_released);
+    }
+    if (!f) return {};
     Range r = f.r;
     if (from_released) {
+      if (ABSL_PREDICT_FALSE(!BackRange(r))) continue;  // As in New().
       // Prefetch for writing, as we anticipate using the memory soon.
       PrefetchW(r.p.start_addr());
-      if (ShouldBack(r)) {
-        forwarder_.Back(r);
-      }
     }
     TC_ASSERT(GetMemoryTag(r.p.start_addr()) == tag_);
     return f;

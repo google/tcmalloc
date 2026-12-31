@@ -140,8 +140,8 @@ class FakeStaticForwarderWithUnback : public FakeHugePageStaticForwarder {
   // New and NewAligned back the span after LockAndAlloc has released
   // pageheap_lock, so the span is already accounted as used by the allocator
   // but not yet recorded by the fuzzer.
-  void Back(Range r) {
-    ASSERT_TRUE(back_small_allocations());
+  bool Back(Range r) {
+    EXPECT_TRUE(back_small_allocations());
     TC_CHECK_LE(r.in_bytes(), back_size_threshold_bytes());
     pending_back_ += r.n;
     lock_dropped_callback_();

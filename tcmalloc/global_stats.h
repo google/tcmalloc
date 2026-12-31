@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "tcmalloc/arena.h"
 #include "tcmalloc/internal/config.h"
@@ -27,9 +28,21 @@
 #include "tcmalloc/pages.h"
 #include "tcmalloc/stats.h"
 
+// Defined in :memfs_malloc, which most binaries do not link in.
+extern "C" {
+ABSL_ATTRIBUTE_WEAK size_t TCMalloc_Internal_GetMemfsMappedBytes();
+ABSL_ATTRIBUTE_WEAK size_t TCMalloc_Internal_GetMemfsReleasedBytes();
+ABSL_ATTRIBUTE_WEAK size_t TCMalloc_Internal_GetMemfsActiveBytes();
+}  // extern "C"
+
 GOOGLE_MALLOC_SECTION_BEGIN
 namespace tcmalloc {
 namespace tcmalloc_internal {
+
+// Returns fn(), or 0 if the weak symbol `fn` is not linked in.
+inline size_t CallIfLinked(size_t (*absl_nullable fn)()) {
+  return fn != nullptr ? fn() : 0;
+}
 
 // Extract interesting stats
 struct TCMallocStats {

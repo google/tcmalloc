@@ -115,11 +115,11 @@ class HugePageAwareAllocatorTest
       return ret;
     }
 
-    void Back(Range r) {
-      ASSERT_TRUE(back_small_allocations());
+    bool Back(Range r) {
+      EXPECT_TRUE(back_small_allocations());
       TC_CHECK_LE(r.in_bytes(), back_size_threshold_bytes());
       back_calls_.fetch_add(1, std::memory_order_relaxed);
-      huge_page_allocator_internal::FakeHugePageStaticForwarder::Back(r);
+      return huge_page_allocator_internal::FakeHugePageStaticForwarder::Back(r);
     }
 
     [[nodiscard]] size_t back_calls() const {
@@ -3719,6 +3719,149 @@ TEST(HugePageAwareAllocatorDeathTest, DoubleFreeReportsError) {
   EXPECT_DEATH(delete_allocation(large), "Double free of");
   delete_allocation(keep_large);
   delete_allocation(tail_small);
+}
+
+// Models a backing allocator that must take a released hugepage back from the
+// host before use, and can refuse it (quarantine).
+class SynchronizingForwarder
+    : public huge_page_allocator_internal::FakeHugePageStaticForwarder {
+ public:
+  [[nodiscard]] bool NeedsSynchronizeBeforeReuse() const { return true; }
+  bool Back(Range r) { return NotifyBack(r); }
+  bool NotifyBack(Range r) {
+    ++calls;
+    last = r;
+    if (reject > 0) {
+      --reject;
+      // No heap allocation here: this runs inside the allocator.
+      TC_CHECK_LT(num_rejected, rejected.size());
+      rejected[num_rejected++] = r;
+      return false;
+    }
+    return huge_page_allocator_internal::FakeHugePageStaticForwarder::
+        NotifyBack(r);
+  }
+
+  [[nodiscard]] bool OverlapsRejected(Range r) const {
+    for (size_t i = 0; i < num_rejected; ++i) {
+      const Range& q = rejected[i];
+      if (r.p < q.p + q.n && q.p < r.p + r.n) return true;
+    }
+    return false;
+  }
+
+  int calls = 0;
+  int reject = 0;
+  Range last;
+  size_t num_rejected = 0;
+  std::array<Range, 128> rejected;
+};
+
+class SynchronizingAllocatorTest : public testing::Test {
+ protected:
+  static constexpr SpanAllocInfo kSpanInfo = {
+      .objects_per_span = 1, .density = AccessDensityPrediction::kSparse};
+
+  Length UsedPages() {
+    PageHeapSpinLockHolder l;
+    const BackingStats s = allocator_.stats();
+    return BytesToLengthFloor(s.system_bytes - s.free_bytes - s.unmapped_bytes);
+  }
+
+  huge_page_allocator_internal::HugePageAwareAllocator<SynchronizingForwarder>
+      allocator_{HugePageAwareAllocatorOptions{.tag = MemoryTag::kNormal}};
+};
+
+// A region marks a hugepage backed when its first allocation is carved out,
+// before that allocation is synchronized.  Later allocations on the hugepage
+// must be synchronized too, or the first one could zero their data.
+TEST_F(SynchronizingAllocatorTest, EveryRegionAllocationIsSynchronized) {
+  constexpr Length kSize = kPagesPerHugePage + kPagesPerHugePage / 2;
+  auto active_regions = [&] {
+    PageHeapSpinLockHolder l;
+    return allocator_.region().ActiveRegions();
+  };
+  // Accumulate enough slack for the allocator to start using regions.
+  for (int i = 0; i < 1000 && active_regions() == 0; ++i) {
+    ASSERT_TRUE(allocator_.New(kSize, kSpanInfo));
+  }
+  ASSERT_GT(active_regions(), 0);
+
+  // Fill up to a hugepage boundary, then leave 3/4 of a hugepage free: more
+  // than any hugepage in the filler has, so that the next allocation lands
+  // there.
+  ASSERT_TRUE(allocator_.New(kSize, kSpanInfo));
+  const AllocationState first =
+      allocator_.New(kPagesPerHugePage + kPagesPerHugePage / 4, kSpanInfo);
+  ASSERT_TRUE(first);
+  const int before = allocator_.forwarder().calls;
+  const AllocationState sibling =
+      allocator_.New(kPagesPerHugePage * 5 / 8, kSpanInfo);
+  ASSERT_TRUE(sibling);
+  const HugePage shared = HugePageContaining(first.r.p + first.r.n - Length(1));
+  ASSERT_EQ(HugePageContaining(sibling.r.p), shared);
+  ASSERT_EQ(HugePageContaining(sibling.r.p + sibling.r.n - Length(1)), shared);
+  EXPECT_EQ(allocator_.forwarder().calls, before + 1);
+  EXPECT_EQ(allocator_.forwarder().last.p, sibling.r.p);
+  EXPECT_EQ(allocator_.forwarder().last.n, sibling.r.n);
+}
+
+TEST_F(SynchronizingAllocatorTest, SmallAllocationSkipsQuarantinedHugepage) {
+  allocator_.forwarder().reject = 3;
+  const AllocationState s = allocator_.New(Length(1), kSpanInfo);
+  ASSERT_TRUE(s);
+  EXPECT_EQ(allocator_.forwarder().num_rejected, 3);
+  EXPECT_FALSE(allocator_.forwarder().OverlapsRejected(s.r));
+  // Only the quarantined hugepages are lost.
+  EXPECT_EQ(UsedPages(), Length(1) + 3 * kPagesPerHugePage);
+  // They are not handed out later either.
+  for (int i = 0; i < 100; ++i) {
+    const AllocationState t = allocator_.New(kPagesPerHugePage, kSpanInfo);
+    ASSERT_TRUE(t);
+    EXPECT_FALSE(allocator_.forwarder().OverlapsRejected(t.r));
+  }
+}
+
+TEST_F(SynchronizingAllocatorTest, QuarantinedTailReturnsHealthyHugepages) {
+  constexpr Length kSize = 2 * kPagesPerHugePage + Length(1);
+  allocator_.forwarder().reject = 1;
+  const AllocationState s = allocator_.New(kSize, kSpanInfo);
+  ASSERT_TRUE(s);
+  EXPECT_FALSE(allocator_.forwarder().OverlapsRejected(s.r));
+  EXPECT_EQ(UsedPages(), kSize + kPagesPerHugePage);
+  {
+    PageHeapSpinLockHolder l;
+    EXPECT_EQ(allocator_.DonatedHugePages(), NHugePages(1));
+    allocator_.Delete(s, kSpanInfo);
+    EXPECT_EQ(allocator_.DonatedHugePages(), NHugePages(0));
+  }
+  EXPECT_EQ(UsedPages(), kPagesPerHugePage);
+}
+
+TEST_F(SynchronizingAllocatorTest, WholeHugepageAllocationsRetry) {
+  constexpr Length kSize = 2 * kPagesPerHugePage;
+  allocator_.forwarder().reject = 1;
+  AllocationState s = allocator_.New(kSize, kSpanInfo);
+  ASSERT_TRUE(s);
+  EXPECT_FALSE(allocator_.forwarder().OverlapsRejected(s.r));
+
+  allocator_.forwarder().reject = 1;
+  s = allocator_.NewAligned(kSize, Length(2), kSpanInfo);
+  ASSERT_TRUE(s);
+  EXPECT_FALSE(allocator_.forwarder().OverlapsRejected(s.r));
+}
+
+// If the host never answers, allocations fail after a bounded number of tries.
+TEST_F(SynchronizingAllocatorTest, GivesUpWhenEverythingIsQuarantined) {
+  for (const Length n : {Length(1), kPagesPerHugePage, kPagesPerHugePage * 3,
+                         kPagesPerHugePage + Length(1)}) {
+    allocator_.forwarder().calls = 0;
+    allocator_.forwarder().reject = 1 << 20;
+    EXPECT_FALSE(allocator_.New(n, kSpanInfo));
+    EXPECT_LE(allocator_.forwarder().calls, 16);
+  }
+  allocator_.forwarder().reject = 0;
+  EXPECT_TRUE(allocator_.New(Length(1), kSpanInfo));
 }
 
 }  // namespace

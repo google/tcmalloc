@@ -396,8 +396,14 @@ class StaticForwarder : private Parameters {
                                                   MemoryTag tag) {
     return state.system_allocator().Allocate(bytes, align, tag);
   }
-  static void Back(Range r) {
-    state.system_allocator().Back(r.start_addr(), r.in_bytes());
+  static bool Back(Range r) {
+    return state.system_allocator().Back(r.start_addr(), r.in_bytes());
+  }
+  static bool NotifyBack(Range r) {
+    return state.system_allocator().NotifyBack(r.start_addr(), r.in_bytes());
+  }
+  [[nodiscard]] static bool NeedsSynchronizeBeforeReuse() {
+    return state.system_allocator().NeedsSynchronizeBeforeReuse();
   }
   [[nodiscard]] static MemoryModifyStatus ReleasePages(Range r) {
     return state.system_allocator().Release(r.start_addr(), r.in_bytes());

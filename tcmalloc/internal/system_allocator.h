@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <optional>
 
 #include "absl/strings/match.h"
@@ -181,8 +182,27 @@ class SystemAllocator {
   // practice we will unconditionally fault the range.)
   //
   // REQUIRES: [start, start + length) is a range aligned to 4KiB boundaries.
-  void Back(void* start, size_t length) {
-    madvise(start, length, MADV_POPULATE_READ | MADV_POPULATE_WRITE);
+  bool Back(void* start, size_t length) {
+    AddressRegionFactory* factory = CustomRegionFactory();
+    if (factory == nullptr ||
+        !factory->HandlesReleaseWithoutMadvise(start, length)) {
+      madvise(start, length, MADV_POPULATE_READ | MADV_POPULATE_WRITE);
+    }
+    return factory == nullptr || factory->NotifyBack(start, length);
+  }
+
+  // Back() without faulting in the range.
+  bool NotifyBack(void* start, size_t length) {
+    AddressRegionFactory* factory = CustomRegionFactory();
+    return factory == nullptr || factory->NotifyBack(start, length);
+  }
+
+  // Returns true if the current region factory requires NotifyBack() before a
+  // released hugepage is shared (AddressRegionFactory::
+  // NeedsSynchronizeBeforeReuse()).  False for the default factory and for
+  // custom factories that do not ask for it.
+  [[nodiscard]] bool NeedsSynchronizeBeforeReuse() const {
+    return needs_synchronize_before_reuse_.load(std::memory_order_acquire);
   }
 
   // Returns the current address region factory.
@@ -225,6 +245,7 @@ class SystemAllocator {
   std::atomic<int> release_errors_{0};
   std::atomic<MadvisePreference> madvise_{MadvisePreference::kNever};
   std::atomic<bool> has_custom_region_factory_{false};
+  std::atomic<bool> needs_synchronize_before_reuse_{false};
   bool unlock_vmas_ = false;
 
   void DiscardMappedRegions() ABSL_EXCLUSIVE_LOCKS_REQUIRED(spinlock_);
@@ -303,6 +324,16 @@ class SystemAllocator {
     kFailure,
     kRetryAfterMunlock,
   };
+
+  // Returns the region factory, or nullptr if no custom one was ever installed.
+  [[nodiscard]] AddressRegionFactory* CustomRegionFactory() const {
+    if (ABSL_PREDICT_TRUE(
+            !has_custom_region_factory_.load(std::memory_order_acquire))) {
+      return nullptr;
+    }
+    AllocationGuardSpinLockHolder l(spinlock_);
+    return region_factory_;
+  }
 
   [[nodiscard]] ReleaseStatus ReleasePages(void* start, size_t length) const;
   void InitRegionFactory();
@@ -394,7 +425,12 @@ void SystemAllocator<Topology, NormalPartitions>::SetRegionFactory(
   DiscardMappedRegions();
   region_factory_ = factory;
   if (factory != &mmap_factory_.factory) {
-    has_custom_region_factory_.store(true, std::memory_order_relaxed);
+    has_custom_region_factory_.store(true, std::memory_order_release);
+  }
+  // Hugepages handed out by a synchronizing factory stay in the page allocator
+  // after a later factory is installed, so this is never cleared.
+  if (factory != nullptr && factory->NeedsSynchronizeBeforeReuse()) {
+    needs_synchronize_before_reuse_.store(true, std::memory_order_release);
   }
 }
 
@@ -405,6 +441,14 @@ void SystemAllocator<Topology, NormalPartitions>::DiscardMappedRegions() {
             nullptr);
   guarded_region_ = nullptr;
   metadata_region_ = nullptr;
+  // Reset address hints so regions from a newly installed factory are never
+  // placed deterministically adjacent to pre-switch anonymous regions (which
+  // would allow HugeAddressMap to coalesce heterogeneous VMAs).
+  std::fill(next_normal_addr_.begin(), next_normal_addr_.end(), 0);
+  std::fill(next_sampled_or_cold_addr_.begin(),
+            next_sampled_or_cold_addr_.end(), 0);
+  next_guarded_addr_ = 0;
+  next_metadata_addr_ = 0;
 }
 
 template <typename Topology, size_t NormalPartitions>
@@ -494,19 +538,25 @@ SystemAllocator<Topology, NormalPartitions>::AllocateFromRegion(
   // TODO(b/141325493): Handle these large allocations.
   if (request_size > kTagFree || alignment > kTagFree) return {nullptr, 0};
 
+  const auto region_type = TagToHint(tag);
+  const size_t factory_gran = region_factory_->MinAllocGranularity(region_type);
+  const size_t min_gran = absl::has_single_bit(factory_gran)
+                              ? std::max(factory_gran, kHugePageSize)
+                              : kHugePageSize;
+
   // If we are dealing with large sizes, or large alignments we do not
   // want to throw away the existing reserved region, so instead we
   // return a new region specifically targeted for the request.
   if (request_size > min_mmap_size_ || alignment > min_mmap_size_) {
-    // Align on kHugePageSize boundaries to reduce external fragmentation for
-    // future allocations.
-    size_t size = RoundUp(request_size, kHugePageSize);
+    // Align on at least kHugePageSize (or factory MinAllocGranularity)
+    // boundaries to reduce external fragmentation and satisfy backing-store
+    // alignment and size granularity requirements.
+    size_t size = RoundUp(request_size, min_gran);
     if (size < request_size) return {nullptr, 0};
-    alignment = std::max(alignment, kHugePageSize);
+    alignment = std::max(alignment, min_gran);
     void* ptr = MmapAlignedLocked(size, alignment, tag);
     if (!ptr) return {nullptr, 0};
 
-    const auto region_type = TagToHint(tag);
     AddressRegion* region = region_factory_->Create(ptr, size, region_type);
     if (!region) {
       munmap(ptr, size);
@@ -552,26 +602,32 @@ SystemAllocator<Topology, NormalPartitions>::AllocateFromRegion(
 
   // Allocation failed so we need to reserve more memory.
   // Reserve new region and try allocation again.
-  size_t region_size = min_mmap_size_;
+  size_t region_size = std::max(min_mmap_size_, min_gran);
   void* ptr = MmapAlignedLocked(region_size, region_size, tag);
   if (!ptr) {
     // Reserving a full min_mmap_size_ region may fail under constrained virtual
     // address space (e.g. a 4 GiB RLIMIT_AS sandbox once multiple tags are
-    // active). Fall back to reserving only what is needed for this request.
-    region_size = RoundUp(request_size, kHugePageSize);
+    // active). Fall back to reserving only what is needed for this request,
+    // respecting factory MinAllocGranularity.
+    region_size = RoundUp(request_size, min_gran);
     if (region_size < request_size) return {nullptr, 0};
-    ptr =
-        MmapAlignedLocked(region_size, std::max(alignment, kHugePageSize), tag);
+    ptr = MmapAlignedLocked(region_size, std::max(alignment, min_gran), tag);
     if (!ptr) return {nullptr, 0};
   }
 
-  const auto region_type = TagToHint(tag);
-  region = region_factory_->Create(ptr, region_size, region_type);
-  if (!region) {
+  AddressRegion* new_region =
+      region_factory_->Create(ptr, region_size, region_type);
+  if (!new_region) {
     munmap(ptr, region_size);
     return {nullptr, 0};
   }
-  return region->Alloc(request_size, alignment);
+  std::pair<void*, size_t> result = new_region->Alloc(request_size, alignment);
+  if (result.first == nullptr) {
+    munmap(ptr, region_size);
+    return result;
+  }
+  region = new_region;
+  return result;
 }
 
 template <typename Topology, size_t NormalPartitions>
@@ -728,8 +784,16 @@ MemoryModifyStatus SystemAllocator<Topology, NormalPartitions>::Release(
   void* new_ptr = reinterpret_cast<void*>(new_start);
   size_t new_length = new_end - new_start;
 
+  AddressRegionFactory* factory = CustomRegionFactory();
+  if (factory != nullptr &&
+      factory->HandlesReleaseWithoutMadvise(new_ptr, new_length)) {
+    const bool released = factory->NotifyRelease(new_ptr, new_length);
+    return {released, released ? 0 : EINVAL};
+  }
+
   ReleaseStatus result = ReleasePages(new_ptr, new_length);
   if (result == ReleaseStatus::kSuccess) {
+    if (factory != nullptr) factory->NotifyRelease(new_ptr, new_length);
     return {true, errno};
   } else if (result == ReleaseStatus::kRetryAfterMunlock) {
     // Try unlocking.
@@ -740,6 +804,7 @@ MemoryModifyStatus SystemAllocator<Topology, NormalPartitions>::Release(
 
     if (ret == 0 &&
         ReleasePages(new_ptr, new_length) == ReleaseStatus::kSuccess) {
+      if (factory != nullptr) factory->NotifyRelease(new_ptr, new_length);
       return {true, errno};
     }
   }
@@ -977,7 +1042,7 @@ SystemAllocator<Topology, NormalPartitions>::ReleasePages(void* start,
   // memory.
 #ifndef TCMALLOC_INTERNAL_LEGACY_LOCKING2
   if (ABSL_PREDICT_FALSE(
-          has_custom_region_factory_.load(std::memory_order_relaxed)))
+          has_custom_region_factory_.load(std::memory_order_acquire)))
 #endif
   {
     int ret;

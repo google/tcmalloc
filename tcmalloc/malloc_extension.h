@@ -396,6 +396,42 @@ class AddressRegionFactory {
   // returned.
   [[nodiscard]] virtual size_t GetStatsInPbtxt(absl::Span<char> buffer);
 
+  // Invoked when SystemAllocator releases [start, start + length).  If
+  // HandlesReleaseWithoutMadvise() is true for the range, returns false if none
+  // of it could be released, for instance because it is smaller than the
+  // factory's release unit.  Otherwise the return value is ignored.
+  virtual bool NotifyRelease(void* absl_nullable /*start*/, size_t /*length*/) {
+    return true;
+  }
+
+  // Invoked when SystemAllocator or the page allocator backs or activates
+  // [start, start + length) for use. Returns false if the range is quarantined
+  // and must not be reused.
+  virtual bool NotifyBack(void* absl_nullable /*start*/, size_t /*length*/) {
+    return true;
+  }
+
+  // Returns true if NotifyRelease() and NotifyBack() do all the work of
+  // releasing and backing [start, start + length), without any madvise(2).
+  [[nodiscard]] virtual bool HandlesReleaseWithoutMadvise(
+      void* absl_nullable /*start*/, size_t /*length*/) const {
+    return false;
+  }
+
+  // Returns true if a released hugepage must go through NotifyBack() before any
+  // allocation on it may be used, because NotifyBack() can zero the hugepage or
+  // reject it.  The page allocator then synchronizes a hugepage before sharing
+  // it between allocations.  Must be constant for the life of the factory.
+  [[nodiscard]] virtual bool NeedsSynchronizeBeforeReuse() const {
+    return false;
+  }
+
+  // Returns the minimum power-of-two allocation size and alignment granularity
+  // required by regions created for `hint`, or 0 for the allocator default.
+  [[nodiscard]] virtual size_t MinAllocGranularity(UsageHint /*hint*/) const {
+    return 0;
+  }
+
   // Returns the total number of bytes allocated by MallocInternal().
   [[nodiscard]] static size_t InternalBytesAllocated();
 
