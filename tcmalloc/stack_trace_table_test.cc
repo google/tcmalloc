@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <atomic>
 #include <initializer_list>
 #include <iterator>
 #include <new>
@@ -30,13 +31,48 @@
 #include "absl/base/macros.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "tcmalloc/arena.h"
+#include "tcmalloc/internal/allocation_guard.h"
 #include "tcmalloc/internal/logging.h"
+#include "tcmalloc/internal/page_size.h"
 #include "tcmalloc/malloc_extension.h"
 #include "tcmalloc/malloc_hook.h"
+#include "tcmalloc/metadata_object_allocator.h"
 #include "tcmalloc/static_vars.h"
+#include "tcmalloc/testing/thread_manager.h"
 
 namespace tcmalloc {
 namespace tcmalloc_internal {
+
+class StackTraceTableTestPeer {
+ public:
+  static constexpr size_t kInitialChunkSize =
+      StackTraceTable::kInitialChunkSize;
+  static constexpr size_t kMaxChunkSize = StackTraceTable::kMaxChunkSize;
+
+  static size_t ChunkCount(const StackTraceTable& table) {
+    size_t n = 0;
+    for (const auto* cur = table.chunks_; cur != nullptr; cur = cur->next) {
+      ++n;
+    }
+    return n;
+  }
+
+  // Returns chunk sizes in allocation order (oldest to newest).
+  static std::vector<size_t> ChunkSizes(const StackTraceTable& table) {
+    std::vector<size_t> sizes;
+    for (const auto* cur = table.chunks_; cur != nullptr; cur = cur->next) {
+      sizes.push_back(cur->size);
+    }
+    std::reverse(sizes.begin(), sizes.end());
+    return sizes;
+  }
+
+  static size_t CurrentChunkCapacity(const StackTraceTable& table) {
+    return table.chunks_ == nullptr ? 0 : table.chunks_->capacity;
+  }
+};
+
 namespace {
 
 // Rather than deal with heap allocating stack/tags, AllocationEntry contains
@@ -405,6 +441,230 @@ TEST(StackTraceTableTest, StackTraceTable) {
 
     CheckTraces(table, {k1, k5});
   }
+}
+
+StackTrace MakeTestStackTrace(size_t index) {
+  StackTrace t = {};
+  t.requested_size = 64 + (index % 17) * 8;
+  t.allocated_size = 256;
+  t.sampled_alloc_handle = AllocHandle{static_cast<int64_t>(index + 1)};
+  t.depth = 3;
+  t.stack[0] = reinterpret_cast<void*>(index + 1);
+  t.stack[1] = reinterpret_cast<void*>(index + 2);
+  t.stack[2] = reinterpret_cast<void*>(index + 3);
+  t.weight = t.requested_size + 1;
+  return t;
+}
+
+size_t RoundUpToPageSize(size_t size, size_t page_size) {
+  return ((size + page_size - 1) / page_size) * page_size;
+}
+
+TEST(StackTraceTableTest, EmptyTableDoesNotAllocate) {
+  tc_globals.InitIfNecessary();
+  const AllocatorStats stats_before = StackTraceTable::GetStats();
+  const size_t arena_before =
+      tc_globals.arena().stats().bytes_allocated_per_type[static_cast<size_t>(
+          ArenaAlloc::kStackTraceTable)];
+
+  {
+    StackTraceTable table(ProfileType::kHeap);
+    EXPECT_EQ(table.depth_total(), 0);
+    EXPECT_EQ(StackTraceTableTestPeer::ChunkCount(table), 0);
+    EXPECT_THAT(StackTraceTableTestPeer::ChunkSizes(table), testing::IsEmpty());
+    CheckTraces(table, {});
+    const AllocatorStats stats_during = StackTraceTable::GetStats();
+    EXPECT_EQ(stats_during.in_use, stats_before.in_use);
+    EXPECT_EQ(stats_during.total, stats_before.total);
+  }
+
+  const AllocatorStats stats_after = StackTraceTable::GetStats();
+  EXPECT_EQ(stats_after.in_use, stats_before.in_use);
+  EXPECT_EQ(stats_after.total, stats_before.total);
+  EXPECT_EQ(
+      tc_globals.arena().stats().bytes_allocated_per_type[static_cast<size_t>(
+          ArenaAlloc::kStackTraceTable)],
+      arena_before);
+}
+
+TEST(StackTraceTableTest, SmallProfileUsesSingleInitialChunk) {
+  tc_globals.InitIfNecessary();
+  const size_t expected_initial_size = RoundUpToPageSize(
+      StackTraceTableTestPeer::kInitialChunkSize, GetPageSize());
+  const AllocatorStats stats_before = StackTraceTable::GetStats();
+  size_t num_samples = 0;
+
+  {
+    StackTraceTable table(ProfileType::kHeap);
+    table.AddTrace(1.0, MakeTestStackTrace(0));
+    num_samples = 1;
+    EXPECT_THAT(StackTraceTableTestPeer::ChunkSizes(table),
+                testing::ElementsAre(expected_initial_size));
+
+    const size_t first_chunk_cap =
+        StackTraceTableTestPeer::CurrentChunkCapacity(table);
+    ASSERT_GT(first_chunk_cap, 1);
+    for (size_t i = 1; i < first_chunk_cap; ++i) {
+      table.AddTrace(1.0, MakeTestStackTrace(i));
+    }
+    num_samples = first_chunk_cap;
+    EXPECT_THAT(StackTraceTableTestPeer::ChunkSizes(table),
+                testing::ElementsAre(expected_initial_size));
+    EXPECT_EQ(StackTraceTable::GetStats().in_use,
+              stats_before.in_use + num_samples);
+    EXPECT_EQ(
+        tc_globals.arena().stats().bytes_allocated_per_type[static_cast<size_t>(
+            ArenaAlloc::kStackTraceTable)],
+        0);
+  }
+
+  const AllocatorStats stats_after = StackTraceTable::GetStats();
+  EXPECT_EQ(stats_after.in_use, stats_before.in_use);
+  EXPECT_EQ(stats_after.total, stats_before.total + num_samples);
+}
+
+TEST(StackTraceTableTest, GeometricChunkGrowthAndStats) {
+  tc_globals.InitIfNecessary();
+  constexpr size_t kNumChunks = 7;  // 64K, 128K, 256K, 512K, 1M, 2M, 2M
+  const size_t page_size = GetPageSize();
+  const AllocatorStats stats_before = StackTraceTable::GetStats();
+
+  std::vector<size_t> expected_chunk_sizes;
+  expected_chunk_sizes.reserve(kNumChunks);
+  size_t prev_size = 0;
+  for (size_t c = 0; c < kNumChunks; ++c) {
+    const size_t target =
+        c == 0 ? StackTraceTableTestPeer::kInitialChunkSize
+               : (prev_size >= StackTraceTableTestPeer::kMaxChunkSize / 2
+                      ? StackTraceTableTestPeer::kMaxChunkSize
+                      : prev_size * 2);
+    prev_size = RoundUpToPageSize(target, page_size);
+    expected_chunk_sizes.push_back(prev_size);
+  }
+  if (page_size <= StackTraceTableTestPeer::kInitialChunkSize) {
+    EXPECT_THAT(expected_chunk_sizes,
+                testing::ElementsAre(64 << 10, 128 << 10, 256 << 10, 512 << 10,
+                                     1 << 20, 2 << 20, 2 << 20));
+  }
+
+  size_t total_samples = 0;
+  {
+    StackTraceTable table(ProfileType::kHeap);
+    std::vector<int64_t> expected_handles;
+
+    for (size_t c = 0; c < kNumChunks; ++c) {
+      const StackTrace first = MakeTestStackTrace(total_samples);
+      table.AddTrace(1.0, first);
+      expected_handles.push_back(
+          static_cast<int64_t>(first.sampled_alloc_handle));
+      ++total_samples;
+
+      ASSERT_EQ(StackTraceTableTestPeer::ChunkCount(table), c + 1);
+      EXPECT_EQ(StackTraceTableTestPeer::ChunkSizes(table).back(),
+                expected_chunk_sizes[c]);
+
+      // Fill chunks 0..(kNumChunks-2) completely; leave the final chunk
+      // partially populated to exercise partial-chunk iteration and cleanup.
+      const size_t cap = StackTraceTableTestPeer::CurrentChunkCapacity(table);
+      const size_t extra =
+          (c + 1 < kNumChunks) ? (cap - 1) : std::min<size_t>(cap - 1, 9);
+      for (size_t j = 0; j < extra; ++j) {
+        const StackTrace t = MakeTestStackTrace(total_samples);
+        table.AddTrace(1.0, t);
+        expected_handles.push_back(
+            static_cast<int64_t>(t.sampled_alloc_handle));
+        ++total_samples;
+      }
+      ASSERT_EQ(StackTraceTableTestPeer::ChunkCount(table), c + 1);
+    }
+
+    EXPECT_EQ(StackTraceTableTestPeer::ChunkSizes(table), expected_chunk_sizes);
+    EXPECT_EQ(table.depth_total(), static_cast<int>(total_samples * 3));
+
+    const AllocatorStats stats_during = StackTraceTable::GetStats();
+    EXPECT_EQ(stats_during.in_use, stats_before.in_use + total_samples);
+    EXPECT_EQ(stats_during.total, stats_before.total + total_samples);
+
+    std::vector<int64_t> actual_handles;
+    actual_handles.reserve(total_samples);
+    table.Iterate([&](const Profile::Sample& s) {
+      EXPECT_EQ(s.allocated_size, 256);
+      EXPECT_EQ(s.depth, 3);
+      const size_t idx = static_cast<size_t>(s.alloc_handle) - 1;
+      EXPECT_EQ(s.requested_size, 64 + (idx % 17) * 8);
+      EXPECT_EQ(s.stack[0], reinterpret_cast<void*>(idx + 1));
+      EXPECT_EQ(s.stack[1], reinterpret_cast<void*>(idx + 2));
+      EXPECT_EQ(s.stack[2], reinterpret_cast<void*>(idx + 3));
+      actual_handles.push_back(static_cast<int64_t>(s.alloc_handle));
+    });
+    std::sort(actual_handles.begin(), actual_handles.end());
+    EXPECT_EQ(actual_handles, expected_handles);
+
+    EXPECT_EQ(
+        tc_globals.arena().stats().bytes_allocated_per_type[static_cast<size_t>(
+            ArenaAlloc::kStackTraceTable)],
+        0);
+  }
+
+  const AllocatorStats stats_after = StackTraceTable::GetStats();
+  EXPECT_EQ(stats_after.in_use, stats_before.in_use);
+  EXPECT_EQ(stats_after.total, stats_before.total + total_samples);
+  EXPECT_EQ(
+      tc_globals.arena().stats().bytes_allocated_per_type[static_cast<size_t>(
+          ArenaAlloc::kStackTraceTable)],
+      0);
+}
+
+TEST(StackTraceTableTest, AddTraceUnderAllocationGuard) {
+  constexpr size_t kNumSamples = 200;
+  StackTraceTable table(ProfileType::kAllocations);
+
+  {
+    AllocationGuard guard;
+    for (size_t i = 0; i < kNumSamples; ++i) {
+      table.AddTrace(1.0, MakeTestStackTrace(i));
+    }
+  }
+
+  size_t visited = 0;
+  table.Iterate([&](const Profile::Sample& s) {
+    EXPECT_EQ(s.allocated_size, 256);
+    ++visited;
+  });
+  EXPECT_EQ(visited, kNumSamples);
+}
+
+TEST(StackTraceTableTest, ConcurrentTables) {
+  static constexpr int kThreads = 8;
+  static constexpr size_t kSamplesPerTable = 120;
+  const AllocatorStats stats_before = StackTraceTable::GetStats();
+  std::atomic<size_t> tables_created{0};
+
+  ThreadManager threads;
+  threads.Start(kThreads, [&](int tid) {
+    const size_t round = tables_created.fetch_add(1, std::memory_order_relaxed);
+    StackTraceTable table(ProfileType::kHeap);
+    for (size_t i = 0; i < kSamplesPerTable; ++i) {
+      table.AddTrace(1.0, MakeTestStackTrace(static_cast<size_t>(tid) * 1000 +
+                                             round * 200 + i));
+    }
+    size_t count = 0;
+    table.Iterate([&](const Profile::Sample& s) {
+      EXPECT_EQ(s.allocated_size, 256);
+      ++count;
+    });
+    EXPECT_EQ(count, kSamplesPerTable);
+    const AllocatorStats stats = StackTraceTable::GetStats();
+    EXPECT_GE(stats.total, stats.in_use);
+  });
+  threads.Stop();
+
+  const AllocatorStats stats_after = StackTraceTable::GetStats();
+  EXPECT_EQ(stats_after.in_use, stats_before.in_use);
+  EXPECT_EQ(
+      stats_after.total,
+      stats_before.total +
+          tables_created.load(std::memory_order_relaxed) * kSamplesPerTable);
 }
 
 }  // namespace

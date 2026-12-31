@@ -44,7 +44,7 @@ struct TCMallocStats {
   AllocatorStats tc_stats;             // ThreadCache objects
   AllocatorStats span_stats;           // Span objects
   AllocatorStats stack_stats;          // StackTrace objects
-  AllocatorStats linked_sample_stats;  // StackTraceTable::LinkedSample objects
+  AllocatorStats linked_sample_stats;  // StackTraceTable samples
   size_t pagemap_bytes;                // included in metadata bytes
   size_t pagemap_root_size;            // Size of pagemap root node array
   size_t percpu_metadata_bytes;        // included in metadata bytes

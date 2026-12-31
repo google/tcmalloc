@@ -51,7 +51,6 @@
 #include "tcmalloc/peak_heap_tracker.h"
 #include "tcmalloc/sizemap.h"
 #include "tcmalloc/span.h"
-#include "tcmalloc/stack_trace_table.h"
 #include "tcmalloc/static_forwarder.h"
 #include "tcmalloc/stats.h"
 #include "tcmalloc/transfer_cache.h"
@@ -184,12 +183,6 @@ class Static final {
   // other data.
   std::atomic<int64_t> sampled_alloc_handle_generator = 0;
 
-  [[nodiscard]] MetadataObjectAllocator<StackTraceTable::LinkedSample,
-                                        ArenaAlloc::kStackTraceTable>&
-  linked_sample_allocator() {
-    return linked_sample_allocator_;
-  }
-
   [[nodiscard]] bool ABSL_ATTRIBUTE_ALWAYS_INLINE CpuCacheActive() const {
     return cpu_cache_active_.load(std::memory_order_acquire);
   }
@@ -261,9 +254,6 @@ class Static final {
   MetadataObjectAllocator<Span, ArenaAlloc::kSpan> span_allocator_;
   MetadataObjectAllocator<ThreadCache, ArenaAlloc::kThreadCache>
       threadcache_allocator_;
-  MetadataObjectAllocator<StackTraceTable::LinkedSample,
-                          ArenaAlloc::kStackTraceTable>
-      linked_sample_allocator_;
   absl::base_internal::SpinLock init_lock_ ABSL_ACQUIRED_BEFORE(pageheap_lock){
       absl::base_internal::SCHEDULE_KERNEL_ONLY};
   std::atomic<bool> inited_ = false;

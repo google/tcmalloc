@@ -28,16 +28,13 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "tcmalloc/internal/logging.h"
-#include "tcmalloc/static_vars.h"
+#include "tcmalloc/stack_trace_table.h"
 #include "tcmalloc/testing/thread_manager.h"
 
 namespace tcmalloc::tcmalloc_internal {
 namespace {
 
 TEST(AllocationSample, Threaded) {
-  // StackTraceTable uses a global allocator.  It must be initialized.
-  tc_globals.InitIfNecessary();
-
   // This test exercises b/143623146 by ensuring that the state of the sample is
   // not modified before it is removed from the linked list.
   AllocationSampleList list;
@@ -105,15 +102,7 @@ TEST(AllocationSample, Threaded) {
         EXPECT_EQ(profile.Type(), ProfileType::kAllocations);
       }
     } else {
-      int allocations;
-      {
-        // StackTraceTable uses a global allocator, rather than one that is
-        // injected.  Consult the global state to see how many allocations are
-        // active.
-        PageHeapSpinLockHolder l;
-        allocations = tc_globals.linked_sample_allocator().stats().in_use;
-      }
-      if (allocations >= kMaxAllocations) {
+      if (StackTraceTable::GetStats().in_use >= kMaxAllocations) {
         return;
       }
 
