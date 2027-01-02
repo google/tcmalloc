@@ -47,12 +47,8 @@ const SizeClasses& SizeMap::CurrentClasses() {
       return kExperimentalPow2SizeClasses;
     case SizeClassConfiguration::kReuseRelaxedBelow64:
       return kSizeClasses;
-    case SizeClassConfiguration::kFlexible:
-      return kFlexibleSizeClasses;
     case SizeClassConfiguration::kFlexibleNoReuse:
       return kFlexibleNoReuseSizeClasses;
-    case SizeClassConfiguration::kFlexibleNoReuseNo4056:
-      return kFlexibleNoReuseNo4056SizeClasses;
   }
   TC_BUG("unreachable");
 }

@@ -39,20 +39,16 @@ namespace tcmalloc {
 namespace tcmalloc_internal {
 
 // Definition of size class that is set in size_classes.cc
-extern const SizeClasses kSizeClasses;
+extern const SizeClasses kSizeClasses;  // Legacy.
+extern const SizeClasses kFlexibleNoReuseSizeClasses;
 
 // Experimental size classes:
 extern const SizeClasses kExperimentalPow2SizeClasses;
-extern const SizeClasses kFlexibleSizeClasses;
-extern const SizeClasses kFlexibleNoReuseSizeClasses;
-extern const SizeClasses kFlexibleNoReuseNo4056SizeClasses;
 
 enum class SizeClassConfiguration {
   kPow2Only = 2,
   kReuseRelaxedBelow64 = 8,
-  kFlexible = 9,
   kFlexibleNoReuse = 10,
-  kFlexibleNoReuseNo4056 = 11,
 };
 
 // Size-class information + mapping

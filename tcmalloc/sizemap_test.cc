@@ -86,9 +86,7 @@ TEST(ColdSizeClassTest, ColdFeatureActivation) {
 const SizeClasses* const kAllSizeClassesConfigs[] = {
     &kSizeClasses,
     &kExperimentalPow2SizeClasses,
-    &kFlexibleSizeClasses,
     &kFlexibleNoReuseSizeClasses,
-    &kFlexibleNoReuseNo4056SizeClasses,
 };
 
 TEST(SizeMapTest, NumBaseClasses) {
@@ -304,7 +302,6 @@ TEST(SizeMapTest, SpecificClassRanges) {
     EXPECT_THAT(size_map.class_to_size_range(5), Pair(49, 64));
 #endif
   }
-
 }
 
 }  // namespace tcmalloc::tcmalloc_internal
