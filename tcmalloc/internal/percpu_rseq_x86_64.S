@@ -300,27 +300,28 @@ DEFINE_UPSTREAM_CS(TcmallocSlab_Internal_PushBatch)
 /* size_t TcmallocSlab_Internal_PopBatch(
  *     size_t size_class (%rdi),
  *     void** batch (%rsi),
- *     size_t len (%rdx),
- *     std::atomic<uint16_t>* begin_ptr (%rcx)) {
+ *     size_t len (%rdx)) {
+ *   rax = 0;
  *   uint64_t* r8 = tcmalloc_rseq.slabs;
  *   if ((r8 & TCMALLOC_CACHED_SLABS_BIT) == 0) return 0;
  *   r8 &= ~TCMALLOC_CACHED_SLABS_BIT;
- *   Header* hdr = GetHeader(rdi, rax, size_class);
+ *   Header* hdr = r8 + size_class * 4;
  *   Header r9 = *hdr;
- *   uint64_t r10 = *begin_ptr;
- *   if (r9.current <= r10) return 0;
- *   r11 = min(rdx, r9 - r10);
  *   Header r10 = r9;
- *   r10.current -= r11;
- *   r10.remaining_capacity += r11;
  *   r9 = r9.current;
  * loop:
  *   r9--;
  *   r11 = *(r8 + r9 * 8);
+ *   if (r11 & 1) goto end;
  *   batch[rax] = r11;
  *   rax++;
- *   if (r9 != r10.current) goto loop;
+ *   if (rax != len) goto loop;
+ * end:
+ *   if (rax == 0) goto commit;  // In case the class is stopped, don't touch it.
+ *   r10.current -= rax;
+ *   r10.remaining_capacity += rax;
  *   *hdr = r10;
+ * commit:
  *   return rax;
  * }
  */
@@ -336,25 +337,24 @@ TcmallocSlab_Internal_PopBatch:
   btrq $TCMALLOC_CACHED_SLABS_BIT, %r8;
   jnc .LTcmallocSlab_Internal_PopBatch_commit;
   movl (%r8, %rdi, 4), %r9d; /* [current, remaining_capacity] */
-  movzwq (%rcx), %r10; /* begin */
-  cmpw %r10w, %r9w;
-  jbe .LTcmallocSlab_Internal_PopBatch_commit;
-  movzwq %r9w, %r11;
-  subq %r10, %r11; /* r11 = available items */
-  cmpq %rdx, %r11;
-  cmovaq %rdx, %r11; /* r11 = min(len, available items) */
   movq %r9, %r10; /* r10 = [current, remaining_capacity] */
-  subq %r11, %r10; /* r10 = [new_current, remaining_capacity] */
-  shlq $16, %r11;
-  addq %r11, %r10; /* r10 = [new_current, new_remaining_capacity] */ 
   movzwq %r9w, %r9;
 .LTcmallocSlab_Internal_PopBatch_loop:
   decq %r9;
   movq (%r8, %r9, 8), %r11;
+  testq $1, %r11;
+  jnz .LTcmallocSlab_Internal_PopBatch_done;
   movq %r11, (%rsi, %rax, 8);
   incq %rax;
-  cmpw %r9w, %r10w;
-  jne .LTcmallocSlab_Internal_PopBatch_loop
+  cmpq %rax, %rdx;
+  jne .LTcmallocSlab_Internal_PopBatch_loop;
+.LTcmallocSlab_Internal_PopBatch_done:
+  testq %rax, %rax;
+  jz .LTcmallocSlab_Internal_PopBatch_commit;
+  subq %rax, %r10; /* r10 = [new_current, remaining_capacity] */
+  shlq $16, %rax;
+  addq %rax, %r10; /* r10 = [new_current, new_remaining_capacity] */ 
+  shrq $16, %rax;
   movl %r10d, (%r8, %rdi, 4);
 .LTcmallocSlab_Internal_PopBatch_commit:
   ret;

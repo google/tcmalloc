@@ -242,9 +242,8 @@ extern "C" ABSL_CONST_INIT thread_local char tcmalloc_rseq_layout
 extern "C" {
 [[nodiscard]] size_t TcmallocSlab_Internal_PushBatch(size_t size_class,
                                                      void** batch, size_t len);
-[[nodiscard]] size_t TcmallocSlab_Internal_PopBatch(
-    size_t size_class, void** batch, size_t len,
-    std::atomic<uint16_t>* begin_ptr);
+[[nodiscard]] size_t TcmallocSlab_Internal_PopBatch(size_t size_class,
+                                                    void** batch, size_t len);
 }  // extern "C"
 
 // NOTE:  We skirt the usual naming convention slightly above using "_" to

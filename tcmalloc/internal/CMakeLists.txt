@@ -1076,6 +1076,7 @@ tcmalloc_cc_library(
     "tcmalloc::internal_logging"
     "tcmalloc::internal_mincore"
     "tcmalloc::internal_optimization"
+    "tcmalloc::internal_pause"
     "tcmalloc::internal_percpu"
     "tcmalloc::internal_prefetch"
     "tcmalloc::internal_sysinfo"
@@ -1847,6 +1848,16 @@ tcmalloc_cc_library(
   DEPS
     "absl::base"
     "absl::core_headers"
+    "tcmalloc::internal_pause"
+)
+
+tcmalloc_cc_library(
+  NAME
+    tcmalloc_internal_pause
+  ALIAS
+    tcmalloc::internal_pause
+  HDRS
+    "pause.h"
 )
 
 tcmalloc_cc_test(
